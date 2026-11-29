@@ -77,6 +77,31 @@ jobs:
       # 现在：① 测试脚本按 CHROME_PATH 环境变量 + PATH 常见名字解析浏览器；
       #       ② 这里先装 chromium 并把路径写进 $GITHUB_ENV，下面的「单元测试」
       #          步骤就会真的跑那两条（而不是静默 skip）。
+      # ===== jsdom（1.4.0 第二轮审查 N-8 的收尾）=====
+      #
+      # 为什么要装：tests/i18n.test.js 有 8 条「回调层」用例（MutationObserver →
+      # walk → inSkip 那条通路），它们真的需要把 index.html + i18n.js 装进
+      # jsdom 跑。CI 上一直没有 jsdom，于是这 8 条**每条都 skip** ——
+      # 而 CI 报的是 `pass 299 / fail 0`，读起来和全绿一模一样。
+      #
+      # 这个坑上一轮（M-10）记过一次但没修，1.4.0 加上了 skip 闸：
+      # `skipped > 0` 直接判红。第一次 dispatch 就是被它拦下来的（实测
+      # `tests=307 skipped=8`）—— 这说明闸是对的，缺的是依赖本身。
+      #
+      # 为什么用 `npm install --prefix` 而不是在仓库里放 package.json：
+      # 本仓库刻意不引入 npm 依赖树（见 CONTRIBUTING），前端不需要构建步骤。
+      # 装到仓库外的独立目录、再用 $RIPPLE_JSDOM 告诉测试去哪儿找，
+      # 这样既补上了覆盖面，又不在仓库里留下 node_modules / package-lock。
+      #
+      # 装失败不硬失败，但要留 warning —— 那种情况 skip 闸会把它红出来，
+      # 让人看见「本轮少跑了 8 条」而不是无声通过。
+      - name: 安装 jsdom（N-8：让 i18n 回调层 8 条用例在 CI 上真跑）
+        run: |
+          npm install --prefix "$RUNNER_TEMP/jsdom" --no-save --no-audit --no-fund jsdom \
+            && echo "RIPPLE_JSDOM=$RUNNER_TEMP/jsdom/node_modules/jsdom" >> "$GITHUB_ENV" \
+            && node -e "const {JSDOM}=require(process.env.RIPPLE_JSDOM); new JSDOM('<p>x</p>'); console.log('jsdom OK')" \
+            || echo "::warning::jsdom 装不上，i18n 回调层 8 条会被 skip（下面的 skip 闸会因此判红）"
+
       # 用 apt 的 chromium 包而不是 npx playwright install：本仓库刻意不引入
       # npm 依赖（见 CONTRIBUTING），apt 一步到位且不需要 package.json。
       - name: 安装 headless Chrome（H-16：让卡拉OK/封面测试在 CI 上真跑）
