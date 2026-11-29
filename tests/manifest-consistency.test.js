@@ -259,3 +259,56 @@ test('[K]：被引用但不在 git index 里的文件必须报红（第②层，
       '[K] 应报「不在 git index 里」并点名该文件（实际输出：\n' + r.all + '）');
   });
 });
+
+/* ---------------------------------------------------------------
+ * beforeBuildCommand：必须是无 shell 特殊字符的单命令 + 目标脚本存在
+ *
+ * 这条守的是 1.4.0 发版时连续踩的两次坑（都是同一个位置的两种失败）：
+ *
+ *   ① 路径依赖 cwd：原来写 `bash ../build-frontend.sh`，
+ *      tauri 执行它时的 cwd 是 **desktop/**（CI 日志实测），
+ *      于是解析成仓库根的上层 → 127 找不到文件，**两个平台都打不出包**。
+ *
+ *   ② 命令含 shell 特殊字符：我第二版把探测逻辑写成一条
+ *      `bash -c 'for f in ...; do ... $(pwd) ...'`，
+ *      Linux 的 `sh -c` 能跑，Windows 的 `cmd /S /C` 直接报
+ *      `syntax error near unexpected token '('` —— 只有 window 那次会红。
+ *
+ * 所以判据是两条形状约束 + 一条存在性约束：
+ *   · 不含引号 / $ / ( ) / ; / | / & / 反引号 —— 保证 cmd 与 sh 都能原样透传；
+ *   · 指向的脚本在磁盘上真实存在；
+ *   · 不该再出现 `../xxx.sh` 这种依赖 cwd 的相对路径。
+ * --------------------------------------------------------------- */
+test('beforeBuildCommand 必须是无特殊字符的单命令，且目标脚本存在', () => {
+  const conf = JSON.parse(
+    fs.readFileSync(path.join(ROOT, 'desktop/src-tauri/tauri.conf.json'), 'utf8')
+  );
+  const cmd = conf.build && conf.build.beforeBuildCommand;
+  assert.ok(typeof cmd === 'string' && cmd.length > 0,
+    'tauri.conf.json 必须有 build.beforeBuildCommand');
+
+  /* ① 不含会让 Windows cmd 解析失败的字符 */
+  const nasty = /['"$()`;&|<>{}[\]\\*?#~]/;
+  assert.ok(!nasty.test(cmd),
+    'beforeBuildCommand 不能含 shell 特殊字符（Windows 用 cmd /S /C 执行，'
+    + '实测 `$(pwd)` 和单引号会让它报 syntax error）。当前值：' + cmd);
+
+  /* ② 不能是依赖 cwd 的 ../ 路径 */
+  assert.ok(!cmd.includes('../'),
+    'beforeBuildCommand 不能用 ../ 相对路径 —— tauri 执行它时的 cwd 是 desktop/，'
+    + '`../xxx` 会解析到仓库外。当前值：' + cmd);
+
+  /* ③ 指向的脚本必须真实存在（按命令里的文件名在 desktop/ 下找） */
+  const m = /(?:^|\s)(\S+\.sh)$/.exec(cmd);
+  assert.ok(m, 'beforeBuildCommand 应当指向一个 .sh 脚本，当前值：' + cmd);
+  const target = path.join(ROOT, 'desktop', m[1]);
+  assert.ok(fs.existsSync(target),
+    'beforeBuildCommand 指向的脚本不存在：desktop/' + m[1]);
+
+  /* ④ 该脚本要被 git 跟踪（否则 CI 全新 checkout 里没有它 —— 同 N-3 那类坑） */
+  const tracked = require('node:child_process')
+    .execSync('git ls-files -- ' + JSON.stringify('desktop/' + m[1]), { cwd: ROOT })
+    .toString().trim();
+  assert.ok(tracked !== '', 'desktop/' + m[1] + ' 必须已 git add（同 N-3：文件不在 index 里，'
+    + 'CI 全新 checkout 就没有它）');
+});
