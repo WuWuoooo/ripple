@@ -1,4 +1,4 @@
-const CACHE = 'ripple-139';
+const CACHE = 'ripple-140';
 const SHELL = [
   './', './index.html', './manifest.webmanifest',
   './css/base.css', './css/layouts.css', './css/components.css', './css/responsive.css',
@@ -14,6 +14,10 @@ const SHELL = [
    */
   './js/version.js', './js/perf.js', './js/log.js', './js/lrc.js', './js/lyricfill.js',
   './js/netease.js',
+  /* 听歌识曲（1.4.0）：顺序与 index.html 一致。afp-wasm.js 约 300 KB，
+     是 SHELL 里最大的单文件；不做预缓存的话离线首开点识曲必然失败。
+     注意 F 段的清单校验会盯着这三条 —— 只改 index.html 不改这里会红。 */
+  './vendor/afp-wasm.js', './vendor/afp.js', './js/recognize.js',
   './js/store.js', './js/player.js', './js/qrcode.js',
   /* 多语言（1.3.5）：语言包必须预缓存，否则离线首开只有中文。
      加新语言时这两行旁边要再补一条 lang/<code>.js。 */

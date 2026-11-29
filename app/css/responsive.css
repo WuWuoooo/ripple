@@ -122,6 +122,13 @@
   .topbar .tb-btn{display:none}
   /* 侧栏折叠行里的主题按钮在这一档才出现（窄屏由顶栏负责） */
   .rail-theme{display:grid}
+  /*
+   * 识曲同理：宽屏档侧栏出现后，用侧栏顶部那颗（在主题按钮左边）；
+   * 顶栏那颗在本档被上面的 `.topbar .tb-btn{display:none}` 收起来了。
+   * 注意 `.rail-identify` 也带 rail-fold 类，所以尺寸/圆角/hover 全部复用，
+   * 这里只负责「什么时候可见」。
+   */
+  .rail-identify{display:grid}
 
   /*
    * 收起态：只把宽度换成图标条的宽度，其余布局全部跟着 --rail-w 走

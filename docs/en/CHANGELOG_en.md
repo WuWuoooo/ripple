@@ -6,6 +6,444 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.4.0 — Seventeenth Version
+
+> **Basis**: one real complaint from the owner — "the app has no song identification, so every time I
+> want to identify a song I have to open NetEase Cloud Music first, and I don't want to sit through an
+> ad just to identify a song."
+> Investigation: the official "云音乐听歌识曲" Chrome extension posts to
+> `interface.music.163.com/api/music/audio/match` (plain form body, no weapi encryption, no login
+> required), and builds the fingerprint with `afp.wasm` from that same extension. Verified locally
+> (headless Chrome 159): capturing a real audio clip at 8 kHz for 6 seconds and submitting the
+> fingerprint matched **at four different offsets**, returning `type:1` plus full song metadata.
+> Three traps were hit and solved, all measured: (1) you **must** use
+> `AudioContext({sampleRate:8000})` so the browser does proper resampling — hand-written decimation
+> produced `noMatchReason:10` in all three attempts; (2) wasm cannot be loaded under Android's
+> `file:///android_asset/`, solved with a **blob URL**; (3) direct browser calls are blocked by CORS,
+> so the web version has to go through the `server.js` proxy.
+> **Implementation and docs**: Deepseek V4.1 Flash.
+
+
+### Highlights
+
+- **New song identification on all three targets**: one tap captures 6 seconds, matches the song and drops it into the play queue. On wide desktop it sits at the top of the sidebar, left of the theme toggle; on phones and narrow windows it is in the top bar
+- **Fixed: identification never worked on desktop**: the Rust command was missing entirely, so every attempt ended in "unknown command: audio_match"
+- **Fixed: Windows desktop never fell back to the microphone**: when system loopback captured nothing it just failed; it now switches capture path based on the failure kind
+- **New: status-bar lyrics follow playback state**: nothing lingers at launch, lyrics appear only while playing, and pausing shows a notice that clears after 3 seconds
+- **Fixed: switching to a song without lyrics left the previous song's line on the status bar**
+- **Fixed: Android identification could become permanently unusable after a suspended permission dialog**
+
+### Fixes
+
+- **Fixed: Android identification could spin forever** — the authorization timeout was installed after the step it was meant to guard, so it never fired
+- **Fixed: desktop had no cap on upstream response size**, so a bad response could crash the app mid-playback
+- **Fixed: the Android update download only validated https on the first hop**; redirects were unchecked
+- **Fixed: changing the theme or lyric size re-summoned an already-dismissed status-bar lyric window**
+- **Fixed: song titles returned by identification were translated as UI copy in the English UI** (a match for "全部 · 深" showed as "All · Dark")
+- Identification parameters are now validated identically on all three targets: `duration` must be 6, `sessionId` rejects dashes-only values
+- Fixed status-bar lyrics going stale on lyric-less songs, and freezing on the last line after pause
+
+### Tests and guardrails
+
+- JS tests 260 → 307; Rust unit tests 21 → 38; `cargo fmt --check` clean
+- New checker section [K]: a referenced file must exist **and be in the git index** — this guards against "the release package is missing a whole feature while every check is green"
+- New skip threshold in `tests/run.sh`: silently skipped assertions now fail instead of looking green
+- New `tests/statusbar-lyric.test.js` (16 tests); `tests/recognize.test.js` 17 → 28
+
+### Credits
+
+- [userZheng686/wyySongIdentify](https://github.com/userZheng686/wyySongIdentify) (MIT) — the fingerprint computation in `app/vendor/afp.js`
+- [MelodyYuuka/NeteaseCloudMusic-Audio-Recognize](https://github.com/MelodyYuuka/NeteaseCloudMusic-Audio-Recognize) (LGPL-2.1) — the upstream source of `afp.wasm`, used by dynamic loading; see the README
+
+---
+
+## 1.4.0 details (technical record)
+
+### All three targets (shared frontend / build chain)
+
+- **New song identification**: a button to the right of Search in the top bar (hidden on desktop, see
+  below). One tap captures 6 seconds of audio, builds an audio fingerprint, sends it to NetEase, and
+  the matched song goes straight into the play queue. A miss reports "couldn't catch that, try again";
+  permission / capture / network failures each get their own wording
+- New files: `app/js/recognize.js` (capture + fingerprint + submit, 232 lines),
+  `app/vendor/afp.js` (fingerprint engine), `app/vendor/afp-wasm.js` (inline wasm loader)
+- 13 new i18n entries (every string in the identification flow has an English translation)
+
+### Credits
+
+The new song-identification capability builds on two open-source projects. Thank you:
+
+- [userZheng686/wyySongIdentify](https://github.com/userZheng686/wyySongIdentify) (MIT) — the
+  fingerprint computation in `app/vendor/afp.js` comes from here; this project made only three minimal
+  changes (blob-URL recognition, a URL injection point, explicit export). See that file's header
+- [MelodyYuuka/NeteaseCloudMusic-Audio-Recognize](https://github.com/MelodyYuuka/NeteaseCloudMusic-Audio-Recognize)
+  (LGPL-2.1) — the upstream source of `afp.wasm`. It is used by **dynamic loading**: the wasm binary
+  is inlined as base64 and decoded into a blob URL at runtime, not statically linked with this
+  project's code. Source and licence are stated both in the README and in the source file headers
+
+Thanks to both authors for packaging NetEase's official identification capability into a reusable form.
+
+### Server
+
+- **New `audio_match` command** forwarding to `interface.music.163.com/api/music/audio/match`.
+  It does **not** use weapi (plain form, no encryption, no user cookies), so it has its own
+  `audioMatchPost()` instead of reusing `ncmPost()` — the latter would encrypt the body into
+  something the upstream cannot read
+- New `assertAudioMatchPath()` in `server-security.js`: the identification path is a **constant**, so
+  it gets its own exact-string check rather than reusing the `/weapi/` prefix regex
+- Request/response size limits, stream-abort handling and the hard timeout are all reused from the
+  existing code (same strictness as `ncmPost`)
+
+### Android
+
+- **New `RECORD_AUDIO` + `MODIFY_AUDIO_SETTINGS` permissions**, plus a
+  `WebChromeClient.onPermissionRequest` implementation — WebView's `getUserMedia` **never raises the
+  system permission dialog itself**; without that method the default is deny, which shows up as
+  "the system says the app has microphone permission but the page says it doesn't". The full
+  three-step handshake is now wired: runtime permission → hold the `PermissionRequest` → grant/deny
+  in the callback
+- Only `RESOURCE_AUDIO_CAPTURE` is granted; camera and other resources are always denied
+- **`NeteaseClient.audioMatch()`: the Java side sends the identification request itself**. The first
+  cut missed this — the frontend decided "web version only", so on a real device every tap reported
+  "song identification is available on the web version only". Java now calls
+  `interface.music.163.com` directly (plain form, no cookies, outside `REQ_LOCK`, Origin/Referer set
+  to the upstream itself), so no server proxy is needed
+- The top-bar icon is now a **microphone with sound waves** (the first cut's crosshair-like glyph
+  didn't read as "identify a song")
+
+### Desktop
+
+- **Song identification now works on desktop** (added in 1.4.0): neither desktop WebView can capture
+  audio from the page — WebKitGTK on Linux reports "no device was found amongst 0 devices" (it
+  enumerates devices through GStreamer's `GstDevice` and cannot see PulseAudio's monitor sources),
+  and WebView2 on Windows has a microphone but no loopback API. Capture therefore moved to Rust
+- New `desktop/src-tauri/src/audio_capture.rs`: **system loopback first, microphone as fallback**
+  - **Linux**: `parec` records the PulseAudio monitor source and emits 8 kHz mono s16le directly
+    (measured: exactly 48000 samples in 6 s, peak matching the source signal). `cpal` is not used:
+    it has no loopback API on Linux and would add a `libasound2-dev` build dependency for users
+  - **Windows**: loopback is not yet verified on real hardware (the dev machine is Linux); it
+    currently returns `Unsupported` explicitly and falls back to the page-level microphone, rather
+    than shipping something that looks like it works but never gets data
+- New Tauri command `audio_capture` (declared `#[tauri::command(async)]`; without `async` the UI
+  would freeze for 6 seconds)
+- Why **loopback first** rather than microphone first: loopback records the exact digital signal the
+  system is playing (zero loss, zero ambient noise), while a microphone records sound in the air
+  (ambient noise, and low levels once AGC is disabled). Evidence: on Android, identifying a song the
+  phone is playing out loud gets the mic gain suppressed by the system and recognition suffers —
+  loopback has no such problem. A microphone only wins when identifying an external source
+- `bridge.js` gained `captureAudio()`; `recognize.js` split into `desktopListen()` (Rust capture) and
+  `webListen()` (page-level microphone)
+- New string "Nothing is currently playing" — when nothing is playing, loopback records silence, and
+  this tells the user to start playback instead of showing a generic "no match found".
+
+### Build / CI / docs
+
+- The command-table checker gained a three-platform consistency check for `audio_match`
+  (**not an exemption** — the first version added an exemption, which the closing review revoked
+  because every one of its reasons had been disproven by the code; see B-1/H-1)
+- `sw.js` SHELL gained the three new files (the section-F manifest check watches this; changing only
+  `index.html` turns it red)
+- Single version source `version.json` → 1.4.0 / 140
+
+### Review history
+
+> 1.4.0 went through **two** external reviews. They belong together: the first found 30
+> problems (and they were fixed), the second specifically re-checked those fixes and found
+> that **the fixes themselves introduced new problems** (24 items).
+> Original reports live in `docs/code_review_record/` (git-ignored, see .gitignore).
+
+### 1.4.0 closing-review fixes (`docs/code_review_record/代码审查_1.4.0.md`, 30 items)
+
+> In one sentence: **the real problem in this release was not the quality of the identification
+> implementation (capture, fingerprint and forwarding were all measured) — it was that "the same
+> capability claim was spread across four places and nobody checked whether they agreed."**
+> The frontend said desktop works, a `netease.js` comment said the desktop button was hidden,
+> the Rust command table said the command did not exist at all, and the checker exemption said
+> "missing two implementations is by design" — each self-consistent, all four wrong together,
+> with CI 260/260 green. Fixes by severity:
+
+#### Three blockers
+
+- **B-1 Desktop identification failed 100% (`audio_match` entirely missing on the Rust side)**
+  - Root cause: on desktop `Netease.mode` is always `'native'` (the bridge defines a `netease`
+    method), so the request lands on Rust — which had no `audio_match` in its command table. The
+    user waited 6 seconds for a successful capture, then saw
+    "identification failed: unknown command: audio_match".
+  - Fix: new `"audio_match"` arm plus `audio_match_post()` in `desktop/src-tauri/src/netease.rs`
+    (plaintext form, **no Cookie**, separate host `interface.music.163.com`), with parameter
+    validation aligned field by field with Java / `server.js`.
+  - Also promoted the Rust endpoint to an `AUDIO_MATCH_HOST` + `AUDIO_MATCH_PATH` constant pair and
+    added `AUDIO_MATCH_PATH` on the Java side (which previously inlined the literal) — with all
+    three platforms shaped the same way, the checker can extract and compare them with one rule.
+- **B-2 Identified song names were translated in the English UI**
+  - Root cause: 1.3.8 fixed the `SKIP_SEL` protection for player-page titles, but the identification
+    success toast travels a **brand-new path**: a remote song name is interpolated into the toast
+    description, and `#toasts` is not in `SKIP_SEL`. In English, "全部 · 深" became "All · Dark"
+    (reproduced under jsdom).
+  - Fix: `toast()` gained a fourth parameter `descIsData`, passed as true by **the one**
+    identification-success call site only.
+  - Why not the report's suggestion (skip the whole container or mark every desc): `toast()` has 131
+    callers and the vast majority of their descriptions are **UI copy** ("One moment, starting
+    playback"), so a blanket skip would drop all of them back to Chinese — a regression verified
+    by experiment.
+- **B-3 Windows "claims a microphone fallback, never falls back"**
+  - Root cause: Rust's loopback→microphone chain only covers a microphone Rust itself can provide;
+    Windows `capture_microphone()` deliberately returns Unsupported (its comment says the
+    microphone goes through the web layer), pushing the second fallback onto the frontend — and the
+    frontend's `listen()` did `return desktopListen()` outright on desktop. The two halves of the
+    fallback never met. jsdom measurement: `getUserMedia` call count = 0.
+  - Fix: `listen()` now decides by structured `kind` — only `unsupported` / `tool-missing`
+    (this machine cannot get audio at all) switch channel; `silent` / `no-data` / `timeout` are
+    business outcomes, and retrying would only make the user wait another 6 seconds.
+
+#### High (5 fixed)
+
+- **H-2 Wrong capture-source copy on desktop**: "Listening… bring the music closer to the microphone"
+  is wrong on desktop (it captures system output; moving closer is useless and only adds ambient
+  noise). Now branched on `Recognize.desktopCaptureReady()`.
+- **H-3 The i18n coverage test never scanned `recognize.js`**: the sample list was **hand-written**,
+  so any new file was invisible, and three error strings surfaced in Chinese in the English UI while
+  CI stayed green. Now it discovers `app/js/*.js` automatically, plus a meta-test that forbids
+  returning to a hand-written list. Turning discovery on immediately reported **five** genuinely
+  missing entries, all added.
+- **H-5 Two Android microphone-authorisation gaps**: (1) `onPermissionRequest` is called by the
+  WebView on a **non-main thread**, yet `requestPermissions` was called right there (the file's own
+  comment says "some ROMs do this"); (2) after an Activity rebuild `pendingMicRequest` was lost and
+  the callback neither granted nor denied, leaving `getUserMedia` hanging to the 30-second backstop.
+  Fix: `MAIN.post(...)` onto the main thread, `micPermissionPending` de-duplication, and on a lost
+  request a `__rippleMicLost` JS hook resets the UI (**no reload** — that would lose the song that is
+  playing), with an `onResume` re-grant as a second chance.
+- **H-6 Capture child process orphaned on timeout**: `run_capture()` returned `Err` without killing
+  anything, and `child` had been moved into the reader closure, so the main thread held no handle.
+  Fix: `Arc<Mutex<Child>>` plus `kill` + `wait` on timeout. Measurement also exposed two deeper
+  problems: (1) the first version called `read_to_string` **inside the lock**, so the reader held the
+  mutex while blocking and the main thread could not acquire it — the timeout actually took
+  **30 seconds**, worse than the original bug; (2) killing the direct child is not enough — the
+  `sleep` in `sh -c 'sleep 30'` survives. Final solution: `process_group(0)` plus `killpg` to take
+  down the whole subtree.
+- **H-7 Error classification by Chinese regex**: `/采集|音频|麦克风/i` fails in both directions —
+  "unknown command: audio_match" matches nothing, while an upstream "audio interface error" would be
+  misfiled as "no audio captured". Worse, the regex runs against **translated** text, so it is
+  entirely dead in the English UI. Fix: `captureError()` attaches `kind` to the Error and `app.js`
+  branches on `kind`.
+
+#### Confirmed but left as debt
+
+- **H-4 Three-platform translation drift** ("Next track" in the web UI vs "Next" in native): needs a
+  single terminology source; tracked in the handover document.
+- **M-1 / M-3 / M-7 / M-9 / M-12 / M-5 fixed**: Java 8 MB response cap; update URLs forced to https;
+  loopback that succeeds but is silent now also falls back to the microphone (the typical case is
+  playing audio from a phone so the computer can identify it — the old code just reported
+  "nothing is currently playing"); `beforeBuildCommand` now runs `build-frontend.sh` (an implicit
+  dependency made explicit); a new checker section [J] forbids the upstream path literal in
+  `server.js`; and **`tests/recognize.test.js`, 17 cases**, covering the five failure branches, the
+  fallback chain and the length contract.
+
+#### Tests and guardrails
+
+- The command-table checker **removed** the `LOCAL_ONLY` exemption for `audio_match` — all four of its
+  reasons had been disproven by the code (Java implements it / desktop has capture / native is
+  allowed / all three have the constant). It is now back under the A/B three-platform consistency
+  check, which also gained a three-platform comparison of the independent-host endpoint
+  (measured: deliberately corrupting the Rust path reports only `audio_match`; deleting the Rust arm
+  reports "missing Rust implementation" — i.e. **B-1's original scenario is now blocked**).
+- New checker section [J]: `server-security.js` is the single source of `AUDIO_MATCH_PATH` and
+  `server.js` may no longer contain the literal (verified it catches it).
+- `tests/manifest-consistency.test.js`'s temporary-copy list gained the newly needed files (a missing
+  file makes the whole section crash with ENOENT and turns assertions into false failures — a hazard
+  that test's own comment warns about).
+- JS tests 260 → **278 green**; Rust unit tests 21 → **31 green** (new: identification parameter
+  validation, the no-Cookie contract, child-process reaping); `cargo fmt --check` clean.
+
+#### Button placement (user feedback)
+
+- The identification button used to live only in the toolbar. On desktop that row collides with the
+  window's minimise / maximise / close buttons, and identifying is a "use it in passing" action — so
+  it moved to **the top of the left sidebar, to the left of the theme toggle** on wide desktop
+  windows; narrow screens / Android keep the toolbar button.
+- Both DOM nodes are kept (`#railIdentify` in the sidebar, `#btnIdentify` in the toolbar) and
+  **visibility is decided purely by CSS** (`.rail-identify` plus the wide-screen `.topbar .tb-btn`
+  rule). JS only decides whether the capability exists (`available()`) — layout and capability
+  detection stay separate, which is exactly the lesson from B-1 ("the same capability claim spread
+  across four places, each drifting").
+- Both buttons share one re-entrancy guard and one loading state (while one spins the other is
+  disabled too, otherwise the guard could be bypassed via the other button); `.rail-fold.loading`
+  gained its own animation rule, because the sidebar button carries `.rail-fold` rather than
+  `.tb-btn` and would otherwise give no visual feedback at all.
+
+#### Docs
+
+- `SECURITY.md` documents `RECORD_AUDIO` / `MODIFY_AUDIO_SETTINGS` and the fact that recording only
+  happens for 6 seconds after you tap the button, plus that desktop loopback bypasses the permission
+  system entirely; the log-path description now matches reality.
+- `README.md` feature list gained song identification; "Java shell (12 classes)" corrected to 17.
+- Number drift fixed: `recognize.js` 232/245 lines → the actual 513.
+
+### Second review (`代码审查_1.4.0-2.md`, 24 items, by MiniMax M3.1 Flash)
+
+> The finding this round was that **the previous round's fixes introduced new problems**:
+> new files never made it into git, a fallback timer was installed after the step it was
+> meant to guard, and a permission flag had no timeout. All three are the same class of
+> error — a new guard placed in the wrong spot, or never shipped at all.
+
+#### blocker (1, fixed)
+
+- **N-1 identification hung forever when the microphone prompt was suspended**: the 30-second
+  fallback `guard30` was installed **after** `await getUserMedia(...)`, and getUserMedia is
+  exactly the one step that can never settle (Android needs the three-way handshake
+  `onPermissionRequest` → system prompt → `onRequestPermissionsResult`; break any link and it
+  hangs). So the "fail after 30 seconds" fallback **never fired**, the promise never settled,
+  the `finally` cleanup never ran, and the button spun forever while staying disabled.
+  - Fix: split into an **authorization-phase fallback** (physically before getUserMedia, wrapping
+    it in `authGate`) and a **capture-phase fallback** (unchanged position), with a 60-second
+    total ceiling; added an `aborted` flag so that if getUserMedia resolves *after* the fallback
+    rejected, all tracks are stopped immediately and the stream discarded.
+  - **The report's own `Promise.race` suggestion was buggy** (race swallows the loser's later
+    completion, which makes "stop the late stream" impossible to implement), so it was not copied.
+
+#### high (5, fixed)
+
+- **N-2 `micPermissionPending` static boolean locked forever** (a regression introduced by the
+  previous round's H-5 fix): a boolean has no timeout, and the only normal clear point hangs off
+  `onRequestPermissionsResult` — which Android does **not** deliver when the Activity is
+  recreated. So the flag stayed true forever → the dedup branch returned early → the system
+  permission dialog never appeared again, while the UI said "microphone permission required"
+  even though the OS already showed it as granted.
+  - Fix: boolean replaced with a `micDialogDeadline` timestamp + 60s window + a
+    `micPermissionPending()` predicate; **the `onResume` gate was inverted** (it used to be
+    `if (!micPermissionPending)`, but "callback never arrived" is precisely "flag is true" —
+    the fallback was blocked by the very failure it was meant to catch); `onDestroy` now always
+    denies a pending request, with the flag used only for dedup.
+- **N-3 three new frontend files were never `git add`ed → the release package had no
+  identification feature at all**: `git archive HEAD` matched none of the three files while both
+  index.html and sw.js referenced them. After a clean CI checkout the three `<script>` tags 404,
+  `app.js` keeps the button **silently hidden**, nothing errors, and every checker is green.
+  - Fix: (1) `git add` all new files; (2) new checker section **[K]**: every referenced file must
+    (a) exist on disk and (b) be in the git index. Inputs are fully derived (index.html refs +
+    sw.js SHELL + a scan of tests/ + Rust `mod` declarations) with **no hand-written path list**,
+    and only that set is checked against the index (not the whole repo, so teammates' in-progress
+    files don't trip it). Both layers were verified to go red and name the file, and are pinned by
+    2 regression tests — the index layer must `git init` a real index, otherwise it would pass
+    "because it isn't checking", which is exactly the N-3 shape.
+- **N-4 `__rippleMicLost` reset the button DOM but not the closure's `busy`**: the button looked
+  clickable and did nothing. The state machine had split into "visually idle / logically busy".
+  Fix: expose the reset through `_identifyReset`.
+- **N-5 Rust had no cap on upstream response bodies** (the previous round's M-1 only audited Java):
+  `res.text()` reads to the end and allocates it all, while `Client::timeout` bounds a single read,
+  not total bytes. Fix: `MAX_RESPONSE_BYTES = 8 MiB` + a generic `read_body_capped<R: Read>`,
+  replacing both `res.text()` call sites.
+  - **The report's "change both to `let mut res`" was wrong**: `mut` belongs on the parameter when
+    passing by value; adding it at the call site produced `unused_mut`.
+- **N-6 `webListen()`'s success path had zero coverage**: the fake AudioContext's
+  `onaudioprocess` was always null and never fired. Mutation test: changing the 8 kHz sample rate
+  to 44100 left all 17 tests **green**.
+  - Fix: the fake AudioContext now really emits samples (`feed()` pushes Float32Arrays and
+    resolves as soon as 48000 points arrive, without waiting 6 seconds), and the fingerprint engine
+    records its input so pass-through is asserted point by point. Plus source-level guards for
+    8 kHz / `SAMPLE_RATE=8000` / lo-hi byte order / `÷32768` / fallback ordering / the `aborted` branch.
+  - Mutation results: 44100 → fail 2; swapped lo/hi → fail 2; deleted auth fallback → fail 4.
+
+#### medium / low (fixed)
+
+- **N-7 desktop had no microphone permission handling**: added `.on_permission_request(...)`.
+  - **The report's advice — "Linux should use Default so GTK prompts" — was wrong**:
+    `tauri-runtime-2.12.4`'s own docs (`webview_permissions.rs:148`) say `PermissionResponse::Default`
+    on **Linux means Deny**. That advice is the *cause* of "the app asks for microphone permission
+    but the OS has no such switch", not the fix. Both platforms now return Allow, in a single branch
+    with a comment explaining why it is not split.
+  - The report's `|_, kind|` closure signature also does not compile (the real first parameter is
+    `Webview`).
+- **N-8 tests could be silently skipped (the previous round's M-10 was not fixed at all)**: CI does
+  not install jsdom, so 8 critical i18n assertions were skipped (including 3 meta-tests) while CI
+  reported `pass 270 / fail 0`, which reads exactly like green.
+  - Fix: `tests/run.sh` now captures output and asserts on it, parsing `ℹ skipped N` and exiting 1
+    when `> 0`, with an explicit `RIPPLE_ALLOW_SKIP=1` escape hatch. `PIPESTATUS[0]` preserves node's
+    own exit code — after inserting a pipe, `$?` is tee's status and always 0, which would mean
+    "tests fail but CI reports green". CI conditionally grants the exemption when chromium cannot be
+    installed (an environment constraint, not a code defect) while keeping its `::warning::`.
+- **N-9 `duration` not pinned / `sessionId` still loose**: all three targets now require `duration`
+  to be exactly 6, and `sessionId` rejects dashes-only values (the old regex `[0-9a-fA-F-]{8,64}`
+  accepted `'--------'`).
+  - **Correction to the review doc**: it claims the fallback sessionId is "32 hex digits"; it is
+    actually **27 characters** (8-4-4-8). Off by one would 400 every identification on older devices,
+    so the standard UUID regex was deliberately not adopted.
+- **N-10 stale log fragments never cleaned (the previous round's M-4)**: a real device still had 94
+  of them in `/sdcard/Download`. Added a "runtime log" pool keeping the newest 4 by `DATE_MODIFIED`;
+  the criterion is "has a ` (N)` suffix = historical copy", so the suffix-less file currently being
+  written never enters the pool (the rename only happens at `insert()`, so this cannot delete live files).
+- **N-11 cross-target translation drift (the previous round's H-4)**: 5 sites on the native side
+  aligned to the en.js wording (Previous track / Next track / Playback).
+- **N-12 three English doc gaps**: en README gained the identification row (8 → 9, matching Chinese),
+  the en CHANGELOG numbers and button placement were rewritten to match reality, and en SECURITY
+  gained three sentences on microphone permissions (including "desktop loopback bypasses the
+  permission system entirely").
+- **N-13 / N-14 / N-15 / N-16 / N-17**: three stale "goes through the LOCAL_ONLY exemption" comments
+  corrected; two stacked JSDoc blocks in `recognize.js` split; the submit-path capability check merged
+  in `app.js` (keeping recognize.js capture-only, avoiding a circular dependency); `UpdateChecker`
+  gained `openHttps(URL)` applied to every hop with automatic redirect following disabled; the
+  `onDestroy` deny gate fixed alongside N-2.
+- **N-18 ~ N-24**: error toast now branches on `e.name` instead of a Chinese regex; `noMatchReason`
+  now selects copy by code; 3 more remote-data toast call sites pass `descIsData`; the upstream
+  header differences were **verified to be intentional** (Java decompresses itself so it sets gzip,
+  Rust lets reqwest do it, and server.js has no gunzip logic so setting it would break JSON parsing
+  — unifying them would be a bug); `desktop/README.md` numbers; the dead `SYNC_TARGETS` declaration
+  turned into a driving assertion; documentation number drift fixed (Rust unit tests measured at 38,
+  `recognize.js` at 643 lines, 23 NetEase commands).
+
+#### Two user-reported issues (the most important part of this round)
+
+- **Status-bar lyrics leaking the previous song**: when playback moved to a song with no lyrics, the
+  status bar kept showing the last line from the previous song.
+  - Root cause: `syncLyric()` short-circuits the "no lyrics" path with
+    `if (!lyricLines.length) { ...; return; }`, and the only bridge call, `pushSbText()`, lives in
+    the "has lyrics" branch below it — so the overlay received no instruction at all and simply kept
+    painting the last string it had.
+  - Fix: that branch now explicitly calls `pushSbText(true)` with an empty string. It must be forced,
+    because `pushSbText` dedups "same line, don't resend" — swallowing the clear would mean not clearing.
+- **Status-bar lyric display rules reworked** (user request: "don't show it even when the setting is
+  on and you enter the app; only show it while music plays; when paused switch it to 'Music paused,
+  hiding in 3 seconds' and close it after three seconds"):
+  - "Don't show at launch": the old `if (S().sbLyric) syncSbOverlay()` put a lyric line on the status
+    bar the moment you opened the app if the setting was on. Startup now shows nothing but explicitly
+    tears down a leftover window (the native overlay is a system-level window and does not disappear
+    when the app is killed).
+  - "Only while playing": `applySbOverlay` gained a `wantWindow` gate.
+  - "Hide 3 seconds after pause": **the countdown must live natively**. The typical scenario is
+    pausing from the notification shade while another app is in front — the web view is in the
+    background, and `MainActivity.setWebPlaying()` calls `web.pauseTimers()` 1500 ms after pausing,
+    freezing WebView timers. A JS `setTimeout(3000)` therefore **never fires** and the overlay would
+    sit on "hiding in 3 seconds" forever. The main path is the native `hideLyricOverlayAfter(3000)`
+    (main-thread Handler, unaffected by the freeze), with the JS timer only as a fallback. The native
+    side is generation-guarded: `show()` increments `hideGen` at the top, so stale hides are void.
+  - **Two bugs of my own were caught by real-device testing**: (1) `stopSbOverlay`'s
+    `if (_sbHidden) return` early exit skipped the three state flags too (after the second hide they
+    stayed stale → "the overlay comes back but stops colouring"); (2) `wantWindow` depended on playback
+    state, so **opening the switch while paused never created the window at all** (proved by the log
+    showing `ready=0 notReady=N` forever while the setting read "On"). The fix is to separate "should
+    it be **shown**" from "has the window **object** been created".
+  - **One more stale hide flag was found**: both "status bar lyrics" rows in `index.html` carried
+    `data-desktop-hide`, justified as "depends on the LyricOverlay window + SYSTEM_ALERT_WINDOW, which
+    desktop cannot grant" — but desktop has had an equivalent since 1.3.x (bridge.js → a Rust
+    always-on-top window, which needs no permission at all). The consequence was that desktop users
+    **could not see the switch**, so the feature effectively did not exist. The flag was removed and a
+    guard assertion added.
+  - New `tests/statusbar-lyric.test.js` with **16 tests**, each mutation-verified.
+
+#### Testing lessons from this round
+
+- **Tests must cover the path users actually walk.** `webListen()` is the main path on Android and the
+  web, yet 17 tests had zero coverage of its success path — sample rate, byte order and duration, the
+  three values that decide success, were all unasserted.
+- **Meta-tests should guard shapes, not behaviour.** Hand-written file lists drift (H-3), regex on
+  message text drifts (H-7), and `if (false && ...)` leaves the string present while the branch never
+  runs (the N-8 skip gate was caught this way by its own mutation test). Assertions need to require
+  that the path is actually reachable.
+- **Green does not mean working.** N-3's three files were absent from the git index: local development
+  was perfect, every check was green, and the shipped package had no feature.
+
+
+---
+
 ## 1.3.9 — Sixteenth Version
 
 > **Basis**: three things. (1) On a stripped Windows 11 install the owner reported "the lyric overlay

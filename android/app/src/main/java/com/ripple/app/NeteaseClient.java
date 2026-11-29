@@ -41,6 +41,27 @@ import java.util.zip.GZIPInputStream;
 final class NeteaseClient {
 
     private static final String HOST = "https://music.163.com";
+    /*
+     * 听歌识曲（1.4.0）的上游主机。
+     *
+     * 为什么单独一个常量而不是复用 HOST：识曲只在
+     * interface.music.163.com 上提供，打 music.163.com 那个 path 会 404。
+     * 两者也**不能**共用一个变量 —— host 是「这个请求要不要加密」这条
+     * 不变式的一半：HOST 的所有请求都走 weapi 加密，AUDIO_MATCH_HOST
+     * 的所有请求都是明文。混成一个变量，以后谁加错命令就没人分得清。
+     */
+    private static final String AUDIO_MATCH_HOST = "https://interface.music.163.com";
+    /**
+     * 识曲的上游路径。
+     *
+     * 提成常量是为了让三端「同一份事实」在代码里形状一致：Node 有
+     * server-security.js 的 AUDIO_MATCH_PATH、Rust 有 AUDIO_MATCH_PATH，
+     * Java 原先是在方法里直接拼字面量 —— 三个形状各异的写法让
+     * check-manifest-consistency.js 的路径提取器一条都认不出来
+     * （1.4.0 审查 B-1：豁免一删，一致性检查立刻红）。
+     * 现在三端都是「HOST 常量 + PATH 常量」，提取规则只有一种。
+     */
+    private static final String AUDIO_MATCH_PATH = "/api/music/audio/match";
     /** 网易云只认自己的 Referer，且要 pc 版 UA 才完整返回数据 */
     private static final String UA =
             "Mozilla/5.0 (Linux; Android 13; SM-G991B) AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -219,6 +240,219 @@ final class NeteaseClient {
         if (path.contains("..")) throw new Exception(bad);
     }
 
+    /**
+     * 听歌识曲：把网页算好的指纹提交给 interface.music.163.com（1.4.0）。
+     *
+     * ===== 与 post() 的三处根本不同 =====
+     *
+     * | 维度 | post() | 本方法 |
+     * |---|---|---|
+     * | 上游 | music.163.com/weapi/ | interface.music.163.com/api/music/audio/match |
+     * | 加密 | weapi 双层 AES + RSA | **明文 form，不加密** |
+     * | 凭据 | 带用户 cookie 与 csrf_token | **完全不带**（上游不需要，带了也只是白白送出去） |
+     *
+     * ===== 为什么不复用 REQ_LOCK =====
+     *
+     * REQ_LOCK 的存在理由是「cookie 快照 → 发请求 → 合并 Set-Cookie」这条
+     * 读改写链必须原子（见字段注释）。识曲**不碰 cookie**，没有这条链，
+     * 所以不需要进锁 —— 进了反而会把 6 秒的音频识别卡在别人的登录请求后面，
+     * 用户看到的是「识曲转圈比别人的搜索还慢」。
+     *
+     * ===== 参数校验 =====
+     *
+     * 与 server.js 的 audio_match 保持同一套判据（两边都改才一致）：
+     * rawdata 必须是 base64 且在长度上限内；duration **必须等于 6**；
+     * sessionId 形如 UUID / 至少含十六进制。任何一条不过就抛错 —— 抛出的
+     * message 会经 HttpBridge 回到网页并 toast 出来，所以要跟语言走（用 L10n）。
+     */
+    private String audioMatch(JSONObject p) throws Exception {
+        String b64 = p.optString("rawdata", "");
+        /*
+         * 指纹实测 1000~2300 字符（6 秒取样，随内容浮动）。
+         * 上限给 64KB 是留冗余，真实指纹不会到这个量级 ——
+         * 这条上限存在的意义只有一个：不让这个命令变成任意大 POST 的中转。
+         */
+        if (b64.isEmpty() || b64.length() > 65536) {
+            throw new Exception(L10n.t("识别数据异常（原始指纹为空或过大）",
+                    "Invalid audio data (fingerprint is empty or too large)"));
+        }
+        /* 只允许 base64 字符集（含 padding），挡掉换行 / 空格 / 任何注入尝试 */
+        for (int i = 0; i < b64.length(); i++) {
+            char c = b64.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+                    || (c >= '0' && c <= '9') || c == '+' || c == '/' || c == '=';
+            if (!ok) {
+                throw new Exception(L10n.t("识别数据异常（不是合法的音频指纹）",
+                        "Invalid audio data (not a valid audio fingerprint)"));
+            }
+        }
+        /*
+         * ===== duration 必须**钉死等于 6**（审查 1.4.0 · N-9）=====
+         *
+         * 这里原来是 optInt 后 clamp(1, 15)，也就是「1~15 都放行」。
+         * 但 recognize.js:22-26 把这件事写成了实测铁律：
+         * **上传的 duration 必须与实际取样秒数一致**（SAMPLE_SECONDS = 6）。
+         * 实测「上传 5 但给 6 秒数据」上游必回 noMatchReason:10，
+         * 而用户看到的是「没听清，再试一次」—— 一个必然失败的重试建议。
+         *
+         * 前端已经恒传 6（recognize.js:336 / 558），所以这个校验对正常路径
+         * 没有任何影响；它挡的是「绕过前端直接调这条桥」的调用方 —— 那种请求
+         * 生成出来就注定匹配不上，不该被静默接受。
+         *
+         * 为什么不改成「按 rawdata 长度交叉校验」：指纹是变长的（1000~2300
+         * 字符随内容浮动），长度反推不出取样秒数。SAMPLE_SECONDS 是**唯一**
+         * 的事实源，钉死它比猜一个换算公式可靠。
+         */
+        final int SAMPLE_SECONDS = 6;
+        int dur = p.optInt("duration", SAMPLE_SECONDS);
+        if (dur != SAMPLE_SECONDS) {
+            throw new Exception(L10n.t(
+                    "识别参数异常（取样时长必须是 " + SAMPLE_SECONDS + " 秒）",
+                    "Invalid recognition parameters (sample duration must be "
+                            + SAMPLE_SECONDS + "s)"));
+        }
+        String sid = p.optString("sessionId", "");
+        /*
+         * ===== sessionId 校验要真的挡住垃圾值（审查 1.4.0 · N-9）=====
+         *
+         * 原来的判据是「长度 8..64 + 只允许 [0-9a-fA-F-]」，问题在于
+         * **纯连字符也能通过**：
+         *     node -e "console.log('--------'.match(/^[0-9a-fA-F-]{8,64}$/)!==null)"
+         *     → true
+         * 于是 "-------...-" 这种明显不是 ID 的串照样被当成合法会话，
+         * 请求发出去才由上游给一个 4xx。
+         *
+         * 现在要求两种形态之一（都是本项目真实会产出的）：
+         *   · 标准 UUID（crypto.randomUUID()）：
+         *     8-4-4-4-12，共 36 字符
+         *   · 老 WebView 的 fallback（netease.js:935-938 _fallbackSessionId）：
+         *     32 位十六进制 + 3 个连字符，形如 aaaaaaaa-bbbb-cccc-dddddddd
+         * 两条都**必须含十六进制字符**，所以全连字符的串两类都不满足。
+         *
+         * 为什么给 fallback 单独留形状而不是一刀切强制 UUID：老 WebView 上
+         * 没有 crypto.randomUUID，硬要 36 位标准 UUID 会让老设备识曲直接 400 ——
+         * 这是 N-9 副作用里点名要避免的。fallback 的形状同样是「足够熵」的，
+         * 它只是**不是**安全用途的 ID（见那段前端注释）。
+         */
+        if (!isValidSessionId(sid)) {
+            throw new Exception(L10n.t("识别会话无效", "Invalid identification session"));
+        }
+
+        StringBuilder form = new StringBuilder()
+                .append("sessionId=").append(Weapi.urlEncode(sid))
+                .append("&algorithmCode=shazam_v2")
+                .append("&duration=").append(dur)
+                .append("&rawdata=").append(Weapi.urlEncode(b64))
+                .append("&times=2")
+                .append("&decrypt=1");
+        byte[] raw = form.toString().getBytes("UTF-8");
+
+        String url = AUDIO_MATCH_HOST + AUDIO_MATCH_PATH;
+        HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+        try {
+            conn.setRequestMethod("POST");
+            /*
+             * 识曲本身只要 1~2 秒（实测），给 12s 连接 + 20s 读取足够了。
+             * 比 post() 的 18s 略长一点：这条链路上游是另一个网关，
+             * 偶发会慢一拍，没必要让用户在边界上失败。
+             */
+            conn.setConnectTimeout(12000);
+            conn.setReadTimeout(20000);
+            conn.setDoOutput(true);
+            conn.setInstanceFollowRedirects(false);
+            conn.setRequestProperty("User-Agent", UA);
+            /*
+             * Origin / Referer 都用上游自己：等于「同源页面发的请求」。
+             *
+             * 刻意**不**照抄官方扩展的 `origin: chrome-extension://...` ——
+             * 谎称是扩展没有收益（网关不校验），而一旦将来校验，
+             * 我们就成了「伪造来源」。中性值最稳。
+             */
+            conn.setRequestProperty("Origin", AUDIO_MATCH_HOST);
+            conn.setRequestProperty("Referer", AUDIO_MATCH_HOST + "/");
+            conn.setRequestProperty("Accept", "*/*");
+            conn.setRequestProperty("Content-Type",
+                    "application/x-www-form-urlencoded; charset=UTF-8");
+            conn.setRequestProperty("Accept-Encoding", "gzip");
+            /*
+             * 注意：**没有** Cookie 头。这是本方法与 post() 最重要的差别，
+             * 也是最容易被「顺手补上」的地方 —— 加回去会让用户的登录态
+             * 出现在一个完全不需要它的第三方网关上。
+             */
+            conn.setFixedLengthStreamingMode(raw.length);
+            try (java.io.OutputStream os = conn.getOutputStream()) {
+                os.write(raw);
+                os.flush();
+            }
+            return readBody(conn);
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    /**
+     * sessionId 是否可接受（审查 1.4.0 · N-9）。
+     *
+     * 只认本项目真实会产出的两种形状，共同点是**必须含十六进制字符** ——
+     * 这一条就挡掉了原来那个「纯连字符也能过」的洞：
+     *   · 标准 UUID：8-4-4-4-12（crypto.randomUUID()，现代 WebView）；
+     *   · fallback：8-4-4-8 共 27 字符（netease.js:935-938，老 WebView）。
+     *
+     * 为什么不写成一整条复杂正则：两种形状的连字符位置**不同**
+     * （UUID 是 8-4-4-4-12，fallback 是 8-4-4-8），硬凑成一条会变成
+     * 两个可选分支 + 回溯，可读性还不如一个小方法。分开写也让「哪条形状是
+     * 为老设备留的」这件事一眼可见 —— 以后要废弃 fallback 时删那一段即可。
+     */
+    private static boolean isValidSessionId(String sid) {
+        if (sid == null) return false;
+        /* 普通 UUID（36 字符，5 段十六进制） */
+        if (sid.length() == 36
+                && isHex(sid, 0, 8) && sid.charAt(8) == '-'
+                && isHex(sid, 9, 13) && sid.charAt(13) == '-'
+                && isHex(sid, 14, 18) && sid.charAt(18) == '-'
+                && isHex(sid, 19, 23) && sid.charAt(23) == '-'
+                && isHex(sid, 24, 36)) {
+            return true;
+        }
+        /*
+         * 老 WebView fallback：8-4-4-8 共 **27** 字符。
+         *
+         * 27 这个数字是实测出来的，不是数错的：netease.js:935-938 的
+         * _fallbackSessionId 是 hex(8) + '-' + hex(8).slice(0,4) + '-' +
+         * hex(8).slice(0,4) + '-' + hex(8)，四段分别 8/4/4/8 → 8+1+4+1+4+1+8 = 27。
+         * 写这段时先按「4 段都是 8」的直觉写了 28，跑 node 实测才发现不对 ——
+         * 这里特意把算式留在注释里，免得下次又按直觉改回 28。
+         */
+        if (sid.length() == 27
+                && isHex(sid, 0, 8) && sid.charAt(8) == '-'
+                && isHex(sid, 9, 13) && sid.charAt(13) == '-'
+                && isHex(sid, 14, 18) && sid.charAt(18) == '-'
+                && isHex(sid, 19, 27)) {
+            return true;
+        }
+        return false;
+    }
+
+    /** [from, to) 区间内全是十六进制字符 */
+    private static boolean isHex(String s, int from, int to) {
+        if (to > s.length()) return false;
+        for (int i = from; i < to; i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+                    || (c >= 'A' && c <= 'F');
+            if (!ok) return false;
+        }
+        return true;
+    }
+
+    /**
+     * 响应体读取上限：8 MB。
+     *
+     * 与 server.js 的 MAX_UPSTREAM_BODY 同量级。歌单/评论这类接口的
+     * 正常响应最大也就几百 KB，8 MB 留了足够冗余。
+     */
+    private static final int MAX_RESPONSE_BYTES = 8 * 1024 * 1024;
+
     private static String readBody(HttpURLConnection conn) throws Exception {
         int code = conn.getResponseCode();
         InputStream in = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
@@ -228,7 +462,31 @@ final class NeteaseClient {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[8192];
         int n;
-        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        /*
+         * 累计字节上限（1.4.0 审查 M-1）。
+         *
+         * 旧实现无上限：一个异常/恶意的上游响应就能让 App 无限读下去，
+         * 直到 OOM 被杀 —— 而用户正在听歌，表现是「播着播着突然闪退」，
+         * 完全看不出跟某次请求有关。
+         *
+         * 入口侧（audioMatch 的 64KB rawdata 校验）只管请求体；
+         * 出口这侧之前是空的，等于只防了进不防出。
+         * server.js 早就有 MAX_UPSTREAM_BODY，Java 侧补齐同一口径。
+         */
+        int total = 0;
+        while ((n = in.read(buf)) > 0) {
+            total += n;
+            if (total > MAX_RESPONSE_BYTES) {
+                try {
+                    in.close();
+                } catch (Throwable ignored) {
+                }
+                throw new Exception(L10n.t(
+                        "上游响应体过大（超过 8MB），已中断读取",
+                        "Upstream response too large (over 8MB), read aborted"));
+            }
+            bos.write(buf, 0, n);
+        }
         in.close();
         return bos.toString("UTF-8");
     }
@@ -442,6 +700,27 @@ final class NeteaseClient {
             }
             // 私人 FM（未登录可用的无限电台兜底）
             case "personal_fm": return post("v1/radio/get", "{}");
+            /*
+             * 听歌识曲（1.4.0）。
+             *
+             * ===== 为什么它不能走 post() =====
+             *
+             * post() 做三件事：weapi 双层 AES 加密、拼 csrf_token、带用户 cookie。
+             * 识曲接口三样都不吃（实测裸 form + 空登录态就返回 200），
+             * 走 post() 会把请求体加密成上游看不懂的东西。而且上游是
+             * **另一个主机** interface.music.163.com，不是 music.163.com。
+             *
+             * ===== 为什么不走服务端代理 =====
+             *
+             * 网页版是浏览器直连同源、由 server.js 代理转发；APK 里没有服务端，
+             * 只能自己发。这与「三端命令表」的关系见 scripts/check-manifest-
+             * consistency.js 里 audio_match 的豁免理由。
+             *
+             * 参数由网页算好（app/js/recognize.js）：rawdata 是指纹 base64。
+             * 这里逐字段重建请求体，不把网页传来的 JSON 原样透传 ——
+             * 透传等于让网页决定上游收到什么，绕过本方法所有校验。
+             */
+            case "audio_match": return audioMatch(p);
             // 原 raw 命令（网页可传任意 /weapi/ 路径）已删除：前端从未使用，留着等于
             // 一旦页面被注入就能以用户身份调用任意接口（含改歌单、改资料等写操作）。
             default:

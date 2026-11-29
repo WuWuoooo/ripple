@@ -715,6 +715,79 @@ fn safe_mode() -> bool {
     false
 }
 
+/// 听歌识曲：采集 6 秒音频（1.4.0）。
+///
+/// # 为什么桌面端必须由 Rust 采集
+///
+/// Android 走网页层 `getUserMedia` 就够了，但桌面端两款 WebView 都做不到：
+///   · Linux（WebKitGTK）：实测 `getUserMedia` 报
+///     `no device was found amongst 0 devices` —— 它用 GStreamer 的
+///     `GstDevice` 枚举设备，认不到 pulse 的 monitor 源；
+///   · Windows（WebView2）：麦克风能用，但**环回**（录系统自身播放）
+///     网页层完全没有 API。
+///
+/// 所以这里由 Rust 采集，详细取舍见 `audio_capture` 模块头。
+///
+/// # 返回值
+///
+/// 成功：`{ ok: true, pcm: "<base64 s16le>", silent: bool, source: "<设备名>" }`
+/// 失败：`{ ok: false, kind: "unsupported|tool-missing|no-data|timeout", detail: "..." }`
+///
+/// **不抛 Err**：Tauri 命令抛 Err 时前端拿到的是一段字符串化的错误，
+/// 而这里需要把「失败类型」结构化地带回去（前端要按类型给不同文案）。
+/// 用 `Ok(带 ok 字段的对象)` 是更合适的形状。
+///
+/// # (async) 为什么必须有
+///
+/// 采集要 6 秒，而且 `parec` 子进程会 blocking 读 stdout。
+/// `#[tauri::command]` 默认跑主线程 —— 不加 (async) 会把整个 UI 冻住 6 秒
+/// （窗口拖不动、按钮没反应）。1.3.9 修过同样的坑（14 个命令全在主线程），
+/// 这里不能再犯。
+#[tauri::command(async)]
+fn audio_capture() -> serde_json::Value {
+    use ripple_desktop::audio_capture::{capture, CaptureError};
+
+    /*
+     * base64 编码在 Rust 侧做，而不是把裸字节丢给 JSON。
+     *
+     * 理由：Tauri 的 IPC 是 JSON。`Vec<u8>` 会序列化成 `[1,2,3,...]` 的
+     * 数字数组 —— 96000 字节膨胀成约 30 万字符的 JSON，解析开销和内存
+     * 都是 base64（128 KB 字符串）的几倍。而前端要的本来就是 base64
+     * （直接交给 `Netease.audioMatch`），所以在这里一次转好最省。
+     */
+    match capture() {
+        Ok(c) => {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&c.pcm);
+            serde_json::json!({
+                "ok": true,
+                "pcm": b64,
+                "silent": c.silent,
+                "source": c.source,
+            })
+        }
+        Err(e) => {
+            /*
+             * kind 与 detail 分开：前端按 kind 选文案，detail 只进日志。
+             * 把 detail 直接塞给用户是本项目明确反对的（用户看不懂
+             * "parec: Connection failure" 这种诊断串）。
+             */
+            let kind = match &e {
+                CaptureError::Unsupported(_) => "unsupported",
+                CaptureError::ToolMissing(_) => "tool-missing",
+                CaptureError::NoData(_) => "no-data",
+                CaptureError::Timeout(_) => "timeout",
+            };
+            eprintln!("[CAPTURE] 采集失败: {}", e.diagnostic());
+            serde_json::json!({
+                "ok": false,
+                "kind": kind,
+                "detail": e.diagnostic(),
+            })
+        }
+    }
+}
+
 /// 与 Android `HttpBridge.setLang` 同签名：前端切语言时把语言码推进原生层。
 ///
 /// Android 那边是写进 SharedPreferences（重启后由 `L10n.init` 读回）；
@@ -1600,8 +1673,109 @@ fn acquire_single_instance(_dir: &std::path::Path) -> bool {
     true
 }
 
+/*
+ * ================= 麦克风权限：桌面端唯一的网页层权限处理（N-7） =================
+ *
+ * 背景：1.4.0 之前桌面端**零**权限处理 —— capabilities 里只有 core:event:*
+ * 和 core:window:*，`tauri::Builder` 链上没有 `.on_permission_request(...)`，
+ * 全文件 grep 零命中。后果按平台分成两种，都不好用：
+ *
+ *   · Linux（WebKitGTK）：Rust 环回不可用时前端回退到 `webListen()` →
+ *     `getUserMedia` → 权限请求 → 没人处理 → WebKitGTK 兜底**直接拒绝**。
+ *     用户看到的是「需要麦克风权限」，可打开系统设置**根本没有这个开关**
+ *     （桌面 Linux 没有运行时权限模型）。
+ *   · Windows（WebView2）：兜底行为是「不 SetState，让 WebView2 自己弹」，
+ *     所以行为取决于 WebView2 版本和系统策略，与 Linux 不一致。
+ *
+ * # 为什么按平台给不同的答案（报告里那条建议我没照做）
+ *
+ * 审查报告的原始建议是「Linux 用 Default 让 GTK 自己弹、Windows 用 Allow」。
+ * 读完上游源码后这个前提不成立，所以改成：**Linux 和 Windows 都给 Allow**。
+ *
+ * 取证（本地 registry 源码，tauri 2.12.7 / wry 0.57.3）：
+ *
+ *   ① `tauri-2.12.7/src/manager/webview.rs:315-334`
+ *      没注册 handler 时，`pending.permission_request_handler` 整个不会被装上，
+ *      等于「交给 wry 自己走默认」；注册了才逐条问。所以在了注册之后，
+ *      我们给出的每个非 Default 答案都是**确定行为**，不再依赖平台兜底。
+ *
+ *   ② `wry-0.57.3/src/webkitgtk/mod.rs:594-660`（`connect_permission_request`）
+ *      这是**整个 N-7 的关键**：WebKitGTK 收到 UserMediaPermissionRequest 时，
+ *      只有 handler 返回 Default 才 `return false`（"let WebKitGTK show
+ *      default prompt"）。而 WebKitGTK 在**没有宿主 GTK 应用**（Tauri 就是
+ *      这种：没有 GtkApplication 级别的 user-media 权限 UI）时，返回 false
+ *      的默认结果是**拒绝**，不会弹任何框。
+ *      → 报告说的「Linux 上 Default 会让 GTK 自己弹框」在最常见的场景里是错的，
+ *        它正是「用户看到『需要麦克风权限』但系统里没有开关」这个体验的来源。
+ *
+ *   ③ `wry-0.57.3/src/webview2/mod.rs:596-610`
+ *      Windows 侧 Default 是注释里明写的 "Do nothing, let WebView2 show default
+ *      prompt"，这时能不能弹取决于 WebView2 Runtime 版本与系统隐私设置，
+ *      在部分环境里会静默拒绝，表现与 Linux 的「无声失败」一样难查。
+ *
+ *   ④ `tauri-runtime-2.12.4/src/webview_permissions.rs:132-151`
+ *      `PermissionResponse::Default` 的文档自己写着 "**Linux**: The default
+ *      behavior is [`Self::Deny`]" —— 这一行直接推翻「Linux 用 Default」。
+ *      顺带记一笔：报告引用的 `webkitgtk/mod.rs:628-631` 在 0.57.3 里正好落在
+ *      处理 Microphone 的那段 match 上，但那段注释说的是「handled=false 时
+ *      交给 WebKitGTK」，不是「GTK 会给我们弹框」。
+ *
+ *   ⑤ 平台分支要不要留？"Default 在 Linux = Deny、在 Windows = 继续平台流程"
+ *      这个差异是真实存在的（见 ④）。但既然我们已经决定「两种情况都要放行」，
+ *      这个分支就没有行为价值了 —— 留着它只会让人以为两个平台真的不同，
+ *      下次有人照着注释去改就会把 Windows 的静默拒绝放回来。
+ *
+ *      **所以这里刻意只有一个分支**，并且用注释说明白为什么不分。
+ *
+ * # 安全性：直接 Allow 是不是在绕过权限
+ *
+ * 不是「绕过」，是「桌面端根本没有可绕过的运行时权限模型」：
+ *   · Linux：录音设备由用户组（audio/pulse）与 PipeWire/PulseAudio 管，
+ *     GTK 层没有 per-app 权限；Mac/Windows 才有系统级麦克风开关（见下）。
+ *   · Windows：**系统级**隐私设置（设置 → 隐私 → 麦克风）依然生效，
+ *     `COREWEBVIEW2_PERMISSION_STATE_ALLOW` 只是「WebView2 不拦」，
+ *     它拦不住操作系统的麦克风总开关。这与浏览器里点「允许」等价。
+ *   · macOS：`WKUIDelegate` 的 media capture 回调只决定 WebView 层，
+ *     真正的系统授权仍走 `TCC`（首次弹系统框）。本回调不改变 TCC 行为。
+ *
+ * 关键约束：这个回调**只在新增权限请求时触发**（上游文档明写）。用户在
+ * 平台层持久拒绝过一次之后，浏览器会记住那个偏好、不再问我们 —— 所以
+ * 它不会变成「用户拒绝后我们每次强行放行」。
+ *
+ * # 只放行 Microphone，其余一律 Default
+ *
+ * 识曲只用到麦克风。摄像头 / 位置 / 通知这些桌面端一个都没用到，放行它们
+ * 等于白送能力面（与本项目 capabilities 里「按需最小授权」的取向冲突）。
+ * `PermissionKind` 是 `#[non_exhaustive]` 的，所以必须带 `_` 分支。
+ */
+fn permission_response(kind: tauri::webview::PermissionKind) -> tauri::webview::PermissionResponse {
+    use tauri::webview::{PermissionKind, PermissionResponse};
+    match kind {
+        /* 听歌识曲唯一的网页层依赖；环回失败时前端会回退到这里 */
+        PermissionKind::Microphone => PermissionResponse::Allow,
+        /*
+         * 其它一律交回平台默认：
+         * `#[non_exhaustive]` 让「以后 tauri 新增一种权限」自动落进这里，
+         * 而不是编译失败或被我顺手放行。
+         */
+        _ => PermissionResponse::Default,
+    }
+}
+
 fn main() {
     tauri::Builder::default()
+        /*
+         * 注册到 Builder 链（不是单个 webview 的 builder）：桌面端有两个
+         * webview（主窗口 + 歌词窗），而权限请求只可能来自主窗口里的页面。
+         * 挂在 app 层一次覆盖全部，避免「歌词窗以后要麦克风时忘了加」。
+         *
+         * 签名必须与上游一致 —— 这是逐字核对过 `app.rs:1890-1899` 的：
+         * `F: Fn(Webview<R>, PermissionKind) -> PermissionResponse`
+         *                       + Send + Sync + 'static`
+         * 第一个参数是 `Webview`（不是 `&Webview`，也不是 AppHandle），
+         * 这也是最容易凭记忆写错的地方（报告里的示例就少了它，直接抄会编译不过）。
+         */
+        .on_permission_request(|_webview, kind| permission_response(kind))
         .setup(|app| {
             // 数据目录：各平台标准配置目录下的 ripple
             //   Linux:   ~/.config/ripple
@@ -1631,6 +1805,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             netease,
+            /* 听歌识曲的音频采集（1.4.0），见 audio_capture 模块头 */
+            audio_capture,
             notify,
             /* 原生层多语言：前端切语言时推进来，见 i18n 模块注释 */
             set_lang,

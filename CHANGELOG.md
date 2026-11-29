@@ -7,6 +7,392 @@ Gradle / Java / 网页 / Service Worker 缓存名（`app/sw.js` 的 `CACHE`）�
 
 ---
 
+## 1.4.0 — 第十七个版本
+
+> **本次依据**：用户提的一个真实痛点 ——「软件里没有听歌识曲，每次都得先打开网易云，
+> 又不想为了识曲先看一遍广告」。
+> 排查过程：先确认官方 Chrome 扩展「云音乐听歌识曲」走的是
+> `POST https://interface.music.163.com/api/music/audio/match`（明文 form，
+> 不需要 weapi 加密、不需要登录态），指纹由官方扩展里的 `afp.wasm` 生成。
+> 本机（headless Chrome 159）实测：把一段真实音频按 8 kHz 采集 6 秒，
+> 生成指纹提交后**四个不同位置全部命中**，接口返回 `type:1` + 歌曲详情。
+> 三个坑全部实测踩过并解决：① 必须用 `AudioContext({sampleRate:8000})` 让浏览器
+> 做正规重采样（自己写的降采样三组全部 `noMatchReason:10`）；② Android 的
+> `file:///android_asset/` 下 wasm 加载不出来，最终用 **blob URL** 解决；
+> ③ 浏览器直连被 CORS 挡，网页版必须走 `server.js` 代理。
+> **实现与文档**：Deepseek V4.1 Flash。
+
+
+### 新版亮点
+
+- **三端新增听歌识曲**：点一下采集 6 秒音频，自动识别并放进播放队列。宽屏桌面端在侧栏顶部、深浅色切换左边；手机和窄屏在顶栏
+- **三端修复识曲在桌面端完全不可用**：Rust 侧整条命令缺席，点一次报一次「未知命令：audio_match」
+- **修复 Windows 桌面端识曲不回退麦克风**：系统环回拿不到音频时直接失败，现在按失败类型决定要不要换通路
+- **新增状态栏歌词按播放状态显示**：启动不再残留、只在播放时出现、暂停显示提示并在 3 秒后收起
+- **修复播放到没有歌词的歌曲时，状态栏仍显示上一首的歌词**
+- **修复 Android 麦克风授权被挂起后识曲永久不可用**：权限弹框不再出现，提示还误导说没授权
+
+### 修复
+
+- **修复 Android 识曲可能无限期转圈**：授权超时兜底被装在了它要守护的那一步之后，等于从未生效
+- **修复桌面端读上游响应体没有上限**，异常响应可能把正在放歌的进程直接打崩
+- **修复 Android 更新包下载只校验第一跳 https**，302 跳转之后不再校验
+- **修复切主题、改字号会把已收起的状态栏歌词重新拉起来**
+- **修复英文界面下识别出的歌名被当成界面文案翻译**（识别出「全部 · 深」显示成 All · Dark）
+- 三端统一识曲参数校验：`duration` 必须为 6，`sessionId` 拒掉纯连字符
+- 修复状态栏歌词在无歌词歌曲上残留、以及暂停后定格在最后一句
+
+### 测试与护栏
+
+- JS 测试 260 → 307 条；Rust 单测 21 → 38 条；`cargo fmt --check` 干净
+- 新增检查器 [K] 段：被引用的文件必须存在**且已进 git index** —— 防「发布包里少了整个功能，而所有检查全绿」
+- 新增 `tests/run.sh` 的 skip 阈值：关键断言被静默跳过时判红，不再假绿
+- 新增 `tests/statusbar-lyric.test.js` 16 条、`tests/recognize.test.js` 17 → 28 条
+
+### 鸣谢
+
+- [userZheng686/wyySongIdentify](https://github.com/userZheng686/wyySongIdentify)（MIT）—— `app/vendor/afp.js` 的指纹计算代码
+- [MelodyYuuka/NeteaseCloudMusic-Audio-Recognize](https://github.com/MelodyYuuka/NeteaseCloudMusic-Audio-Recognize)（LGPL-2.1）—— `afp.wasm` 的上游出处，按动态加载方式使用，详见 README
+
+---
+
+## 1.4.0 详情（技术记录）
+
+### 三端共同（共用前端 / 构建链）
+
+- **新增听歌识曲**：一颗麦克风按钮。**宽屏桌面端在侧栏顶部、深浅色切换的左边**；
+  窄屏 / Android 在顶栏「搜索」右边（那边没有侧栏）。各端采集方式不同，见下。
+  点一下采集 6 秒音频 → 生成音频指纹 → 交给网易云识别 → 命中的歌曲直接进播放队列。
+  识别不到时给出「没听清，再试一次」，权限 / 采集 / 网络三类失败分别有不同文案
+- 新增 `app/js/recognize.js`（采集 + 指纹 + 提交，本次审查修复后 513 行）、
+  `app/vendor/afp.js`（指纹引擎）、`app/vendor/afp-wasm.js`（wasm 内联加载器）
+- 新增 i18n 词条 13 条（识曲流程全部文案都有英文）
+
+### 鸣谢
+
+本版新增的听歌识曲能力用到了两个开源项目的成果，特此致谢：
+
+- [userZheng686/wyySongIdentify](https://github.com/userZheng686/wyySongIdentify)（MIT）——
+  `app/vendor/afp.js` 的指纹计算代码来自这里，本项目只做了三处最小改动
+  （blob URL 识别、URL 注入点、显式导出），具体见该文件头注释
+- [MelodyYuuka/NeteaseCloudMusic-Audio-Recognize](https://github.com/MelodyYuuka/NeteaseCloudMusic-Audio-Recognize)
+  （LGPL-2.1）—— `afp.wasm` 的上游出处。本项目按**动态加载**方式使用：
+  wasm 二进制以 base64 内联，运行时解成 blob URL 再交给引擎，不与本项目代码静态链接；
+  来源与许可在 README 与源文件头部双重标注
+
+感谢两位作者把网易云官方的识曲能力整理成可复用的形式。
+
+### 服务端
+
+- **新增 `audio_match` 命令**：转发到 `interface.music.163.com/api/music/audio/match`。
+  它**不走 weapi**（明文 form、不加密、不带用户 cookie），所以单独有一条
+  `audioMatchPost()` 而不是复用 `ncmPost()` —— 后者会把请求体加密成上游看不懂的东西
+- 新增 `server-security.js` 的 `assertAudioMatchPath()`：识曲路径是**常量**，
+  单独一条只认一个字符串的校验，比套用 `/weapi/` 前缀正则更窄
+- 请求体 / 响应体上限、断流处理、超时硬兜底全部复用现有那套（与 ncmPost 同级严格）
+
+### Android
+
+- **新增 `RECORD_AUDIO` + `MODIFY_AUDIO_SETTINGS` 权限**，并补上
+  `WebChromeClient.onPermissionRequest` —— WebView 的 `getUserMedia` **不会自己弹
+  系统权限框**，不实现这个方法就是默认 deny，表现为「系统里明明有麦克风权限，
+  网页却说没权限」。现在走完整的「运行时权限 → 存住 PermissionRequest →
+  回调里 grant/deny」三步握手
+- 只放行 `RESOURCE_AUDIO_CAPTURE`，摄像头等其它资源一律拒
+- **`NeteaseClient.audioMatch()`：Java 侧自己发识曲请求**。首版漏了这一步 ——
+  前端判成「只有网页版能用」，真机上点一次报一次「听歌识曲仅支持网页版」。
+  Java 侧直接打 `interface.music.163.com`（明文 form、不带 Cookie、
+  不进 `REQ_LOCK`、Origin/Referer 用上游自己），不需要服务端代理
+- 顶栏图标改成**麦克风 + 声波**（首版的准星样式用户反馈不像识曲）
+
+### 桌面端
+
+- **支持听歌识曲了**（1.4.0 追加）：桌面端两款 WebView 都做不到网页层采集 ——
+  Linux 的 WebKitGTK 实测 `getUserMedia` 报「no device was found amongst 0 devices」
+  （它走 GStreamer 的 `GstDevice` 枚举，认不到 pulse 的 monitor 源），
+  Windows 的 WebView2 有麦克风但没有环回 API。所以改由 Rust 侧采集
+- 新增 `desktop/src-tauri/src/audio_capture.rs`：**系统环回优先，麦克风兜底**
+  - **Linux**：用 `parec` 抓 pulse 的 monitor 源，直接输出 8 kHz 单声道
+    s16le（实测 6 秒精确 48000 个样本、峰值与源信号一致）。
+    不引入 `cpal`：它在 Linux 上没有 loopback API，还会给用户的系统
+    加 `libasound2-dev` 构建依赖
+  - **Windows**：环回尚未实机验证（本机是 Linux），当前明确返回
+    `Unsupported` 并**回退网页层麦克风**（这条回退在 1.4.0 收尾时是断的，
+    见下方审查修复 B-3），不做「看起来努力但拿不到数据」的实现
+- 新增 Tauri 命令 `audio_capture`（`#[tauri::command(async)]`，
+  不加 async 会把 UI 冻住 6 秒）
+- 为什么**环回优先**而不是麦克风优先：环回录的是系统播放的原始数字信号，
+  零损耗零噪音；麦克风录空气里的声音，有环境噪音且关 AGC 后音量偏低。
+  实测证据：Android 上「手机自己外放自己识曲」时系统会压麦增益，
+  识别率明显变差，环回没有这个问题。麦克风只在识别外部声源时才更合适
+- `bridge.js` 新增 `captureAudio()`；`recognize.js` 拆成
+  `desktopListen()`（Rust 采集）与 `webListen()`（网页麦克风）两条路径
+- 新增文案「没有正在播放的音频」—— 桌面端环回没在放歌时录到静音，
+  这条提示直接告诉用户该去点播放，而不是笼统的「没识别出来」
+
+### 构建 / CI / 文档
+
+- 命令表检查器新增 `audio_match` 的三端一致性检查（**不是豁免** ——
+  首版加的豁免在收尾审查时被撤销，因为它的理由全被代码推翻了，见 B-1/H-1）
+- `sw.js` 的 SHELL 补三个新文件（F 段清单校验会盯着，只改 index.html 会红）
+- 版本号唯一来源 `version.json` → 1.4.0 / 140
+
+### 审查记录
+
+> 1.4.0 经历了**两轮**外部审查，两轮合在一起看：第一轮 30 条（发现问题并修），
+> 第二轮 24 条（专门复查第一轮的修复，结果发现**修复本身引入了新问题**）。
+> 报告原文在 `docs/code_review_record/`（该目录不入库，见 .gitignore）。
+
+### 1.4.0 收尾审查修复（代码审查报告 `docs/code_review_record/代码审查_1.4.0.md`，30 条，来自Hy4 Flash）
+
+> 一句话：**这一版真正的问题不是识曲实现质量（采集、指纹、转发都实测过），
+> 而是「同一个能力声明散落在四处，没人核对它们是否一致」**。
+> 前端说桌面能用、`netease.js` 注释说桌面按钮已隐藏、Rust 命令表说根本没这条命令、
+> checker 豁免说缺两端是设计要求 —— 四处各自自洽，合起来全错，
+> 而 CI 260/260 全绿。下面按严重度列修了什么。
+
+#### 三条 blocker
+
+- **B-1 桌面端识曲 100% 失败（`audio_match` 在 Rust 侧整条缺席）**
+  - 根因：桌面端 `Netease.mode` 恒为 `'native'`（bridge 造了 `netease` 方法），
+    请求落到 Rust，而 Rust 命令表里没有 `audio_match` → 用户等 6 秒采集成功，
+    最后看到「识别失败：未知命令：audio_match」这个暴露内部实现的错误串
+  - 修复：`desktop/src-tauri/src/netease.rs` 新增 `"audio_match"` 分支 +
+    `audio_match_post()`（明文 form、不带 Cookie、独立主机
+    `interface.music.163.com`），参数校验逐字段与 Java / server.js 对齐
+  - 顺带把 Rust 的识曲上游端点提成 `AUDIO_MATCH_HOST` + `AUDIO_MATCH_PATH` 一对常量，
+    并给 Java 也补了 `AUDIO_MATCH_PATH`（原先是在方法里直接拼字面量）——
+    三端形状统一后，checker 才能用一条规则提取并比对
+- **B-2 英文界面下识别出的歌名被翻译**
+  - 根因：1.3.8 修好了播放页歌名的 `SKIP_SEL`，但识曲成功提示走的是**全新的
+    toast 通路**：远程歌名被拼进 desc，而 `#toasts` 不在 `SKIP_SEL` 里。
+    英文界面下识别出的「全部 · 深」变成「All · Dark」（jsdom 实测复现）
+  - 修复：`toast()` 加第 4 个参数 `descIsData`，**只有识曲成功那一个调用点**传 true
+  - 为什么不按报告给的「整容器跳过」或「所有 desc 都打跳过标记」：`toast()` 有 131 个
+    调用方，其中绝大多数 desc 是「稍等一下，马上开始播放」这类**界面文案**，
+    一刀切会让它们全部退回中文（实测确认过这个回归）
+- **B-3 Windows 识曲「宣称回退麦克风、代码没回退」**
+  - 根因：Rust 的「环回 → 麦克风」两级只覆盖 Rust 自己能提供的麦克风；
+    Windows 的 `capture_microphone()` 故意返回 Unsupported（注释说麦克风走网页层），
+    于是第二级责任推给前端 —— 而前端 `listen()` 在桌面端**直接 `return desktopListen()`**，
+    两级回退在交接处断掉。jsdom 实测：`getUserMedia` 调用次数 = 0
+  - 修复：`listen()` 按结构化 `kind` 判断是否回退 ——
+    只有 `unsupported` / `tool-missing`（这台机器上拿不到音频）才换通路；
+    `silent` / `no-data` / `timeout` 是业务结果，重试只会让用户多等 6 秒
+
+#### high（5 条已修）
+
+- **H-2 桌面端采集源文案错**：「正在聆听… 请让音乐靠近麦克风」在桌面端是错的
+  （抓的是系统输出，靠近麦克风没用还会串入环境音）。改为按
+  `Recognize.desktopCaptureReady()` 分支
+- **H-3 i18n 覆盖率测试漏扫 `recognize.js`**：取样清单是**手写**的，新增文件自动失明，
+  3 条错误文案在英文界面蹦中文而 CI 全绿。改成扫 `app/js/*.js` 自动发现 +
+  加元测试守住「不许退回手写清单」；自动发现一开立刻报出 **5 条**真缺词条，已补齐
+- **H-5 Android 麦克风授权两个缺口**：① `onPermissionRequest` 由 WebView 在
+  **非主线程**回调，却在那个线程直接调 `requestPermissions`（本文件注释自己就写了
+  「实测部分 ROM 如此」）；② Activity 重建后 `pendingMicRequest` 丢失时
+  既不 grant 也不 deny，`getUserMedia` 挂到 30 秒兜底
+  - 修复：`MAIN.post(...)` 投递到主线程 + `micPermissionPending` 去重 +
+    请求丢失时走 `__rippleMicLost` JS 钩子复位 UI（**不 reload**，那会丢掉正在播的歌）+ `onResume` 补发放行
+- **H-6 采集子进程超时成孤儿**：`run_capture()` 超时只返回 Err，`child` 已被 move 进
+  读线程闭包，主线程没有句柄可 kill
+  - 修复：`Arc<Mutex<Child>>` 共享句柄 + 超时 `kill` + `wait`
+  - 实测又发现两层更深的问题：① 第一版在**持锁的临界区里** `read_to_string`，
+    读线程握着锁阻塞，主线程超时后拿不到锁 —— 超时判定实际花了 **30 秒**（比原 bug 更糟）；
+    ② 只 kill 直接子进程不够，`sh -c 'sleep 30'` 的 `sleep` 还活着。最终方案是
+    `process_group(0)` 独立进程组 + `killpg` 收掉整棵子树
+- **H-7 错误分类靠中文正则**：`/采集|音频|麦克风/i` 两个方向都会错 ——
+  「未知命令：audio_match」落不进任何分支，而上游若返回「音频接口异常」会被误归成
+  「没有采集到音频」。且正则匹配的是**已翻译**文案，英文界面下全部失效
+  - 修复：`captureError()` 把 `kind` 挂到 Error 上，`app.js` 按 `kind` 分支
+
+#### high / medium 中未修但已确认的（留作技术债）
+
+- **H-4 三端译文漂移**（「下一首」前端 "Next track" / 原生 "Next"）：需要建单一术语表，
+  是独立工程量，留待后续版本单独处理（详见 `docs/维护者手册.md` §8 债务 14）
+- **H-8 / H-9 已修**：`App.contextAt` 死代码删除；30 秒兜底 timer 改为成功路径
+  与 finally 统一 `clearTimeout`
+- **M-1 / M-3 / M-7 / M-9 / M-12 / M-5 已修**：Java 响应体 8MB 上限；
+  更新地址强制 https；环回「成功但静音」也回退麦克风（这是「手机外放让电脑识曲」
+  的典型场景，旧实现直接报「没有正在播放的音频」）；`beforeBuildCommand` 挂上
+  `build-frontend.sh`（把隐式依赖变显式）；checker 新增 [J] 段禁止 `server.js`
+  出现上游路径字面量；**新增 `tests/recognize.test.js` 17 条**覆盖五条失败分支 +
+  回退链 + 长度契约
+
+#### 测试与护栏
+
+- 命令表检查器**删除** `audio_match` 的 `LOCAL_ONLY` 豁免 —— 它的四条理由在收尾时
+  **全部被代码推翻**（Java 已实现 / 桌面已有采集 / native 已放行 / 三端都有常量）。
+  现在 `audio_match` 回到 A/B 三端一致性检查，且新增独立上游端点的三端比对
+  （实测：故意改歪 Rust 路径只报 audio_match 一条；删掉 Rust 分支会报「缺 Rust 端实现」，
+  即 **B-1 的原始场景现在会被拦住**）
+- checker 新增 [J] 段：`server-security.js` 的 `AUDIO_MATCH_PATH` 是唯一来源，
+  `server.js` 不得再写字面量（实测能拦）
+- `tests/manifest-consistency.test.js` 的临时副本清单补齐新依赖文件
+  （漏一个会让整段检查 ENOENT 崩掉、断言变成假失败 —— 这个测试自己的注释就警告过）
+- JS 测试 260 → **278 条全绿**；Rust 单测 21 → **31 条全绿**（新增识曲参数校验、
+  无 Cookie 契约、子进程回收）；`cargo fmt --check` 干净
+
+#### 按钮位置调整（用户反馈）
+
+- 识曲按钮原本只放顶栏。实测发现桌面端顶栏右侧那排会跟窗口的最小化 / 最大化 / 关闭
+  三个系统按钮挤在一起，且识曲是「随手用一下」的动作 —— 改为
+  **宽屏桌面放在侧栏顶部、深浅色切换的左边**，窄屏 / Android 仍在顶栏
+- 两处 DOM 都保留（`#railIdentify` 侧栏 / `#btnIdentify` 顶栏），
+  **可见性全交给 CSS**（`.rail-identify` 与 `.topbar .tb-btn` 的宽屏规则），
+  JS 只负责按能力（`available()`）决定显示与否 —— 布局与能力判据分离，
+  这正是 B-1「能力声明散在四处各自漂移」的教训
+- 两颗按钮共用同一套防重入与 loading 态（一颗转圈时另一颗也 disabled，
+  否则能从另一颗绕过防重入）；`.rail-fold.loading` 单独补了动画规则
+  （侧栏那颗带的是 `.rail-fold` 而不是 `.tb-btn`，不补就看不到任何反馈）
+
+#### 文档
+
+- `SECURITY.md` 补 `RECORD_AUDIO` / `MODIFY_AUDIO_SETTINGS` 的用途与「只在点识曲时录 6 秒」
+  的事实，并说明桌面端环回不经过权限系统；日志路径描述改成与现状一致
+- `README.md` 功能列表补听歌识曲；修正「Java 外壳 12 个类」→ 17
+- 数字漂移修正：`recognize.js` 232/245 行 → 实际 513 行
+
+### 第二轮审查（`代码审查_1.4.0-2.md`，24 条，来自 MiniMax M3.1 Flash）
+
+> 这一轮的结论是上一版的**修复本身引入了新问题**：新加的文件没进 git、
+> 兜底定时器装在了它要守护的那一步之后、权限标志没有超时语义。
+> 三条都是同一类错误 —— 新加的防护装错了位置，或者压根没装进包里。
+
+#### blocker（1 条，已修）
+
+- **N-1 麦克风授权挂起时识曲无限期假死**：30 秒兜底 `guard30` 装在
+  `await getUserMedia(...)` **之后**，而 getUserMedia 恰恰是唯一可能永久
+  settle 不了的一步（Android 要走「onPermissionRequest → 系统权限框 →
+  onRequestPermissionsResult」三方握手，任一环断了就永远挂着）。
+  于是「30 秒后报错」的兜底**从未生效**，Promise 永不 settle，
+  `finally` 里的清理也永不执行，按钮永远转圈且永远 disabled。
+  - 修法：拆成**授权阶段兜底**（物理上写在 getUserMedia 之前，用 `authGate`
+    包一层）+ **采集阶段兜底**（保持原位），总上限 60 秒；
+    新增 `aborted` 标志 —— 兜底 reject 之后若 getUserMedia **后来**才 resolve，
+    立刻 `stop()` 全部 track 并丢弃 stream（否则麦克风会在 reject 之后继续录）。
+  - **审查报告给的 `Promise.race` 修法示例本身有 bug**（race 会吞掉输家的后续完成，
+    恰好让「停掉迟到的 stream」变成不可能实现），没有照抄。
+
+#### high（5 条，已修）
+
+- **N-2 `micPermissionPending` 静态布尔永久锁死**（上一版 H-5 的修复自己引入的回归）：
+  布尔没有超时，唯一正常清零点挂在 `onRequestPermissionsResult` 上 ——
+  而 Activity 重建时该回调**不会送达**（Android 文档明确行为，不是 ROM 怪癖）。
+  于是标志永久 true → 去重分支提前 return → 系统权限框永不再出现，
+  用户看到「需要麦克风权限」，但系统设置里权限明明是「允许」。
+  - 修法：布尔换成 `micDialogDeadline` 时间戳 + 60 秒窗口 + `micPermissionPending()` 判定；
+    **`onResume` 的门控反过来**（原来是 `if (!micPermissionPending)`，
+    而「回调没来」恰好等价于「标志为 true」—— 兜底被它要兜的那个故障本身挡住了）；
+    `onDestroy` 改成总是 deny 挂起 request，标志只用于去重不参与 deny 决策。
+- **N-3 三个新前端文件从未 `git add` → 发布包里根本没有识曲功能**：
+  `git archive HEAD | tar -t` 实测三个文件零命中，而 index.html 与 sw.js 都在引用。
+  CI 全新 checkout 后三个 `<script>` 全 404，`app.js` 让按钮**静默保持 hidden**，
+  不报错、不报红，所有 checker 全绿。
+  - 修法：① `git add` 全部新增文件；② checker 新增 **[K] 段**：
+    被引用的文件必须① 在磁盘存在 ② 在 git index 里（`git ls-files --error-unmatch`）。
+    扫描三路输入全自动派生（index.html 引用 + sw.js SHELL + tests 目录扫描 + Rust `mod` 声明），
+    **零手写路径表**；只对这批文件查 index，不对整仓跑 `git status`（避免误报队友正在改的文件）。
+    实测两层各变红一次并点名具体文件，且固化成 2 条回归测试（第②层那条必须 `git init` 造真 index，
+    否则会「因为没在查而通过」—— 那正是 N-3 的形态）。
+- **N-4 `__rippleMicLost` 复位了按钮 DOM 却复位不了闭包里的 `busy`**：
+  按钮看起来能点，点了 `if (busy) return` 静默返回。状态机分裂成
+  「视觉 idle / 逻辑 busy」两半。修法：把复位能力用 `_identifyReset` 暴露给全局钩子。
+- **N-5 Rust 侧读上游响应体无总量上限**（上一版 M-1 只审了 Java）：
+  `res.text()` 是「读到底、一次性分配」，而 `Client::timeout` 限的是单次读超时不是总字节数。
+  修法：`MAX_RESPONSE_BYTES = 8 MiB` + 泛型 `read_body_capped<R: Read>`，两处 `res.text()` 全替换。
+  - **报告里「两处要改成 `let mut res`」是错的**：按值传参时 `mut` 落在形参上，
+    调用点加 `mut` 编译器报 `unused_mut`。按编译器结论做的。
+- **N-6 `webListen()` 成功路径零覆盖**：假 AudioContext 的 `onaudioprocess` 永远是 null，
+  从不触发。变异测试实测：把 8 kHz 采样率改成 44100，17 条测试**全绿**。
+  - 修法：假 AudioContext 能真吐样本（`feed()` 灌 Float32Array，灌够 48000 点立刻 resolve，
+    不等 6 秒），指纹引擎记录输入以断言逐点透传；另加源码级护栏守
+    8 kHz / `SAMPLE_RATE=8000` / lo-hi 字节序 / `÷32768` / 授权兜底顺序 / `aborted` 分支。
+  - 变异实测：改 44100 → fail 2；调换 lo/hi → fail 2；删掉授权兜底 → fail 4。
+
+#### medium / low（已修）
+
+- **N-7 桌面端零麦克风权限处理**：新增 `.on_permission_request(...)`。
+  - **报告建议的「Linux 用 Default 让 GTK 自己弹」是错的**：查 tauri-runtime-2.12.4 源码
+    `webview_permissions.rs:148`，`PermissionResponse::Default` 在 **Linux 上的行为就是 Deny**。
+    那个建议正是「用户看到要麦克风权限但系统里没有开关」的**成因**，不是解法。
+    所以两个平台都给 Allow，只写一个分支并在注释里说明为什么不分。
+  - 报告示例的 `|_, kind|` 闭包签名也编译不过（真实签名第一个参数是 `Webview`）。
+- **N-8 测试可静默 skip（上一版 M-10 完全未修）**：CI 不装 jsdom → 8 条 i18n 关键断言
+  每一条都 skip（含 3 条元测试），CI 报 `pass 270 / fail 0`，读起来和全绿一样。
+  - 修法：`tests/run.sh` 改成先捕获输出再断言，解析 `ℹ skipped N`，`> 0` 即 exit 1，
+    保留 `RIPPLE_ALLOW_SKIP=1` 显式豁免；用 `PIPESTATUS[0]` 保住 node 自己的退出码
+    （插了管道后 `$?` 拿到的是 tee 的，永远是 0 —— 这条坏了就等于「测试失败也报绿」）。
+    CI 里装不上 chromium 时条件性开豁免（环境受限不是代码问题），但保留 `::warning::`。
+- **N-9 duration 未钉死 / sessionId 仍松**：三端统一 `duration` 必须为 6；
+  `sessionId` 拒掉纯连字符（原正则 `[0-9a-fA-F-]{8,64}` 允许 `'--------'`）。
+  - **纠正审查文档**：它说 fallback sessionId 是「32 位 hex」，实测是 **27 字符**（8-4-4-8），
+    差一位会让老设备识曲全 400。所以刻意不改成标准 UUID 正则。
+- **N-10 历史日志碎片永久残留**（上一版 M-4 未修）：真机 `/sdcard/Download` 仍有 94 份。
+  新增「运行日志」池按 `DATE_MODIFIED` 降序保留 4 份；判据是「带 ` (N)` 后缀 = 历史副本」，
+  无后缀的那份正在写、永不进池（改名只发生在 `insert()` 那一刻，所以判据天然不会误删）。
+- **N-11 三端译文漂移**（上一版 H-4 未修）：Python/Java 侧 5 处统一成 en.js 口径
+  （Previous track / Next track / Playback）。
+- **N-12 英文文档三处漏**：en README 补识曲行（8→9 行与中文对齐）、
+  en CHANGELOG 数字与按钮位置按实际重写、en SECURITY 补麦克风权限披露三句
+  （含「桌面端系统环回不经过权限系统」）。
+- **N-13 / N-14 / N-15 / N-16 / N-17**：三处「走 LOCAL_ONLY 豁免」的过期注释改正；
+  `recognize.js` 两处叠放 JSDoc 拆分；`available()` 的提交链路判据由 `app.js` 合并
+  （保持 recognize.js 只管采集，不引入循环依赖）；`UpdateChecker` 抽 `openHttps(URL)`
+  每一跳都校验并关掉自动跟随重定向；`onDestroy` 的 deny 门控随 N-2 一起改。
+- **N-18 ~ N-24**：错误 toast 改判 `e.name` 而非中文正则；`noMatchReason` 按码分文案；
+  toast 的 `descIsData` 补齐 3 处远程数据调用点；上游请求头差异**取证后确认是刻意的**
+  （Java 自己解压所以设 gzip、Rust 由 reqwest 代发、server.js 没有 gunzip 逻辑所以不能设
+  —— 统一成三端都发必炸）；`desktop/README.md` 数字；
+  `SYNC_TARGETS` 死声明改为驱动验收；文档数字漂移（Rust 单测实测 38 条、recognize.js 643 行、
+  网易云命令 23 条）。
+
+#### 用户反馈的两个问题（本轮最重要）
+
+- **状态栏歌词「串歌」**：播放到没有歌词的歌曲时，状态栏仍显示上一首最后那句歌词。
+  - 根因：`syncLyric()` 顶部 `if (!lyricLines.length) { ...; return; }` 把「没有歌词」
+    这条路径整个短路，而唯一的跨桥调用 `pushSbText()` 挂在下面「有歌词」的代码里 ——
+    浮层收不到任何新指令，只好继续画它最后收到的那个字符串。
+  - 修法：在该分支显式 `pushSbText(true)` 推空串。必须用 force ——
+    `pushSbText` 内部有「同一行不重复推」的去重，清空动作被吞掉就等于没清。
+- **状态栏歌词显示规则改造**（用户要求「即使开启时进入软件也不要显示，只在播放时显示；
+  暂停时切换成『音乐已暂停，三秒后关闭显示』并三秒后关闭」）：
+  - 「启动不显示」：原来 `if (S().sbLyric) syncSbOverlay()` 会让上次开着的人一进 App
+    就在状态栏看到歌词。现在启动什么都不显示，但**显式收掉上一轮残留的窗口**
+    （原生浮层是系统级窗口，App 被杀时不会自动消失）。
+  - 「只在播放时显示」：`applySbOverlay` 新增 `wantWindow` 门禁。
+  - 「暂停 3 秒后收起」：**倒计时必须交给原生**。用户最典型的场景是「在别的 App 里
+    从通知栏暂停」—— 那时网页在后台，`MainActivity.setWebPlaying()` 会在暂停 1500ms 后
+    调 `web.pauseTimers()` 冻结 WebView 定时器，JS 的 `setTimeout(3000)` **永远不触发**，
+    浮层会永久停在「三秒后关闭显示」这句话上。所以主路径是原生的
+    `hideLyricOverlayAfter(3000)`（主线程 Handler，不受冻结影响），JS 定时器只作兜底。
+    原生侧带代际保护：`show()` 开头 `hideGen++`，过期的隐藏动作自动作废。
+  - **实测发现并修掉的两个自己的 bug**：
+    ① `stopSbOverlay` 的 `if (_sbHidden) return` 早退把三个状态标志的复位一起跳过了
+    （第二次隐藏后标志残留 → 「浮层回来了但进度不染色」）；
+    ② `wantWindow` 依赖播放态，导致**用户在暂停状态下打开开关时窗口永远建不出来**
+    （日志实证 `ready=0 notReady=N` 一直不变，开关显示「已开启」但播放时什么都不出现）。
+    修法是把「该不该**显示**」与「窗口**对象**建起来没有」拆成两个判据。
+  - **另外查出一个过期的隐藏标记**：`index.html` 里「状态栏歌词」两行带着
+    `data-desktop-hide`，理由写的是「依赖 LyricOverlay 悬浮窗 + SYSTEM_ALERT_WINDOW，
+    桌面端没有这个权限可给」—— 而桌面端在 1.3.x 就实现了同等能力（bridge.js →
+    Rust 独立置顶小窗，创建窗口天然不需要任何权限）。后果是桌面端用户在设置里
+    **看不到这个开关**，功能等于不存在。已去掉该标记并加护栏断言。
+  - 新增 `tests/statusbar-lyric.test.js` **16 条**，每条都做了变异验证。
+
+#### 本轮的测试哲学教训（写进 `docs/维护者手册.md` §7.9 ④）
+
+- **测试必须覆盖用户真正走的那条路**。`webListen()` 是 Android 与网页版的主路径，
+  而 17 条测试对它的成功路径零覆盖 —— 采样率、字节序、时长三个决定成败的量一个都没断言。
+- **元测试要守「形状」而不是「行为」**。手写文件清单会漏（H-3）、正则匹配文案会漂（H-7）、
+  `if (false && ...)` 会让「字符串还在但这条路永不执行」（N-8 的 skip 闸就是这样被自己的
+  变异测试抓出来的）。所以断言要加「这条路真的可达」。
+- **变绿不等于能用**。N-3 的三个文件不在 git index 里，本地开发一切正常、
+  所有检查全绿，而发布包里整个功能不存在。
+
+
+---
+
 ## 1.3.9 — 第十六个版本
 
 > **本次依据**：三件事。

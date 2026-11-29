@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Ripple 桌面端基础能力：只开窗口控制与事件监听，不放宽任何文件/网络/路径特权。作用于主窗口。",
+  "description": "Ripple 桌面端基础能力：只开窗口控制与事件监听，不放宽任何文件/网络/路径特权。作用于主窗口。N-7（1.4.0 审查）：这里刻意没有任何 microphone / media 条目，而且不需要加 —— Tauri 2 的 ACL 管的是「前端能调用哪些 Rust 命令」（core:event:* / core:window:* 这些）；网页层 getUserMedia 的麦克风授权走的是另一条机制：WebView2 的 PermissionRequested 事件 / WebKitGTK 的 permission-request 信号，由 main.rs 的 .on_permission_request(...) 在宿主进程里回答，ACL 既不能授予也不能拒绝它。所以 capabilities 里 grep 不到 microphone 是正确状态，不是漏项；在此文件里塞一个不存在的权限标识反而会让 Tauri 启动时校验失败。完整的中文解释与上游源码取证见 main.rs 的 permission_response() 文档块。",
   "windows": [
     "main"
   ],

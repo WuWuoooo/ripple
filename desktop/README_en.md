@@ -4,11 +4,12 @@
   <a href="./README.md">简体中文</a> | <b>English</b>
 </p>
 
-The desktop client for Ripple. It **reuses the entire 8200-line `app/` frontend
-without changing a single line**, adding only a native bridge and a NetEase client
-on the Rust side.
+The desktop client for Ripple. It **reuses the ~21,000-line `app/` frontend without
+changing a single line of source** (`build-frontend.sh` only injects `bridge.js` into
+the copy under `dist/`, never into `app/`), adding only a native bridge and a NetEase
+client on the Rust side.
 
-> **Status: shipped with 1.3.4** (the desktop client and the lyric window go into the same public Release)
+> **Status: shipped with 1.4.0** (the desktop client and the lyric window go into the same public Release)
 >
 > Desktop artifacts (`.deb` / `.AppImage` / `.tar.gz` / `-setup.exe` / `.zip`)
 > are published **in the same public Release** as the Android APK; CI also uploads

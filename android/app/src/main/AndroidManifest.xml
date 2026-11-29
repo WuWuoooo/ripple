@@ -3,6 +3,41 @@
 
     <!-- 在线搜索 / 播放 / 封面 -->
     <uses-permission android:name="android.permission.INTERNET" />
+    <!--
+        听歌识曲（1.4.0）：需要麦克风采集 6 秒音频做指纹。
+
+        ⚠️ 这是**运行时权限**，且是用户敏感度高的一类：
+          · 只在用户点顶栏那颗识曲按钮时才请求，不在启动时问；
+          · WebView 的 getUserMedia 不会自己弹框，必须由
+            WebChromeClient.onPermissionRequest 显式 grant（见 configureWeb）；
+          · 被拒时按钮点下去要有明确文案，不能静默失败。
+        不做别的事：不后台录音、不常驻麦克风 —— 每次识曲结束立刻
+        track.stop()（见 app/js/recognize.js 的 finally）。
+    -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!--
+        MODIFY_AUDIO_SETTINGS —— 保留，但要写清楚它到底为什么在（审查 1.4.0 · L-6）。
+
+        旧的注释自相矛盾：先说「实测不带也能跑」，又说「不带会报
+        NotReadableError」。两句都各有一半道理，凑在一起就没法当依据 ——
+        维护者不知道该不该删它，也不知道删了会怎样。
+
+        事实是这样的三句话：
+          1. 代码里**零引用**：没有任何 Java 调用需要它（grep 不到），
+             它的作用只能来自 WebView / WebAudio 内部路径。
+          2. 不带它时，**大部分 ROM 上识曲照常可用** —— 所以「实测不带也能跑」
+             这句话本身没错，它描述的是我们自己的实测设备。
+          3. 但在部分 ROM 上，WebAudio 侧要关闭自动增益（AGC）之类的
+             音频参数时会被系统拒绝，表现为 getUserMedia 报 NotReadableError
+             —— 也就是「录音设备打不开」，用户侧看到的是「麦克风权限都给了
+             却还是识曲失败」。
+
+        为什么最后决定**保留**而不是删：它是 normal 级权限，安装时不弹框、
+        用户完全无感；后果不对称 —— 留着最坏是权限清单多一行，
+        删掉最坏是某些机型上识曲直接不可用且极难归因。
+        这一条与 SECURITY.md 的权限披露保持一致（N-12 要求英文版同步）。
+    -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Android 13+ 通知权限（播放通知不打断音乐，靠它把通知发出来） -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- 状态栏歌词：需要悬浮窗（在其它应用上层绘制），由用户在系统设置里授权 -->

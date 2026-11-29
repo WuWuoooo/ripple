@@ -231,6 +231,46 @@ final class UpdateChecker {
     }
 
     /**
+     * 打开一个**只允许 https** 的连接（审查 1.4.0 · N-16）。
+     *
+     * 为什么必须抽成方法而不是在各处各写一遍：这条链路是「下载并安装 APK」，
+     * 而真正的地址有两个来源 —— 一个是 GitHub API 给的（第一跳），
+     * 另一个是**上游响应里的 Location 头**（第二跳）。上一版 M-3 只校验了
+     * 第一跳，第二跳仍然裸开连接，于是白名单只挡住了一半。
+     * 以后要是再加跳数，只要继续调这个方法就不会漏。
+     *
+     * 超时/请求头也一并收进来：原来两跳各写一遍，第二跳少设了 Accept，
+     * 这种「抄了一半」正是这类漏洞的温床。
+     *
+     * @throws java.io.IOException scheme 不是 https 时抛出（文案会到用户面前，所以走 L10n）
+     */
+    private static HttpURLConnection openHttps(URL u) throws java.io.IOException {
+        /*
+         * "https".equalsIgnoreCase(u.getProtocol())：URL.getProtocol() 已经
+         * 归一成小写，这里再 IgnoreCase 一次是防御「URL 实现换了」这种极端情况，
+         * 成本为零。
+         */
+        if (u == null || !"https".equalsIgnoreCase(u.getProtocol())) {
+            String actual = u == null ? "null" : u.getProtocol();
+            LogBridge.add(null, "UPDATE", "rejected non-https hop: " + actual);
+            throw new java.io.IOException(L10n.t(
+                    "更新地址必须是 https（实际：" + actual + "）",
+                    "The update URL must use https (got: " + actual + ")"));
+        }
+        HttpURLConnection c = (HttpURLConnection) u.openConnection();
+        c.setConnectTimeout(15000);
+        c.setReadTimeout(30000);
+        /*
+         * 关掉 HttpURLConnection 自己的自动跟随：它跟随重定向时**不经过**
+         * 上面这段校验，等于把刚开的洞又留回去。我们手动跟一跳，每跳都过校验。
+         */
+        c.setInstanceFollowRedirects(false);
+        c.setRequestProperty("Accept", "*/*");
+        c.setRequestProperty("User-Agent", "Ripple-Android");
+        return c;
+    }
+
+    /**
      * 下载安装包到应用专属的 cache 目录。
      *
      * 为什么不用公共 Download 目录：从 Android 10 起写公共目录要走 MediaStore，
@@ -263,25 +303,37 @@ final class UpdateChecker {
                 File dst = new File(dir, "Ripple-" + version + ".apk");
 
                 URL u = new URL(url);
-                c = (HttpURLConnection) u.openConnection();
-                c.setConnectTimeout(15000);
-                c.setReadTimeout(30000);
-                c.setInstanceFollowRedirects(true);
+                /*
+                 * 1.4.0 审查 M-3 + N-16：**每一跳**都必须显式校验 scheme。
+                 *
+                 * M-3 当时只修了第一跳（下面这几行），302 之后那一步是
+                 * `new URL(loc).openConnection()` —— Location 头由上游任意给出，
+                 * 完全没校验。这条路径是**下载并安装 APK**的入口
+                 * （装进来的代码拥有本应用全部权限），所以把校验抽成
+                 * openHttps()，第一跳和每一跳重定向都走它，不再有两份判据。
+                 *
+                 * 以前靠 AndroidManifest 的 cleartextTrafficPermitted=false
+                 * 兜着 —— 那是**隐式**防御，而且只挡 http：传 file:// 时
+                 * 强转 HttpURLConnection 会抛 ClassCastException，被外层 catch
+                 * 吞成「下载失败」，排查时完全看不出真正原因。
+                 * 重定向同理：file:// 目标会在这里变成一句可读的拒绝，
+                 * 而不是一个莫名其妙的类型转换异常。
+                 */
+                c = openHttps(u);
                 /*
                  * GitHub 的下载地址会 302 到 objects.githubusercontent.com。
                  * 手动跟一次，否则某些网络环境下拿到的是空响应。
                  */
-                c.setRequestProperty("Accept", "*/*");
-                c.setRequestProperty("User-Agent", "Ripple-Android");
                 int code = c.getResponseCode();
                 if (code == 301 || code == 302 || code == 307 || code == 308) {
                     String loc = c.getHeaderField("Location");
                     if (loc != null && !loc.isEmpty()) {
                         c.disconnect();
-                        c = (HttpURLConnection) new URL(loc).openConnection();
-                        c.setConnectTimeout(15000);
-                        c.setReadTimeout(30000);
-                        c.setRequestProperty("User-Agent", "Ripple-Android");
+                        /*
+                         * 第二跳同样走 openHttps()：Location 完全由上游决定，
+                         * 不校验就等于第一跳的白名单形同虚设（N-16）。
+                         */
+                        c = openHttps(new URL(loc));
                         code = c.getResponseCode();
                     }
                 }

@@ -238,8 +238,19 @@ html[data-rail="mini"] .rail-foldrow{justify-content:center}
 .rail-theme{display:none}
 
 /*
+ * 听歌识曲（侧栏版，1.4.0）。与 .rail-theme 同一套可见性策略：
+ *   · 默认 display:none —— 手机 / 窄屏没有侧栏，用顶栏那颗 #btnIdentify；
+ *   · 宽屏档（侧栏真正显示时）在 responsive.css 里改成 display:grid。
+ * 放在这一行、主题按钮的**左边**（见 index.html 的 rail-foldrow）。
+ */
+.rail-identify{display:none}
+
+/*
  * 收起态（mini）下两个图标 28+6+28=62px，塞不进 68px 的窄栏里还留白太挤，
  * 所以收起态让它们竖排、居中。
+ *
+ * 1.4.0 加入识曲按钮后这一行最多三颗（68px 栏宽放不下 3×28+2×6=96px 的横排），
+ * 竖排正好合适 —— 这条规则不用改，但**依赖它**：别把 mini 态改回横排。
  */
 html[data-rail="mini"] .rail-foldrow{flex-direction:column;gap:4px}
 

@@ -26,6 +26,16 @@ use crate::weapi;
 
 const HOST: &str = "https://music.163.com";
 
+/// 听歌识曲的**另一个**上游主机。
+///
+/// 它不是 weapi 体系的一部分：明文 form、不加密、不需要登录态。
+/// 与 `server.js` 的 `AUDIO_MATCH_HOST`、`NeteaseClient.java` 的同名常量
+/// 必须保持一致（1.4.0 审查 B-1 就是因为这一端漏了整条命令）。
+const AUDIO_MATCH_HOST: &str = "https://interface.music.163.com";
+
+/// 识曲上游路径。与 `server-security.js` 的 `AUDIO_MATCH_PATH` 同值。
+const AUDIO_MATCH_PATH: &str = "/api/music/audio/match";
+
 /// 与 Java `NeteaseClient.java` 和 `server.js` 完全相同的 UA。
 ///
 /// 网易云会按 UA 判断客户端类型；UA 不一致时部分接口（尤其 song_url）
@@ -151,6 +161,98 @@ impl CookieJar {
             .join("; ");
         self.raw != before
     }
+}
+
+/// 上游响应体的读取上限：8 MB。
+///
+/// 与 `NeteaseClient.java` 的 `MAX_RESPONSE_BYTES` 同量级（那边也是 8 MB）。
+/// 比 `server.js` 的 `MAX_UPSTREAM_BODY`（16 MB）小一档不是笔误：
+/// Node 那边多开一道是因为它还要接别的转发，而桌面端**只**拉 JSON。
+/// 真实响应几十 KB 到几百 KB，8 MB 已经是「正常请求永远撞不到」的水位。
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// 有上限地读取响应体 —— 超限返回 Err，而不是先把整份 body 读进内存再说。
+///
+/// # 为什么不能用 `res.text()`（1.4.0 审查 N-5）
+///
+/// `reqwest::blocking::Response::text()` 的语义是「读到底、一次性分配 String」，
+/// **没有任何字节数上限**。而 `Client::builder().timeout(12s)` 限制的是
+/// **单次读操作的超时**，不是总字节数 —— 一个每秒吐 1 MB 但一直不断流的端点，
+/// 完全可以在 12 秒内把几十 MB 灌进内存。所以「设了超时」不等于「有了上限」，
+/// 这两件事在网络层是正交的。
+///
+/// 1.4.0 之前 Rust 侧被默认「有 weapi 鉴权所以安全」，恰恰这一年新增的
+/// `audio_match` 打的是 `interface.music.163.com` —— 本仓库唯一一个
+/// 上游**不受自己控制、且没有 weapi 加密/签名层**的通道，响应体形状
+/// 完全由对方决定。Java 侧（`MAX_RESPONSE_BYTES` + 累计检查）和
+/// Node 侧（`makeByteCounter`）都补过了，只有 Rust 独缺。
+///
+/// 崩溃形态很难查：桌面端正在放歌时进程突然被 OOM 杀掉，用户看到的
+/// 是「播着播着软件崩了」，和刚才点过一次识曲毫无关联。
+///
+/// # 调用点要不要 `let mut res`
+///
+/// **不用**。审查报告的改法建议里写了「`res` 要改成 `let mut`」，
+/// 那是基于「在调用处直接 `res.read(...)`」的设想；实际实现把 `res`
+/// **按值**交给本函数，`mut` 落在形参 `mut src` 上，所以调用点保持
+/// `let res = ...` 即可。实测 `cargo build` 在保留 `mut` 时会报
+/// `unused_mut`（两处），已按编译器结论去掉。
+///
+/// # 为什么是泛型 `R: Read` 而不是直接收 `Response`
+///
+/// 收 `Response` 的话这个判据**只能靠真实网络去验证**（离线 CI 里等于没有
+/// 覆盖），而它恰恰是最该被守住的那类边界。泛型化之后单测可以直接塞一个
+/// `std::io::Cursor`，把「刚好 8 MB」「8 MB + 1 字节」两种情况都钉死 ——
+/// 实现里那条 `> MAX_RESPONSE_BYTES` 比较一旦被改成 `>=` 或删掉，测试立刻红。
+///
+/// # 为什么最后用 `String::from_utf8` 而不是管 charset
+///
+/// `res.text()` 会按 `Content-Type` 的 charset 解码；这里只认 UTF-8。
+/// 查过 `post()` / `audio_match_post()` 的**全部**调用点：期望的都是 JSON 文本
+/// （各处 `serde_json::from_str`，`song_url` 也是 JSON 里带 URL 字段），
+/// 没有二进制响应，网易云也一律回 UTF-8。将来若要接二进制，必须走
+/// `res.bytes()` + 按 content-type 解码的独立分支，不要在这个函数里加开关
+/// —— 那会让它变成「一半当文本一半当字节」的四不像。
+fn read_body_capped<R: std::io::Read>(mut src: R) -> Result<String, String> {
+    /*
+     * 预分配 64 KB：实测正常响应（status / 歌单 / 评论首页）都在这个量级，
+     * 一次分配到位可以省掉 Vec 的若干次翻倍搬迁；同时它远小于上限，
+     * 不会因为「先要一块 8 MB」而在小响应上浪费内存。
+     */
+    let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = src.read(&mut buf).map_err(|e| {
+            i18n::tf(
+                "读取响应失败：{e}",
+                "Failed to read response: {e}",
+                &[("e", e.to_string())],
+            )
+        })?;
+        if n == 0 {
+            break;
+        }
+        /*
+         * 先判后加：`out.len() + n > MAX` 才是「这次读进来会超」，
+         * 用 `>=` 会把「刚好 8 MB」也判成超限（多拒一个合法边界，
+         * 且没有任何收益）。这条边界有单测钉着。
+         */
+        if out.len() + n > MAX_RESPONSE_BYTES {
+            return Err(i18n::t(
+                "上游响应体过大（超过 8MB）",
+                "Upstream response too large (over 8MB)",
+            )
+            .to_string());
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    String::from_utf8(out).map_err(|e| {
+        i18n::tf(
+            "响应不是合法 UTF-8：{e}",
+            "Response is not valid UTF-8: {e}",
+            &[("e", e.to_string())],
+        )
+    })
 }
 
 /// 上游路径白名单（D-07，1.3.4）。
@@ -289,6 +391,58 @@ impl Client {
         }
     }
 
+    /// 0 条以外的例外：听歌识曲的上游转发。
+    ///
+    /// 与 [`Client::post`] 的**本质差别**（三端一致，见 `server.js`
+    /// `audioMatchPost()` 与 `NeteaseClient.java` `audioMatch()`）：
+    ///
+    ///   · 打的是 interface.music.163.com，不在 weapi 路径体系里；
+    ///   · 明文 form、不做 AES 加密、不拼 csrf_token；
+    ///   · **不带任何 Cookie** —— 这是本方法与 post() 最重要的差别，
+    ///     也是最容易被「顺手补上」的地方：加回去会让用户的登录态
+    ///     出现在一个完全不需要它的第三方网关上。
+    ///
+    /// # 为什么要单独一个方法而不是给 post() 加开关
+    ///
+    /// post() 的三件事（加密、csrf、带 cookie）识曲一样都不吃，
+    /// 加开关会让那个函数变成「一半 weapi 一半不是」，以后谁读都得先
+    /// 判断现在处于哪一半。分开写，两条链路的契约各自独立、各自可测。
+    fn audio_match_post(&self, form: &str) -> Result<String, String> {
+        let url = format!("{AUDIO_MATCH_HOST}{AUDIO_MATCH_PATH}");
+        let res = self
+            .http
+            .post(&url)
+            .header("Origin", AUDIO_MATCH_HOST)
+            .header("Referer", format!("{AUDIO_MATCH_HOST}/"))
+            .header("Accept", "*/*")
+            .header(
+                "Content-Type",
+                "application/x-www-form-urlencoded; charset=UTF-8",
+            )
+            /*
+             * 刻意不设 `Cookie` 头 —— 见方法文档。这不是漏写，
+             * 是一条有测试守着的契约（见 tests 里的 c2 用例）。
+             */
+            .body(form.to_string())
+            .send()
+            .map_err(|e| {
+                i18n::tf(
+                    "听歌识曲请求失败：{e}",
+                    "Audio match request failed: {e}",
+                    &[("e", e.to_string())],
+                )
+            })?;
+
+        if !res.status().is_success() {
+            return Err(i18n::tf(
+                "识曲上游返回 HTTP {code}",
+                "Audio match upstream returned HTTP {code}",
+                &[("code", res.status().as_u16().to_string())],
+            ));
+        }
+        read_body_capped(res)
+    }
+
     /// 发一条 weapi 请求，返回原始响应文本。
     ///
     /// 与 Java / Node 两侧完全一致：
@@ -382,13 +536,7 @@ impl Client {
                 &[("code", res.status().as_u16().to_string())],
             ));
         }
-        res.text().map_err(|e| {
-            i18n::tf(
-                "读取响应失败：{e}",
-                "Failed to read response: {e}",
-                &[("e", e.to_string())],
-            )
-        })
+        read_body_capped(res)
     }
 
     /// 命令分发 —— 20 个命令与 Java / Node 两侧一一对应。
@@ -738,6 +886,112 @@ impl Client {
 
             "personal_fm" => self.post("v1/radio/get", Value::Object(Default::default())),
 
+            /*
+             * 1.4.0 听歌识曲。**必须与 server.js 的 `case 'audio_match'`
+             * 和 NeteaseClient 的 `case "audio_match"` 逐字段对齐。**
+             *
+             * 这条命令曾经在桌面端整条缺席（1.4.0 审查 B-1）：
+             * 前端在桌面端走 native 通道（bridge 提供了 netease 方法），
+             * 而 Rust 命令表没有这一条 —— 采集 6 秒成功后落到
+             * 「未知命令：audio_match」，用户看到一个纯内部错误串。
+             * 现在三端都在，checker 的 LOCAL_ONLY 豁免也已删除。
+             *
+             * 参数校验与两端同严格，理由也一样：这条通道不能变成
+             * 任意大 POST 的中转。
+             */
+            "audio_match" => {
+                let b64 = s("rawdata");
+                if b64.is_empty() || b64.len() > 65536 {
+                    return Err(i18n::t(
+                        "识别数据异常（原始指纹为空或过大）",
+                        "Invalid audio data (fingerprint is empty or too large)",
+                    ).to_string());
+                }
+                if !b64
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/' || c == b'=')
+                {
+                    return Err(i18n::t(
+                        "识别数据异常（不是合法的音频指纹）",
+                        "Invalid audio data (not a valid audio fingerprint)",
+                    ).to_string());
+                }
+                /*
+                 * ===== duration 必须**恰好** 6，不是「夹到 1..=15」（1.4.0 审查 N-9）
+                 *
+                 * 上一版这里是 `i("duration", 6).clamp(1, 15)`，与 Java 的
+                 * `if (dur<1) dur=1; if (dur>15) dur=15;`、server.js 的
+                 * `clampInt(p.duration, 1, 15, 6)` 三端同语义 —— 三端一致，
+                 * 但**一致地放行非法值**。
+                 *
+                 * 为什么这个「宽容」是错的：`app/js/recognize.js` 文件头把它列为
+                 * 第一条实测铁律 —— **上传的 duration 必须与实际取样秒数一致**
+                 * （那边恒为 6 秒 / 48000 个 8 kHz 采样）。实测上传 5 秒但给 6 秒
+                 * 数据，上游必回 `noMatchReason:10`。
+                 *
+                 * 前端已经保证了这一点（`duration: SAMPLE_SECONDS`），所以
+                 * 服务端这道校验拦的不是前端，而是**任何绕过前端直接调这条命令
+                 * 的调用方**（脚本、改过的前端、第三方桥）。对它们放行 5 或 7，
+                 * 等于允许构造「必然匹配不上」的请求，而那些请求最终会变成
+                 * 用户眼前那句误导性的「没听清，再试一次」。
+                 *
+                 * 不写 `== 6` 而是显式 range + 相等判断的混合形式没有必要：
+                 * 取样秒数是协议常量，不是可调参数。将来真要做 10 秒取样，
+                 * 这里和 recognize.js 的 SAMPLE_SECONDS 必须同改（它也会立刻
+                 * 变红，正好提醒）。
+                 */
+                let dur = i("duration", 6);
+                if dur != 6 {
+                    return Err(i18n::tf(
+                        "识别参数异常（取样秒数必须是 6，收到 {n}）",
+                        "Invalid identification parameters (sample seconds must be 6, got {n})",
+                        &[("n", dur.to_string())],
+                    ));
+                }
+                let sid = s("sessionId");
+                /*
+                 * sessionId 只是请求 ID（实测上游不校验归属），所以这里守的是
+                 * 「它不能是任意串 / 不能为空壳」，不是身份或安全。
+                 *
+                 * 上一版判据是 `[0-9a-fA-F-]{8,64}`，允许**全是连字符** ——
+                 * `'--------'` 能通过（1.4.0 审查 N-9 实测复现）。一个纯连字符的
+                 * 请求 ID 在排障时是纯噪音：日志里看不出这是哪个调用方。
+                 *
+                 * **这里刻意不用标准 UUID 正则**（前缀 8-4-4-4-12），虽然那是最
+                 * 干净的写法。原因：老 WebView 没有 `crypto.randomUUID()` 时，
+                 * 前端退到 `_fallbackSessionId()`（`app/js/netease.js`），它产出的是
+                 * `hex8-hex4-hex4-hex8`（共 27 字符，末段 8 位而不是 12 位）。
+                 * 换成标准 UUID 正则会让**所有老设备识曲直接 400** —— 而这类
+                 * 设备恰恰是最需要保留兜底通路的那批。
+                 *
+                 * 所以取「至少含一个十六进制字符」这一档：既挡住纯连字符 /
+                 * 纯符号的空壳，又对两种真实前端形态（标准 UUID、老 WebView 兜底）
+                 * 都放行。字符集与长度继续与另两端同名判据保持同量级
+                 * （8..=64、hex + 连字符），三端不会因为这条各自漂移。
+                 */
+                if sid.len() < 8 || sid.len() > 64 {
+                    return Err(i18n::t("识别会话无效", "Invalid identification session").to_string());
+                }
+                if !sid
+                    .bytes()
+                    .all(|c| c.is_ascii_hexdigit() || c == b'-')
+                {
+                    return Err(i18n::t("识别会话无效", "Invalid identification session").to_string());
+                }
+                /* 上一行的字符集放行了纯连字符；这一行才是真正判「有实质内容」 */
+                if !sid.bytes().any(|c| c.is_ascii_hexdigit()) {
+                    return Err(i18n::t("识别会话无效", "Invalid identification session").to_string());
+                }
+
+                let form = format!(
+                    "sessionId={}&algorithmCode=shazam_v2&duration={}&rawdata={}&times=2&decrypt=1",
+                    weapi::url_encode(&sid),
+                    dur,
+                    weapi::url_encode(&b64)
+                );
+                self.audio_match_post(&form)
+            }
+
             other => Err(i18n::tf("未知命令：{other}", "Unknown command: {other}", &[("other", other.to_string())])),
         }
     }
@@ -933,5 +1187,268 @@ mod tests {
     fn client_is_clone_send_sync() {
         fn assert_traits<T: Clone + Send + Sync + 'static>() {}
         assert_traits::<Client>();
+    }
+}
+
+#[cfg(test)]
+mod audio_match_tests {
+    use super::*;
+
+    /*
+     * 这组测试守的是「识曲通道的契约」，不是真的采集。
+     *
+     * 为什么默认 #[ignore]：它要打真实上游（interface.music.163.com），
+     * CI 里跑等于给网易的网关增加无谓压力，而且断网就红 ——
+     * 那会让「红」失去信息量。本地用 `--ignored` 手动跑。
+     */
+
+    /// 上游链路必须真的通（假指纹 → 有 code，而不是连不上）。
+    ///
+    /// 这条是 B-1 的直接回归测试：1.4.0 时 Rust 根本没有 audio_match，
+    /// 前端在桌面端必然拿到「未知命令」。现在至少要做到「请求发得出去」。
+    #[test]
+    #[ignore]
+    fn live_audio_match_reaches_upstream() {
+        let dir = std::env::temp_dir().join("ripple_am_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Client::new(&dir).expect("client");
+        /*
+         * rawdata=AAAA 是明显的垃圾指纹。上游一定识别不出歌，
+         * 但**必须**返回 200 + 一个 noMatchReason —— 那证明链路通。
+         * 反过来若这里 panic，说明 host/path/请求形状哪里错了。
+         */
+        let form = "sessionId=deadbeef-dead-dead-dead-deaddeafbeef\
+                    &algorithmCode=shazam_v2&duration=6&rawdata=AAAA&times=2&decrypt=1";
+        let body = c.audio_match_post(&form).expect("识曲上游链路必须通");
+        let v: Value = serde_json::from_str(&body).expect("上游必须回 JSON");
+        assert_eq!(
+            v.get("code").and_then(Value::as_i64),
+            Some(200),
+            "上游 code 应为 200，实际 body={body}"
+        );
+        println!("upstream ok: {}", &body[..body.len().min(240)]);
+    }
+
+    /// 参数校验：与 Java / server.js 同严格（这是三端一致的一部分）。
+    #[test]
+    fn audio_match_rejects_bad_params() {
+        let dir = std::env::temp_dir().join("ripple_am_test2");
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Client::new(&dir).expect("client");
+
+        /* 空指纹 */
+        let e = c
+            .call(
+                "audio_match",
+                &serde_json::json!({ "rawdata": "", "sessionId": "aabbccdd" }),
+            )
+            .unwrap_err();
+        assert!(e.contains("指纹") || e.contains("audio data"), "实际：{e}");
+
+        /* 非 base64 字符集 */
+        let e = c
+            .call(
+                "audio_match",
+                &serde_json::json!({ "rawdata": "abc$def", "sessionId": "aabbccdd" }),
+            )
+            .unwrap_err();
+        assert!(e.contains("指纹") || e.contains("audio data"), "实际：{e}");
+
+        /* sessionId 太短 */
+        let e = c
+            .call(
+                "audio_match",
+                &serde_json::json!({ "rawdata": "AAAA", "sessionId": "ab" }),
+            )
+            .unwrap_err();
+        assert!(e.contains("会话") || e.contains("session"), "实际：{e}");
+
+        /* sessionId 含非法字符 */
+        let e = c
+            .call(
+                "audio_match",
+                &serde_json::json!({ "rawdata": "AAAA", "sessionId": "zzzzzzzzzz" }),
+            )
+            .unwrap_err();
+        assert!(e.contains("会话") || e.contains("session"), "实际：{e}");
+
+        /*
+         * 纯连字符：旧正则 `[0-9a-fA-F-]{8,64}` 会放行（N-9 实测复现）。
+         * 它不构成安全风险，但让日志里的请求 ID 完全失去区分度 ——
+         * 排障时看到一排 `--------` 等于没有 ID。现在必须被拒。
+         */
+        let e = c
+            .call(
+                "audio_match",
+                &serde_json::json!({ "rawdata": "AAAA", "sessionId": "--------" }),
+            )
+            .unwrap_err();
+        assert!(e.contains("会话") || e.contains("session"), "实际：{e}");
+
+        /*
+         * 但**两种真实前端形态都必须继续放行** —— 收紧判据不能顺手把
+         * 老 WebView 的兜底通路打死（那样老设备识曲会直接 400）。
+         * 判据只看「格式是否合法」，所以这里断言「不是格式错误」而不是
+         * 「成功」：真发请求会打上游，这条用例不联网。
+         */
+        for ok_sid in [
+            /* crypto.randomUUID() 标准形态 */
+            "deadbeef-dead-4ead-8ead-deadbeefdead",
+            /* _fallbackSessionId() 形态：hex8-hex4-hex4-hex8，共 27 字符 */
+            "1a2b3c4d-1a2b-1a2b-1a2b3c4d",
+        ] {
+            let r = c.call(
+                "audio_match",
+                &serde_json::json!({ "rawdata": "AAAA", "sessionId": ok_sid, "duration": 6 }),
+            );
+            /* 只看它有没有被**参数校验**拦下：真实网络错误是另一码事 */
+            if let Err(e) = r {
+                assert!(
+                    !(e.contains("会话") || e.contains("session")),
+                    "合法的 sessionId {ok_sid:?} 被误判为非法：{e}"
+                );
+            }
+        }
+    }
+
+    /*
+     * ===== N-5（1.4.0 审查）：响应体读取上限 =====
+     *
+     * 这组测试存在的唯一理由：`read_body_capped` 的判据在**真实网络**下
+     * 几乎不可能被触发（正常响应几十 KB，撞不到 8 MB），所以它只能靠
+     * 喂人造数据来守。泛型 `R: Read` 就是为了这件事才写的 —— 见函数文档。
+     */
+
+    /// 刚好 8 MB 必须**通过**，8 MB + 1 字节必须被拒。
+    ///
+    /// 这条同时钉住两件事：
+    ///   ① 上限常量不能被悄悄改大（比如有人嫌「8 MB 太小」调成 64 MB）；
+    ///   ② 比较方向不能写成 `>=` 或 `>` 之后又搞错边界 —— 实现里是
+    ///      `out.len() + n > MAX`，所以「刚好等于上限」是合法的。
+    ///      如果把实现改成 `>=`，本用例会红。
+    #[test]
+    fn read_body_capped_enforces_8mb_limit() {
+        use std::io::Cursor;
+
+        /* ① 刚好 8 MB：必须成功，且长度分毫不差 */
+        let exact = vec![b'x'; MAX_RESPONSE_BYTES];
+        let got =
+            read_body_capped(Cursor::new(exact.clone())).expect("刚好 8 MB 属于合法响应，不该被拒");
+        assert_eq!(got.len(), MAX_RESPONSE_BYTES, "边界处的字节数被改了");
+
+        /* ② 8 MB + 1：必须拒，且报的是「过大」而不是别的 */
+        let over = vec![b'x'; MAX_RESPONSE_BYTES + 1];
+        let e = read_body_capped(Cursor::new(over)).unwrap_err();
+        assert!(
+            e.contains("过大") || e.contains("too large"),
+            "超限应报「响应体过大」，实际：{e}"
+        );
+
+        /*
+         * ③ 远小于上限的正常响应原样返回 —— 防「为了加限制把正常路径弄坏」。
+         * 顺带覆盖一次 UTF-8 解码：中文字符是多字节的，按字节累加容易在
+         * 边界上切坏字符。
+         */
+        let json = r#"{"code":200,"msg":"ok 正常响应"}"#;
+        assert_eq!(
+            read_body_capped(Cursor::new(json.as_bytes().to_vec())).unwrap(),
+            json
+        );
+    }
+
+    /// 读的过程中出错必须转成 Err，而不是 panic / 静默返回半截。
+    #[test]
+    fn read_body_capped_propagates_read_error() {
+        use std::io::{Error, ErrorKind, Read};
+
+        /// 读三次就报错的假 reader —— 模拟「连到一半连接被重置」。
+        struct Flaky {
+            left: u8,
+        }
+        impl Read for Flaky {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.left == 0 {
+                    return Err(Error::new(ErrorKind::ConnectionReset, "reset"));
+                }
+                self.left -= 1;
+                let n = buf.len().min(1024);
+                for b in &mut buf[..n] {
+                    *b = b'a';
+                }
+                Ok(n)
+            }
+        }
+
+        let e = read_body_capped(Flaky { left: 3 }).unwrap_err();
+        assert!(
+            e.contains("读取响应失败") || e.contains("Failed to read response"),
+            "读错误应被转成可读的 Err，实际：{e}"
+        );
+    }
+
+    /// 非法 UTF-8 必须报错 —— 不能因为加了字节上限就顺手放宽编码假设。
+    #[test]
+    fn read_body_capped_rejects_invalid_utf8() {
+        use std::io::Cursor;
+        /* 0xFF 在 UTF-8 里是非法起始字节 */
+        let e = read_body_capped(Cursor::new(vec![0xFFu8, 0xFE, 0x00])).unwrap_err();
+        assert!(
+            e.contains("UTF-8") || e.contains("utf"),
+            "非法 UTF-8 应被拒，实际：{e}"
+        );
+    }
+
+    /*
+     * ===== N-9（1.4.0 审查）：duration 必须恰好 6 =====
+     *
+     * 上一版是 `clamp(1, 15)`，于是 5 / 7 / 15 全放行。前端恒发 6，
+     * 所以这条判据只能靠直接调 call() 来守 —— 那正是「绕过前端的调用方」
+     * 这个真实攻击面的形状。
+     */
+    #[test]
+    fn audio_match_requires_duration_exactly_6() {
+        let dir = std::env::temp_dir().join("ripple_am_test_dur");
+        std::fs::create_dir_all(&dir).unwrap();
+        let c = Client::new(&dir).expect("client");
+
+        /* 5 / 7 / 1 / 15 —— 每一个以前都能穿过 clamp，现在都必须被拒 */
+        for bad in [5i64, 7, 1, 15, 0] {
+            let e = c
+                .call(
+                    "audio_match",
+                    &serde_json::json!({
+                        "rawdata": "AAAA",
+                        "sessionId": "aabbccdd",
+                        "duration": bad
+                    }),
+                )
+                .unwrap_err();
+            assert!(
+                e.contains("取样秒数") || e.contains("sample seconds"),
+                "duration={bad} 应被判非法，实际：{e}"
+            );
+        }
+    }
+
+    /// 这条通道**不能**带 Cookie —— 与 post() 最重要的差别，也是最容易被
+    /// 「顺手补上」的地方。这里断言实现里根本没有设置 Cookie 头。
+    #[test]
+    fn audio_match_post_sends_no_cookie() {
+        let src = include_str!("netease.rs");
+        let start = src
+            .find("fn audio_match_post")
+            .expect("找不到 audio_match_post");
+        let end = src[start..]
+            .find(
+                "
+    fn ",
+            )
+            .map(|i| start + i)
+            .unwrap_or(src.len());
+        let body = &src[start..end];
+        assert!(
+            !body.contains(".header(\"Cookie\""),
+            "audio_match_post 不得设置 Cookie 头（会把登录态送给第三方网关）"
+        );
     }
 }

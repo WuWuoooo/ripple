@@ -331,7 +331,7 @@ final class CrashLog {
          * "version: x.y.z (" + NNN + ")"：android/sync-version.sh 用 sed 同步它，
          * CI 也用 grep -F 校验这一串，改成别的写法会让构建直接失败。
          */
-        String fallbackVersion = "version: 1.3.9 (" + 139 + ")";
+        String fallbackVersion = "version: 1.4.0 (" + 140 + ")";
         String realVersion = versionOf(ctx);
         pw.println(realVersion == null ? fallbackVersion : "version: " + realVersion);
         pw.println();
@@ -582,18 +582,43 @@ final class CrashLog {
      *   POOL_CRASH  tag 以 uncaught 开头      → MAX_CRASH_FILES
      *   POOL_LEGACY 其余 crash- 前缀的旧格式  → LEGACY_CRASH_FILES
      *   POOL_ERR    err- 前缀（AND-04）       → ERR_KEEP_FILES
+     *   POOL_RUNTIME Ripple-log/trace/exit-info 碎片（N-10）→ RUNTIME_KEEP_FILES
      * 新增池时在这里加一个常量 + downloadPoolOf 里一条判断，配额各自独立。
      * ==================================================================== */
     private static final int POOL_NONE = -1;
     private static final int POOL_CRASH = 0;
     private static final int POOL_LEGACY = 1;
     private static final int POOL_ERR = 2;
+    private static final int POOL_RUNTIME = 3;
+
+    /**
+     * 运行日志碎片的保留份数（审查 1.4.0 · N-10）。
+     *
+     * ===== 为什么必须有这个池 =====
+     *
+     * 1.3.8 的 B-3 只修了**写入侧**（PublicFile 复用 owner 为 null 的文件），
+     * 而存量碎片不匹配任何清理池 —— downloadPoolOf 只认 Ripple-err- /
+     * Ripple-crash- 两个前缀，其余一律 POOL_NONE，于是真机 /sdcard/Download
+     * 里 94 份 Ripple-(log|trace|exit-info) 永久残留、永不减少。
+     *
+     * 为什么配额是 4 份而不是「每类各留几份」：这三类都是**固定名的单份文件**
+     * 被 MediaStore 自动改名出来的（Ripple-log (3).txt…），本质上全是同一份
+     * 日志的不同代际快照，留最新几份够看「最近几次启动发生了什么」，
+     * 再多也只是重复内容占地方。
+     */
+    private static final int RUNTIME_KEEP_FILES = 4;
+
+    /** 池 id —— 注意 POOL_RUNTIME 不在下面这个连续区间里，它单独处理（按时间排序） */
+    private static boolean isPoolInRange(int pool) {
+        return pool >= POOL_CRASH && pool <= POOL_ERR;
+    }
 
     /** 各池的保留份数（下标 = 池 id） */
     private static int keepOf(int pool) {
         if (pool == POOL_CRASH) return MAX_CRASH_FILES;
         if (pool == POOL_LEGACY) return LEGACY_CRASH_FILES;
         if (pool == POOL_ERR) return ERR_KEEP_FILES;
+        if (pool == POOL_RUNTIME) return RUNTIME_KEEP_FILES;
         return 0;
     }
 
@@ -651,14 +676,58 @@ final class CrashLog {
      * 只处理**带时间戳的取证文件**（Ripple-crash- 与 Ripple-err- 两个前缀）；
      * Ripple-log.txt / Ripple-trace.txt / Ripple-exit-info.txt 是固定名覆盖写的
      * 单份文件（J-11），永远不该被任何池的配额删掉 → POOL_NONE。
+     *
+     * ===== N-10：固定名被 MediaStore 改名出来的「括号副本」要单独收 =====
+     *
+     * 区别对待两种形态，是这个池能不误删「正在写的那一份」的关键：
+     *
+     *   Ripple-log.txt          ← 固定名，正在被覆盖写 → POOL_NONE，永不动
+     *   Ripple-log (3).txt      ← MediaStore 遇同名自动改名出来的历史副本
+     *                             → POOL_RUNTIME，按时间淘汰
+     *
+     * 为什么括号副本一定是「历史」而不是「正在写」：MediaStore 的改名只发生在
+     * `insert()` 那一刻（B-3 的碎片就是这么来的），正在写的那份永远是最初那条
+     * 记录、文件名不带后缀。所以把「带后缀」当成本池的判据，
+     * 既清得干净，又天然不会碰到在写的文件。
      */
     private static int downloadPoolOf(String displayName) {
         if (displayName == null) return POOL_NONE;
         if (displayName.startsWith("Ripple-err-")) return POOL_ERR;
-        if (!displayName.startsWith("Ripple-crash-")) return POOL_NONE;
+        if (!displayName.startsWith("Ripple-crash-")) {
+            return isRuntimeLogFragment(displayName) ? POOL_RUNTIME : POOL_NONE;
+        }
         String tag = tagOf(displayName, "Ripple-crash-");
         if (tag.isEmpty()) return POOL_NONE;
         return isUncaught(tag) ? POOL_CRASH : POOL_LEGACY;
+    }
+
+    /** 运行日志的固定名（J-11：覆盖写，单份） */
+    private static final String[] RUNTIME_LOG_BASES = {
+            "Ripple-log.txt", "Ripple-trace.txt", "Ripple-exit-info.txt"};
+
+    /**
+     * 是不是「固定名运行日志」被 MediaStore 改名出来的历史副本。
+     *
+     * 判据：base 名匹配（"Ripple-log.txt"），但真实文件名多了 ` (N)` 后缀。
+     * 完全相等的不算 —— 那是正在被覆盖写的那一份（见 downloadPoolOf 注释）。
+     */
+    private static boolean isRuntimeLogFragment(String displayName) {
+        for (String base : RUNTIME_LOG_BASES) {
+            if (displayName.equals(base)) return false;
+            /* 去掉结尾的 ".txt"，留下主体名用于前缀比对 */
+            int dot = base.length() - 4;
+            if (!displayName.startsWith(base.substring(0, dot))) continue;
+            /* rest 形如 ".txt"（无后缀）或 " (3).txt"（MediaStore 改名） */
+            String rest = displayName.substring(dot);
+            if (!rest.startsWith(".txt") && !rest.startsWith(" (")) continue;
+            /* 只认 " (数字).txt" 这种形态，别的（如 "-20260101-x.txt"）不是本池 */
+            String s = rest.startsWith(" (") ? rest.substring(2) : "";
+            if (s.isEmpty()) return false;
+            int close = s.indexOf(')');
+            if (close <= 0) return false;
+            return allDigits(s.substring(0, close)) && s.endsWith(").txt");
+        }
+        return false;
     }
 
     /**
@@ -680,31 +749,63 @@ final class CrashLog {
                     android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI,
                     new String[]{
                             android.provider.MediaStore.MediaColumns._ID,
-                            android.provider.MediaStore.MediaColumns.DISPLAY_NAME},
+                            android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+                            /*
+                             * N-10：运行日志池按**修改时间**排序，所以要多取这一列。
+                             * 为什么不按文件名排：固定名 + 括号副本的形态下
+                             * "Ripple-log (10).txt" 的字典序比 "Ripple-log (2).txt" 小，
+                             * 按名字倒序会把真正最新的那份排到最后、当成老文件删掉。
+                             */
+                            android.provider.MediaStore.MediaColumns.DATE_MODIFIED},
                     android.provider.MediaStore.MediaColumns.DISPLAY_NAME + " LIKE ?",
                     new String[]{"Ripple-%"}, null);
             if (c == null) return;
-            /* (名字, id) 收起来一次处理，别在游标打开时做删除 */
+            /*
+             * (名字, id, DATE_MODIFIED) 收起来一次处理，别在游标打开时做删除。
+             * DATE_MODIFIED 的单位是**秒**（MediaStore 的约定）；排序只用相对大小，
+             * 不做换算不影响判断。
+             */
             java.util.List<String[]> rows = new java.util.ArrayList<>();
             try {
                 while (c.moveToNext()) {
-                    rows.add(new String[]{c.getString(1), String.valueOf(c.getLong(0))});
+                    rows.add(new String[]{
+                            c.getString(1),
+                            String.valueOf(c.getLong(0)),
+                            String.valueOf(c.getLong(2))});
                 }
             } finally {
                 c.close();
             }
-            for (int pool = POOL_CRASH; pool <= POOL_ERR; pool++) {
+            for (int pool = POOL_CRASH; pool <= POOL_RUNTIME; pool++) {
                 java.util.List<String[]> mine = new java.util.ArrayList<>();
                 for (String[] row : rows) {
                     if (downloadPoolOf(row[0]) == pool) mine.add(row);
                 }
                 int keep = keepOf(pool);
-                if (mine.size() <= keep) continue;
-                mine.sort((a, b) -> {
-                    String na = a[0] == null ? "" : a[0];
-                    String nb = b[0] == null ? "" : b[0];
-                    return nb.compareTo(na);      // 新 → 旧
-                });
+                if (keep <= 0 || mine.size() <= keep) continue;
+                if (pool == POOL_RUNTIME) {
+                    /*
+                     * 运行日志碎片按真实修改时间淘汰（N-10）。
+                     * 降序 = 最新在前，keep 之后的就是「更老的副本」。
+                     * 时间相等时（同一秒内批量改名）退化成按名字倒序，
+                     * 保证排序仍是全序 —— 否则 sort 不稳定，每次清理
+                     * 删掉的可能不是同一批。
+                     */
+                    mine.sort((a, b) -> {
+                        long ma = parseLongOr(a[2], 0L);
+                        long mb = parseLongOr(b[2], 0L);
+                        if (ma != mb) return Long.compare(mb, ma);
+                        String na = a[0] == null ? "" : a[0];
+                        String nb = b[0] == null ? "" : b[0];
+                        return nb.compareTo(na);
+                    });
+                } else {
+                    mine.sort((a, b) -> {
+                        String na = a[0] == null ? "" : a[0];
+                        String nb = b[0] == null ? "" : b[0];
+                        return nb.compareTo(na);      // 新 → 旧
+                    });
+                }
                 for (int i = keep; i < mine.size(); i++) {
                     try {
                         android.net.Uri u = android.content.ContentUris.withAppendedId(
@@ -716,6 +817,16 @@ final class CrashLog {
                 }
             }
         } catch (Throwable ignored) {
+        }
+    }
+
+    /** 解析失败返回兜底值（排序用：一条脏数据不该把整轮清理打断） */
+    private static long parseLongOr(String s, long fallback) {
+        if (s == null) return fallback;
+        try {
+            return Long.parseLong(s);
+        } catch (Throwable e) {
+            return fallback;
         }
     }
 

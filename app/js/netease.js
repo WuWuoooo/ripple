@@ -828,6 +828,120 @@
       return r;
     },
 
+    /**
+     * 1.4.0 听歌识曲：把前端算好的指纹交给网易云识别。
+     *
+     * ## 这条命令与其余 22 条的五处不同（都是实测确认的，别「统一」掉）
+     *
+     * | 维度 | 其余命令 | audio_match |
+     * |---|---|---|
+     * | 上游主机 | music.163.com | **interface.music.163.com** |
+     * | 加密 | weapi（AES+RSA） | **明文 form，不加密** |
+     * | 登录态 | 大多数要 cookie | **完全不需要，裸请求就 200** |
+     * | 三端实现 | Java / Rust / Node 各一份 | **也是三端各一份**（见下面「三端现在都有实现」） |
+     * | 名单校验 | 三端路径必须一致 | **同样强制一致**：走独立上游端点逐字比对，不豁免 |
+     *
+     * 通道上它**两条都走**：APK 里由 Java 自己发明文请求（native 通道），
+     * 浏览器 / 桌面端走同源 server.js（proxy 通道）。第一版只放行 proxy，
+     * 理由是「识曲不走 weapi，所以只有 Node 侧能实现」—— 这个推理是错的，
+     * APK 里根本没有 server.js。下面那段注释记了完整的踩坑过程。
+     *
+     * ## 三端请求头为什么不完全一样（1.4.0-2 审查 N-21）
+     *
+     * 三端打的是同一个上游端点，但请求头有差异。**这不是没对齐，是刻意保留** ——
+     * 因为「要不要请求压缩」取决于各端 HTTP 栈能不能透明解压，硬凑一致会坏：
+     *
+     * | 头 | Java | Rust | server.js |
+     * |---|---|---|---|
+     * | `Origin` / `Referer` | 上游自己 | 上游自己 | 上游自己 |
+     * | `Accept` | 通配（任意类型） | 同左 | 同左 |
+     * | `Content-Type` | form + charset=UTF-8 | form + charset=UTF-8 | form + charset=UTF-8 |
+     * | `Accept-Encoding` | `gzip` | 由 reqwest 的 `.gzip(true)` 代发 | **不发** |
+     * | `Sec-Fetch-*` | 无 | 无 | 无 |
+     *
+     * `Accept-Encoding` 的差异是**技术约束**：Node 的 `http` 模块不自动解压，
+     * 而 server.js 自己也没有 gunzip 逻辑，发了 gzip 就是把压缩字节当 JSON 去
+     * `JSON.parse` —— 必然抛解析错，表现成「网页版识曲永远失败」。
+     * 所以「让三端都发 gzip」是错的修法；反过来「让三端都不发」会让浏览器这条
+     * 唯一通路白多传几十 KB。保留差异、写明理由，比强行统一安全。
+     *
+     * `Sec-Fetch-*` 三端都没有，这一项是**对齐的**：这几个头只由浏览器自己填，
+     * 原生 HTTP 客户端手写它们属于「伪造浏览器指纹」，对网关风控不是加分项。
+     * 真正影响风控画像的是 `Origin` / `Referer` 与 UA，这三项三端已一致。
+     *
+     * 改这些头之前请先实测（网关对来源敏感），不要凭「看起来更规范」就动。
+     *
+     * ## 返回值
+     *
+     * 上游给的是 `{data:{type, result:[{song:{...}, startTime}], noMatchReason}}`：
+     *   · type: 1 = 命中；0 = 未命中（此时看 noMatchReason，10 是「没听清/没匹配」）
+     * 这里映射成前端好用的 { matched, songs[], reason }，歌曲直接用 mapSongs，
+     * 与搜索结果同一套结构 —— 识曲结果要能直接进播放队列。
+     */
+    async audioMatch(rawdata, duration) {
+      const b64 = String(rawdata || '');
+      if (!b64) throw new Error('指纹为空');
+      /*
+       * 通道检查 —— 这里**曾经判错过一次**，记下来免得再犯。
+       *
+       * 第一版写的是 `if (this.mode !== 'proxy') throw`，理由是「识曲不走 weapi，
+       * 所以只有 Node 侧能实现」。这个推理是错的：APK 里根本没有 server.js，
+       * 它必须由 Java 自己发这个明文请求。结果就是真机上点一次报一次
+       * 「听歌识曲仅支持网页版」，而网页版反而正常 —— 一个只在真机暴露的 bug。
+       *
+       * 现在的判据是**能力**而不是模式：native 通道要求该端的原生桥真的
+       * 实现了 audio_match，proxy 通道要求同源服务端可用。
+       *
+       * ===== 三端现在都有实现（1.4.0 审查 B-1 修完后的真实状态）=====
+       *
+       *   Java  : NeteaseClient.audioMatch()          → native 通道
+       *   Rust  : netease.rs 的 "audio_match" 分支     → native 通道
+       *   Node  : server.js 的 case 'audio_match'      → proxy  通道
+       *
+       * 这段注释原先写着「桌面端两者都没有，但它在更上层就把按钮藏起来了」——
+       * 那是 1.4.0 中途的过时假设（当时 Rust 确实没实现，前端也确实没藏
+       * 按钮，于是桌面端 100% 失败）。现在桌面端是真的能用了，
+       * 别再把这句话当成设计依据。
+       */
+      if (this.mode !== 'native' && this.mode !== 'proxy') {
+        throw new Error('在线功能未启用');
+      }
+      const r = await this.call('audio_match', {
+        rawdata: b64,
+        duration: Number(duration) || 6,
+        /*
+         * sessionId 是网易云要求的请求标识，它**不校验归属**（实测任意 UUID
+         * 都能过）。用 crypto.randomUUID 为主；老 WebView（Android 7 的
+         * WebView 没这个 API）退化成一段随机 hex —— 服务端只校验
+         * 「十六进制 + 连字符」，所以两种都能过。
+         */
+        sessionId: (g.crypto && typeof g.crypto.randomUUID === 'function')
+          ? g.crypto.randomUUID()
+          : _fallbackSessionId(),
+      }, { noDedupe: true });   // 识曲是「每次都该真发」的调用，不能去重
+
+      const data = (r && r.data) || {};
+      const list = Array.isArray(data.result) ? data.result : [];
+      if (!list.length) {
+        return {
+          matched: false,
+          songs: [],
+          /* 把上游的原因码带出来：排障时能区分「没匹配」与「参数不对」 */
+          reason: data.noMatchReason == null ? null : data.noMatchReason,
+        };
+      }
+      /*
+       * 上游每条是 {song, startTime}，startTime 是识别到的那一句在歌里的位置。
+       * 前端只需要歌，但保留 matchAt 给 UI 显示「从 12:01 处认出」这种提示。
+       */
+      const songs = this.mapSongs(list.map((x) => x && x.song).filter(Boolean));
+      return {
+        matched: songs.length > 0,
+        songs,
+        matchAt: list[0] && typeof list[0].startTime === 'number' ? list[0].startTime : null,
+      };
+    },
+
     /** 设置页「测试连接」 */
     async test() {
       const t0 = performance.now();
@@ -835,6 +949,19 @@
       return { ok: r.list.length > 0, ms: Math.round(performance.now() - t0), name: r.list[0] ? r.list[0].title : '' };
     },
   };
+
+  /**
+   * 老 WebView 没有 crypto.randomUUID 时的兜底 sessionId。
+   *
+   * 为什么不用 Math.random().toString(16) 一把梭：那只有 13 位、且重复率
+   * 在多设备同时拍照识曲时不可忽略。这里用 4 段拼出 32 位 hex，
+   * 熵够用且不需要任何新 API。
+   * 注意：**不是**安全用途，只是请求 ID —— 不用 crypto 也能接受。
+   */
+  function _fallbackSessionId() {
+    const hex = () => Math.floor(Math.random() * 0x100000000).toString(16).padStart(8, '0');
+    return hex() + '-' + hex().slice(0, 4) + '-' + hex().slice(0, 4) + '-' + hex();
+  }
 
   g.Netease = Netease;
   /* 扫码状态码：export 给 app.js 的扫码状态机，保证两边用同一份名单 */

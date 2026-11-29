@@ -10,6 +10,8 @@ import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -18,6 +20,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.PermissionRequest;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -49,6 +52,71 @@ public class MainActivity extends Activity {
 
     private static final int REQ_FILE = 0x51;
     private static final int REQ_NOTIFY = 0x52;
+    /*
+     * 听歌识曲（1.4.0）的麦克风权限请求码。
+     *
+     * 与 REQ_NOTIFY 分开：两者回调语义完全不同（一个回权限布尔给设置页，
+     * 一个要回给 WebView 的 PermissionRequest 对象），共用一个码迟早串台。
+     */
+    private static final int REQ_MIC = 0x53;
+    /*
+     * 挂起的 WebView 麦克风授权请求。
+     *
+     * 为什么要存起来：onPermissionRequest 是同步回调，必须当场 grant 或 deny；
+     * 而 Android 的 RECORD_AUDIO 是运行时权限，用户可能在系统弹框上想一会儿。
+     * 所以这里先把 request 存住，等 onRequestPermissionsResult 回来再决定。
+     * 用 volatile：回调可能在别的线程（实测部分 ROM 的 WebView 如此）。
+     */
+    private static volatile PermissionRequest pendingMicRequest = null;
+    /**
+     * 主线程 Handler：WebView 的 onPermissionRequest 在部分 ROM 上由
+     * **非主线程**回调，而 requestPermissions() 必须在主线程调。
+     */
+    private static final Handler MAIN = new Handler(Looper.getMainLooper());
+    /**
+     * 授权请求挂起的时刻（0 = 没挂起），配合下面那个窗口常量做去重。
+     *
+     * ===== 为什么从布尔换成时间戳（审查 1.4.0 · N-2）=====
+     *
+     * 原来这里是 `private static volatile boolean micPermissionPending`，
+     * 语义是「有个 request 挂着、正等系统弹框」。它是 static 的（为了跨
+     * Activity 重建存活），但**布尔没有超时** —— 这就是它的死穴：
+     *
+     *   ① 唯一的正常清零点挂在 onRequestPermissionsResult 上；
+     *   ② 而 Android 文档明确写了 Activity 重建时该回调**不会**送达；
+     *   ③ 于是「权限弹框显示期间转屏 / 从多任务划走再回来」之后，
+     *      标志永久停在 true；
+     *   ④ 之后每次点识曲都命中 onPermissionRequest 的去重分支提前 return
+     *      （只换掉 request、不再 requestPermissions）→ 系统权限框
+     *      **永不再出现**，但用户看到的提示是「需要麦克风权限」，
+     *      而系统设置里那项明明是「允许」。
+     *
+     * 换成「挂起时刻 + 60 秒窗口」之后：窗口内的连点仍被去重（保留原行为），
+     * 超过窗口就自动视为「那次弹框早就该结束了」，走正常路径重新弹框 ——
+     * 故障从「永久不可用」退化成「用户多点一次」。
+     *
+     * 为什么用 elapsedRealtime 而不是 currentTimeMillis：后者会被用户改时间 /
+     * 网络校时跳变，而「60 秒窗口」是单调计时语义，跳变会让窗口瞬间过期或
+     * 永远不会过期（正是它要防的东西）。
+     *
+     * 为什么窗口是 60 秒而不是 120 秒：60 秒足够覆盖「用户想了一会儿」，
+     * 而把窗口拖到 120 秒会让「标志卡死」的恢复时间也翻倍。只在分屏下
+     * 读长文这类极端场景会被判成超时，重试一次即可。
+     */
+    private static volatile long micDialogDeadline = 0L;
+    private static final long MIC_DIALOG_TIMEOUT_MS = 60_000L;
+
+    /**
+     * 是否有「仍在有效等待窗口内」的授权请求。
+     *
+     * 只用于**去重**：判断「现在是不是不该再弹第二个框」。不要拿它当
+     * 「request 还活着」的判据 —— 窗口过期不代表 request 没了，只是代表
+     * 我们不再信任那个挂起状态了（见 micDialogDeadline 的注释）。
+     */
+    private static boolean micPermissionPending() {
+        long d = micDialogDeadline;
+        return d != 0L && (android.os.SystemClock.elapsedRealtime() - d) < MIC_DIALOG_TIMEOUT_MS;
+    }
 
     private WebView web;
     private ValueCallback<Uri[]> filePathCallback;
@@ -131,6 +199,64 @@ public class MainActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        /*
+         * 听歌识曲的麦克风授权（1.4.0）。
+         *
+         * 这条链路是三方握手：网页 getUserMedia → WebView.onPermissionRequest
+         * → Android 运行时权限弹框 → 回来再 grant/deny 给那个 request。
+         * 缺任何一环的表现都一样：getUserMedia 立刻 reject，
+         * 而我们的 UI 会提示「需要麦克风权限」，但用户明明点过允许 ——
+         * 所以中间每一步都要真的接上，不能只声明权限就以为成了。
+         */
+        if (requestCode == REQ_MIC) {
+            final boolean granted = grantResults != null && grantResults.length > 0
+                    && grantResults[0] == PackageManager.PERMISSION_GRANTED;
+            /*
+             * 无论走哪个分支都要先清掉「正在弹框」窗口 ——
+             * 漏清会让之后所有识曲请求被去重逻辑静默拦掉（H-5 的连带风险）。
+             * 注意清的是**时刻**不是布尔：置 0 即「没有有效等待窗口」（N-2）。
+             */
+            micDialogDeadline = 0L;
+            final PermissionRequest req = pendingMicRequest;
+            pendingMicRequest = null;
+            if (req != null) {
+                try {
+                    if (granted) {
+                        req.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                    } else {
+                        req.deny();
+                    }
+                } catch (Throwable ignored) {
+                }
+            } else {
+                /*
+                 * ===== 1.4.0 审查 H-5：request 丢了 =====
+                 *
+                 * 典型场景：权限弹框期间转屏 → Activity 重建，
+                 * pendingMicRequest 虽然已改成 static（能活过重建），
+                 * 但如果类/进程被重载（或用户在弹框期间从多任务划走）
+                 * 就会是 null。旧代码在这里**既不 grant 也不 deny**，
+                 * 于是 WebView 的 getUserMedia Promise 一直挂到前端
+                 * 30 秒兜底 —— 用户明明点了「允许」，界面却转了 30 秒才报错。
+                 *
+                 * 为什么用 JS 钩子而不是 web.reload()：reload 会把整个单页
+                 * 应用重置，用户正在听的歌、滚动位置、打开的页面全丢 ——
+                 * 为了修一个权限回调丢 6 秒的事，代价太大且用户会以为崩了。
+                 * 这里只通知前端「这次授权没接上，请复位识别状态」，
+                 * 已有的歌单/播放状态不受影响。钩子与 __rippleNotifyPerm
+                 * 同一个模式（见 app.js 的 window.__ripple* 注释）。
+                 */
+                try {
+                    if (web != null && granted) {
+                        LogBridge.add(this, "MIC", "权限已授予但 request 已丢失 → 通知前端复位");
+                        web.evaluateJavascript(
+                                "window.__rippleMicLost && window.__rippleMicLost()", null);
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+            return;
+        }
         if (requestCode != REQ_NOTIFY) return;
         boolean ok = grantResults != null && grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED;
@@ -534,6 +660,142 @@ public class MainActivity extends Activity {
                     } catch (Exception e) {
                         filePathCallback = null;
                         return false;
+                    }
+                }
+
+                /*
+                 * 听歌识曲（1.4.0）：WebView 的麦克风授权入口。
+                 *
+                 * ===== 为什么必须有这个方法 =====
+                 *
+                 * WebView 里的 getUserMedia **不会自己弹系统权限框** ——
+                 * 它只调用这里，由宿主决定 grant 还是 deny。不实现的话
+                 * 默认行为是 deny，网页拿到 NotAllowedError，
+                 * 表现为「点了识曲按钮，立刻说没权限」，而系统设置里
+                 * 明明显示本应用有麦克风权限 —— 这种不一致最难查。
+                 *
+                 * ===== 两步走（顺序不能反） =====
+                 *
+                 *   ① 先确认 Android 运行时权限 RECORD_AUDIO 有没有；
+                 *      没有就 requestPermissions 并**把 request 存住**；
+                 *   ② 等 onRequestPermissionsResult 回来，再 grant/deny。
+                 *
+                 * 反过来（先 grant 再要权限）会让网页拿到一个假的允许，
+                 * 真正开麦时才失败，用户看到的是「识别失败」而不是「没权限」。
+                 */
+                @Override
+                public void onPermissionRequest(final PermissionRequest request) {
+                    try {
+                        final String[] res = request.getResources();
+                        boolean wantsAudio = false;
+                        if (res != null) {
+                            for (String r : res) {
+                                if (PermissionRequest.RESOURCE_AUDIO_CAPTURE.equals(r)) {
+                                    wantsAudio = true;
+                                    break;
+                                }
+                            }
+                        }
+                        /*
+                         * 只要音频；摄像头/其它资源一律拒 ——
+                         * 本应用没有理由碰它们，开一个口子就是白送的攻击面。
+                         */
+                        if (!wantsAudio) {
+                            request.deny();
+                            return;
+                        }
+                        if (checkSelfPermission("android.permission.RECORD_AUDIO")
+                                == PackageManager.PERMISSION_GRANTED) {
+                            request.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                            return;
+                        }
+                        /*
+                         * 存住 request，让系统权限框先弹。
+                         * 注意：只能存一个。若用户在弹框期间又点了一次识曲，
+                         * 后来的会覆盖前一个 —— 前者会被 WebView 自己判为
+                         * 失效（deny），不会泄漏，也不会两个都 grant。
+                         *
+                         * ===== 1.4.0 审查 H-5：必须 post 到主线程 =====
+                         *
+                         * onPermissionRequest 由 WebView 回调，**不保证在主线程**。
+                         * 本文件上面那段注释自己就写了「实测部分 ROM 如此」，
+                         * 而 requestPermissions() 是 Activity 的 API，在非主线程
+                         * 调用轻则抛异常（被这里 catch 吞掉 → 用户点了识曲没反应），
+                         * 重则崩。所以统一投递到主线程执行。
+                         *
+                         * 顺带用 micPermissionPending() 做去重：用户在弹框期间
+                         * 连点两次时，第二次只把 request 换掉、不再弹第二个框
+                         * （重复 requestPermissions 在部分 ROM 上会让第一个
+                         * 回调丢失，正是"用户明明点了允许却一直转圈"的成因）。
+                         *
+                         * 审查 1.4.0 · N-2：这个判定必须**带超时**。
+                         * 用裸布尔时，回调没送达（转屏重建）会让标志永久为 true，
+                         * 于是这里永远提前 return → 系统权限框永不再出现，
+                         * 而提示还是「需要麦克风权限」。现在只有「挂起未超过
+                         * 60 秒」才算真的还在弹框；窗口一过就走下面的正常路径
+                         * 重新 requestPermissions —— 最坏情况是用户多点一次，
+                         * 而不是识曲永久不可用。
+                         */
+                        if (micPermissionPending()) {
+                            /* 已经弹着框了：换掉挂起的 request 并明确拒掉旧的那个 */
+                            PermissionRequest old = pendingMicRequest;
+                            pendingMicRequest = request;
+                            if (old != null && old != request) {
+                                try {
+                                    old.deny();
+                                } catch (Throwable ignored) {
+                                }
+                            }
+                            return;
+                        }
+                        /*
+                         * 走到这里有两种情况：从来没有挂起请求，或者窗口已过期
+                         * 但 request 还挂着（N-2 的故障现场：回调丢了）。
+                         * 后者那笔挂起状态已经不可信，必须先 deny 再开新的 ——
+                         * 留着的话 WebView 会同时持有两个 request，旧的那个
+                         * 永远等不到答复，正是「点了识别一直转圈」的形态。
+                         */
+                        PermissionRequest stale = pendingMicRequest;
+                        if (stale != null && stale != request) {
+                            try {
+                                stale.deny();
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        micDialogDeadline = android.os.SystemClock.elapsedRealtime();
+                        pendingMicRequest = request;
+                        MAIN.post(() -> {
+                            try {
+                                requestPermissions(
+                                        new String[]{"android.permission.RECORD_AUDIO"}, REQ_MIC);
+                            } catch (Throwable e) {
+                                /*
+                                 * 投递到主线程后仍然失败（Activity 正在销毁等）：
+                                 * 必须把状态清干净，否则等待窗口会一直有效，
+                                 * 之后每次识曲都被去重逻辑拦掉。
+                                 */
+                                micDialogDeadline = 0L;
+                                PermissionRequest req = pendingMicRequest;
+                                pendingMicRequest = null;
+                                if (req != null) {
+                                    try {
+                                        req.deny();
+                                    } catch (Throwable ignored) {
+                                    }
+                                }
+                            }
+                        });
+                    } catch (Throwable e) {
+                        /*
+                         * 任何异常都必须给 WebView 一个明确答复。
+                         * 不 deny 也不 grant 会让 getUserMedia 的 Promise
+                         * 永远挂住 —— 我们的代码里有个 30 秒兜底，但那是兜底，
+                         * 不该靠它。
+                         */
+                        try {
+                            request.deny();
+                        } catch (Throwable ignored) {
+                        }
                     }
                 }
             });
@@ -1103,6 +1365,35 @@ public class MainActivity extends Activity {
         if (lyricOverlay != null) lyricOverlay.hide();
     }
 
+    /**
+     * ms 毫秒后自动隐藏状态栏歌词（用户需求：暂停时显示「三秒后关闭」再收起）。
+     *
+     * 为什么走原生而不是前端 setTimeout：后台暂停 1.5 秒后
+     * setWebPlaying() 会调 web.pauseTimers() 冻结 WebView 定时器，
+     * 前端的 3 秒倒计时在那个场景下永远不会触发 —— 而那正是主场景。
+     * 详见 LyricOverlay.hideAfter 的注释。
+     *
+     * 参数用 String 而不是 long：这是给 JS 桥（HttpBridge）调的，
+     * JS 侧传进来的是字符串，解析和容错在 LyricOverlay.hideAfter 里统一做，
+     * 这里不做第二套判据（两套判据迟早分叉）。
+     */
+    void hideLyricOverlayAfter(String ms) {
+        LyricOverlay o = overlay();
+        long v;
+        try {
+            v = Long.parseLong(ms == null ? "" : ms.trim());
+        } catch (Throwable e) {
+            LogBridge.add(this, "LYRIC", "hideLyricOverlayAfter bad ms: " + ms);
+            return;
+        }
+        o.hideAfter(v);
+    }
+
+    /** 撤销 hideLyricOverlayAfter 挂着的倒计时 */
+    void cancelLyricOverlayHide() {
+        if (lyricOverlay != null) lyricOverlay.cancelLyricOverlayHide();
+    }
+
     private static boolean parseBool(String v, boolean fallback) {
         if (v == null) return fallback;
         String s = v.trim().toLowerCase();
@@ -1485,12 +1776,80 @@ public class MainActivity extends Activity {
             }
         } catch (Throwable ignored) {
         }
+        /*
+         * 1.4.0 审查 H-5（第二半）：回到前台时检查有没有「授权已给、
+         * 但 request 已丢」的悬空状态。
+         *
+         * 时序：用户在系统权限框上点「允许」→ 系统回调 onRequestPermissionsResult
+         * → 若那时 Activity 正在重建，我们可能拿不到 request。另一种常见
+         * 形态是回调因 ROM 差异**根本没来**（只有 onResume 被调）。
+         * 这里在 onResume 兜一次：权限已授予且还有挂起请求时，直接放行。
+         *
+         * ===== 门控反了（审查 1.4.0 · N-2）=====
+         *
+         * 这里原来是 `if (!micPermissionPending)` —— 而这段兜底要兜的正是
+         * 「回调没来」这条故障，它等价于「标志为 true」。也就是说
+         * **兜底被它要兜的那个故障本身挡住了**，永远不执行。
+         *
+         * 正确语义是「在有效等待窗口内 + 权限确实已授予 → 放行挂起请求」：
+         * 窗口内说明这次授权还没被判定失败，而权限已授予说明用户点了允许，
+         * 此时不再等那个可能永远不来的回调。
+         */
+        try {
+            if (micPermissionPending()) {
+                PermissionRequest req = pendingMicRequest;
+                if (req != null
+                        && checkSelfPermission("android.permission.RECORD_AUDIO")
+                        == PackageManager.PERMISSION_GRANTED) {
+                    pendingMicRequest = null;
+                    micDialogDeadline = 0L;
+                    req.grant(new String[]{PermissionRequest.RESOURCE_AUDIO_CAPTURE});
+                    LogBridge.add(this, "MIC", "onResume 补发：权限已授予，挂起请求已放行");
+                }
+            }
+        } catch (Throwable ignored) {
+        }
         measureAndPushInsets();
     }
 
     @Override
     protected void onDestroy() {
         isForeground = false;
+        /*
+         * 1.4.0 审查 H-5（连带）：Activity 要销毁了，挂起的麦克风授权请求
+         * 必须当场 deny 掉。
+         *
+         * 不这么做的话，那个 PermissionRequest 会一直悬着；WebView 在
+         * 下一次 getUserMedia 时可能复用一个已失效的请求，表现为
+         * 「点了识别一直转圈」。deny 让前端立刻拿到一个明确的拒绝，
+         * 走的是正常错误分支（提示需要权限），而不是无限等待。
+         *
+         * ===== 为什么不再看标志（审查 1.4.0 · N-17）=====
+         *
+         * 原来这里是 `if (!micPermissionPending) { ...req.deny()... }`，
+         * 注释理由是「别在系统弹框正等着的时候 deny，会把 state 搞乱」。
+         * 但和 N-2 的「标志可能永久卡在 true」组合起来就是：标志卡死时
+         * onDestroy **不** deny 那个挂起的 request → 它跨 Activity 存活 →
+         * 下一个 Activity 的 WebView 复用一个已失效的 request →
+         * 用户看到「点了识别一直转圈」。
+         *
+         * 现在改成**总是** deny：Activity 都没了，那次授权请求本来就没有
+         * 归属方了（回调即使来了也送不到这个实例），deny 才是正确语义；
+         * 去重窗口只用于 onPermissionRequest 里决定「要不要再弹框」，
+         * 不参与 deny 决策。同时把窗口清零，免得下一个 Activity 平白
+         * 继承一个「还在弹框」的假状态。
+         */
+        micDialogDeadline = 0L;
+        {
+            PermissionRequest req = pendingMicRequest;
+            pendingMicRequest = null;
+            if (req != null) {
+                try {
+                    req.deny();
+                } catch (Throwable ignored) {
+                }
+            }
+        }
         /*
          * E-06：退出 App 必须把前台服务一起停掉。
          *

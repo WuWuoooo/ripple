@@ -38,6 +38,7 @@
 | **状态栏歌词能锁定** | 锁定态**完全不拦触摸**，盖在任何 App 上都不影响你正常用手机 |
 | **断点续播连歌词一起恢复** | 退出再进来，歌、进度、歌词位置都在原地 |
 | **桌面端逻辑与 APK 完全相同** | 复用同一份前端，用桥接层把 Android 接口原样造出来，不是另写一个 |
+| **听歌识曲，不用开网易云等广告** | 顶栏一颗麦克风按钮：录 6 秒 → 算音频指纹 → 直接问网易云识别接口，结果整批进播放队列。Android / 浏览器用麦克风，**Linux 桌面用系统环回**（录正在播放的数字信号，没有环境噪音），Windows 桌面回退麦克风 |
 
 ## 它长什么样
 
@@ -259,12 +260,12 @@ app/                    ← 网页版，同时是 APK 里的 assets/www（三端
 │   └── app.js          ← 界面与业务
 └── sw.js               ← Service Worker
 
-android/                ← Java 外壳（12 个类，见 CONTRIBUTING.md 的「代码结构」）
+android/                ← Java 外壳（17 个类，见 CONTRIBUTING.md 的「代码结构」）
 desktop/                ← 桌面端（Tauri），见 desktop/README.md
 ├── bridge.js           ← 把 RippleNative 桥照原样造出来，前端零改动
 ├── lyric.html          ← 独立置顶歌词小窗
 ├── build-frontend.sh   ← app/ + bridge.js + lyric.html → dist/（纯 bash，无 npm）
-└── src-tauri/          ← Rust：weapi 加密 + 22 条网易云命令 + Tauri 入口
+└── src-tauri/          ← Rust：weapi 加密 + 23 条网易云命令 + Tauri 入口
 server.js               ← 浏览器模式的本地服务（静态 + /ncm 代理）
 server-security.js      ← 上面那个服务的安全判定（Host / 同源 / 令牌 / 上游路径），可直接单测
 version.json            ← 版本号唯一来源
@@ -275,7 +276,9 @@ tests/                  ← Node 内置测试（bash tests/run.sh）
 
 ## 参与
 
-欢迎提 issue 和 PR，动手前请先看 [CONTRIBUTING.md](CONTRIBUTING.md)。
+欢迎提 issue 和 PR。动手前请先看 [CONTRIBUTING.md](CONTRIBUTING.md)（构建环境）；
+想理解「为什么代码长这样、哪里踩过坑、改哪里会炸」，看
+[维护者手册](docs/维护者手册.md)（English: [maintainer handbook](docs/en/MAINTAINER_HANDBOOK.md)）。
 
 **Android / 网页版**刻意不引入 Kotlin / AndroidX / npm 依赖 / 前端构建链 ——
 这是它能保持「一个 `node server.js` 就跑起来」的前提。
@@ -283,6 +286,17 @@ tests/                  ← Node 内置测试（bash tests/run.sh）
 **桌面端**（`desktop/`）打破了这一条：它需要 cargo 与 Rust 依赖树。
 这是引入系统级客户端能力的必然代价，所以把它隔离在独立目录、独立 CI 里，
 **不影响**前两端的零依赖构建。取舍写在 [desktop/README.md](desktop/README.md)。
+
+## 鸣谢与第三方组件
+
+听歌识曲功能用了别人的音频指纹引擎，特此注明（也写进了对应源文件头部）：
+
+| 组件 | 来源 | 许可 | 用法 |
+|---|---|---|---|
+| `app/vendor/afp.js`（指纹计算） | [userZheng686/wyySongIdentify](https://github.com/userZheng686/wyySongIdentify) | MIT | 搬运后做了三处最小改造（见文件头注释） |
+| `app/vendor/afp-wasm.js` 内嵌的 `afp.wasm` | 上游出处 [MelodyYuuka/NeteaseCloudMusic-Audio-Recognize](https://github.com/MelodyYuuka/NeteaseCloudMusic-Audio-Recognize) | LGPL-2.1 | **动态加载**：wasm 二进制以 base64 内联，页面运行时解成 blob URL 再交给引擎，不与本项目代码静态链接；来源与许可在本文件与源文件头部双重标注 |
+
+感谢这两个项目的作者把网易云官方的识曲能力整理成可复用的形式。
 
 ## 许可证
 

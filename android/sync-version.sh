@@ -333,6 +333,38 @@ else:
   }
 fi
 
+# ---------- 遍历 SYNC_TARGETS：死声明变成活断言（审查 1.4.0-2 · N-23）----------
+#
+# 上面那个数组以前是**死声明**：`grep -c SYNC_TARGETS` = 1，只有定义、无遍历。
+# 真正写入靠下面 8 个硬编码分支，每个分支的格式不同（sed / python 段内定位 /
+# JSON 读改写），没法统一成一条 sed —— 所以「真正遍历」不是让数组驱动写入，
+# 而是让数组驱动**验收**：
+#
+#   对清单里的每一项断言 ① 文件存在 ② 文件里真的出现了 $VN。
+#
+# 这样做的价值在于「加第 9 个副本」这件事不再是单点：只要忘了写对应的写入分支，
+# 这里就会点名报错，而不是 checker 隔天在 CI 里报一句「检查了却没人同步」。
+# 数组从此有了唯一的消费方，不再是一段没人读的注释性代码。
+echo "[verify] 按 SYNC_TARGETS 逐项验收新版本号"
+_missing_sync=0
+for _rel in "${SYNC_TARGETS[@]}"; do
+  _abs="$ROOT/$_rel"
+  if [ ! -f "$_abs" ]; then
+    echo "❌ SYNC_TARGETS 里的 $_rel 不存在（清单写了一个没有的文件）" >&2
+    _missing_sync=1
+    continue
+  fi
+  if ! grep -qF -- "$VN" "$_abs"; then
+    echo "❌ SYNC_TARGETS 里的 $_rel 写完后仍不含版本号 $VN" >&2
+    echo "   清单里有它、但没有对应的写入分支 —— 请在上面加一段（或从清单里删掉它）" >&2
+    _missing_sync=1
+  fi
+done
+if [ "$_missing_sync" != "0" ]; then
+  exit 1
+fi
+echo "      SYNC_TARGETS 的 ${#SYNC_TARGETS[@]} 项都含 $VN"
+
 # ---------- 收尾：用唯一解析器复核一遍 ----------
 #
 # 为什么写完还要再查一次：本脚本的每个分支都内联了自己的断言，

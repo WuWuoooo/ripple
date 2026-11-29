@@ -13,6 +13,49 @@
     "发现": "Discover",
     "曲库": "Library",
     "搜索": "Search",
+    /* 听歌识曲（1.4.0）。i18n 测试会扫 index.html 里的 title/aria-label 与
+       正文里的中文，漏一条就静默回落中文，所以这里必须同步。 */
+    "听歌识曲": "Identify song",
+    "正在聆听…": "Listening…",
+    "请让音乐靠近麦克风": "Bring the music closer to the microphone",
+    "没听清，再试一次": "Couldn't catch that, try again",
+    "识别到": "Found",
+    "没有识别出来": "No match found",
+    "需要麦克风权限才能识曲": "Microphone permission is required to identify songs",
+    "正在识别…": "Identifying…",
+    /* 这四条来自 recognize.js / netease.js 的 throw 文案。
+       i18n 测试会扫 JS 里的中文字面量，漏了照样红 —— 即使它们
+       最终由 toast 拼进提示里，也该有译文（英文界面下不能蹦中文）。 */
+    "没有采集到音频": "No audio captured",
+    "识别失败": "Identification failed",
+    "指纹为空": "Audio fingerprint is empty",
+    /* 1.4.0 修正：这条文案已不再产生（识曲现在 APK 也支持），
+       改由 "在线功能未启用" 覆盖 —— 但那个键本来就在词典里。 */
+    "识别数据异常（原始指纹为空或过大）": "Invalid audio data (fingerprint is empty or too large)",
+    "识别数据异常（不是合法的音频指纹）": "Invalid audio data (not a valid audio fingerprint)",
+    "识别会话无效": "Invalid identification session",
+    /* 桌面端环回采集（1.4.0）新增的文案 */
+    "没有正在播放的音频": "Nothing is currently playing",
+    "先播放一首歌，或者对着麦克风放外音": "Play a song first, or let the microphone hear an external source",
+    "当前设备不支持听歌识曲": "This device does not support song identification",
+    "这台机器不支持系统环回，且没有可用麦克风": "System loopback is unavailable on this machine and no microphone was found",
+    "缺少录音工具（Linux 需要 pulseaudio-utils）": "Recording tool missing (Linux needs pulseaudio-utils)",
+    "无法采集系统音频": "Could not capture system audio",
+    "指纹生成失败（长度 0）": "Failed to build the audio fingerprint (length 0)",
+    "听歌识曲在当前环境不可用": "Song identification is unavailable in this environment",
+    /* 1.4.0 审查 H-3 补：i18n 测试改成自动发现 app/js/*.js 之后立刻报出来的
+       五条漏网文案。它们都在 recognize.js 里 —— 旧的手写清单不含那个文件，
+       所以一直是"看着有译文、实际没有"。 */
+    "正在采集系统音频，请确认有音乐正在播放":
+      "Capturing system audio — make sure music is playing",
+    "缺少录音工具": "Recording tool missing",
+    "采集超时": "Capture timed out",
+    "采集到的音频为空": "The captured audio was empty",
+    "指纹引擎初始化超时": "The fingerprint engine timed out while initialising",
+    /* 原生麦克风授权请求丢失时的提示（见 app.js 的 __rippleMicLost） */
+    "权限已授予，请再点一次识曲": "Permission granted — tap to identify again",
+    "没有采集到音频（麦克风可能未授权）": "No audio captured (the microphone may be unauthorised)",
+    "非法接口路径": "Illegal API path",
     "我的": "Me",
     "未登录": "Not signed in",
     "同步收藏": "Sync favorites",
@@ -527,6 +570,8 @@
     "在线功能需要 APK（内置原生通道），或在本机跑 <code>node server.js</code> 再从这里访问。": "Online features need the APK (it has the native channel), or run <code>node server.js</code> on this machine and open the page from there.",
     "已开启 · 已锁定": "On · locked",
     "已开启 · 可拖动调整": "On · draggable",
+    /* 暂停时状态栏歌词浮层显示的那句话（见 app.js 的 SB_PAUSE_TEXT） */
+    "音乐已暂停，三秒后关闭显示": "Paused - hiding in 3s",
     "可调整 ›": "Adjust ›",
     "白": "White",
     "暖黄": "Warm yellow",

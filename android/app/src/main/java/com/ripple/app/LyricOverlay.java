@@ -114,6 +114,32 @@ public class LyricOverlay {
     private final WindowManager wm;
     private final Handler main = new Handler(Looper.getMainLooper());
     /**
+     * 隐藏代际（用户需求：暂停后 3 秒自动关闭状态栏歌词）。
+     *
+     * ===== 为什么需要「代际」而不是一个裸的 removeCallbacks =====
+     *
+     * 场景：暂停 → 前端调 hideAfter(3000) 挂一个倒计时 → 用户在 2.9 秒时
+     * 按了播放 → 前端调 show() 把浮层拉回来。如果没有代际，那个倒计时
+     * 还剩 0.1 秒，到点照样 hide()，于是「刚恢复播放，浮层 0.1 秒后消失」。
+     *
+     * 代际的语义：show() 每次推进一代，hide() 也推进一代；
+     * hideAfter 捕获**当时**的代际，到点先比对 —— 代际变了说明中间发生过
+     * 显示/隐藏，这个倒计时已经过期，直接丢弃。这样「任何一次 show()
+     * 都等价于取消挂起的隐藏」，前端恢复播放只要重新 show 一次就够了。
+     *
+     * 为什么用 volatile int 而不是 AtomicInteger：写入只发生在主线程
+     * （show/hide/hideAfter 都会 post 到 main），volatile 只用于让
+     * 跨线程读到最新值；没有「读-改-写」竞态需要 CAS。
+     */
+    private volatile int hideGen = 0;
+    /**
+     * 当前挂着的「自动隐藏」Runnable（null = 没有）。
+     *
+     * 只保留一个引用就够了：hideAfter 每次先把上一个 removeCallbacks 掉再换新的，
+     * 所以同时最多只有一个有效的倒计时。cancelLyricOverlayHide / hide 都要清它。
+     */
+    private Runnable pendingHide = null;
+    /**
      * R-11：以下配置字段会被两个线程碰 ——
      *   · 写：WebView 的 JS 桥线程（HttpBridge.showLyricOverlay → configure/setText/…）
      *   · 读：主线程（applyStyle / applyPosition / 触摸回调 / 进度填充）
@@ -590,6 +616,22 @@ public class LyricOverlay {
     }
 
     public void show() {
+        /*
+         * ⚠️ 代际自增必须放在 main.post **外面**、并且是该次 show 调用的第一步。
+         *
+         * 两个理由：
+         *   ① 必须在 `if (added || wm == null) return;` 这句**之前**。
+         *      暂停后 2.9 秒就恢复播放时窗口还在（added=true），show() 会早退；
+         *      自增要是写在早退之后就不会推进，那个 3 秒隐藏的 Runnable
+         *      照样触发，把正在播放的浮层藏掉。
+         *   ② 放在 main.post 外面而不是 lambda 里面：hideAfter 里的代际捕获
+         *      也在主线程，两者都 post 到 main 时顺序由入队顺序决定；
+         *      而这里在外面自增，保证「调用 show() 这一刻」代际就已经变了，
+         *      不依赖 lambda 什么时候真正执行 —— 前端是
+         *      cancelLyricOverlayHide() + showLyricOverlay() 连着调的，
+         *      任何一次 show 都必须无条件作废挂起的隐藏。
+         */
+        hideGen++;
         main.post(() -> {
             try {
                 if (added || wm == null) return;
@@ -697,6 +739,23 @@ public class LyricOverlay {
 
     public void hide() {
         main.post(() -> {
+            /*
+             * 隐藏也要推进代际、并清掉挂着的倒计时（用户需求：暂停后自动关闭）。
+             *
+             * 两件事都做：
+             *   · hideGen++ —— 让「已经排进队列但还没跑」的 hideAfter Runnable
+             *     看到代际变化后直接放弃（它本来也要 hide，但让它走代际路径
+             *     比「碰巧重复 hide 一次」更明确，也顺手覆盖 cancel 之后又被
+             *     别的路径排进来的情况）；
+             *   · removeCallbacks(pendingHide) —— 撤掉队里那一份，
+             *     避免隐藏后还残留一个待执行的 Runnable（它会一直持有
+             *     这个 LyricOverlay 实例的引用）。
+             */
+            hideGen++;
+            if (pendingHide != null) {
+                main.removeCallbacks(pendingHide);
+                pendingHide = null;
+            }
             try {
                 if (added && root != null && wm != null) wm.removeView(root);
             } catch (Throwable ignored) {
@@ -780,6 +839,86 @@ public class LyricOverlay {
              */
             main.removeCallbacks(stylePusher);
             styleDirty = false;
+        });
+    }
+
+    /**
+     * ms 毫秒后自动隐藏浮层（用户需求：暂停音乐时显示「三秒后关闭」再收起）。
+     *
+     * ===== 为什么倒计时必须由原生主线程做，不能交给前端 setTimeout =====
+     *
+     * MainActivity.setWebPlaying() 在「后台暂停」后经过 ADVANCE_GRACE_MS(1500ms)
+     * 会调 web.pauseTimers() 冻结 WebView 的定时器。于是前端的
+     * setTimeout(3000) 在 1.5 秒时就被冻住，**永远不会触发** ——
+     * 而「用户在别的 App 里从通知栏暂停」正是这个功能的主场景。
+     * 原生 Handler 不受 pauseTimers 影响，所以倒计时落在这里。
+     *
+     * ===== 代际语义（见 hideGen 的字段注释）=====
+     *
+     * 捕获调用时的 hideGen；到点后若 hideGen 已变（中间 show()/hide() 过）
+     * 就放弃。这样「暂停 3 秒内又点了播放」时，恢复播放那次 show()
+     * 已经把代际推进，过期的隐藏动作自动作废。
+     *
+     * @param ms 毫秒字符串。非法 / <=0 时**不做任何隐藏**（记一条日志），
+     *           而不是当成 0 立刻隐藏 —— 参数错就什么都别做，比猜一个值安全。
+     */
+    public void hideAfter(long ms) {
+        if (ms <= 0) {
+            LogBridge.add(ctx, "LYRIC", "hideAfter ignored: bad ms=" + ms);
+            return;
+        }
+        /*
+         * ⚠️ 代际必须在**调用这一刻**捕获，不能等 main.post 的 lambda 真正执行时再读。
+         *
+         * 差别在「暂停后同一个 tick 内又恢复播放」这种情形：
+         *   · 若在 lambda 里读 —— hideAfter 先入队、show() 同步把 hideGen 推进、
+         *     lambda 随后才跑，于是它捕获到的是**推进后**的新代际，
+         *     3 秒后判定「代际没变」→ 把刚恢复的浮层藏掉；
+         *   · 在调用处读 —— hideAfter 拿到的是「暂停那一刻」的旧代际，
+         *     与 show() 推进后的新代际不一致 → 到点自动作废，符合预期。
+         * 这就是「捕获调用时的 hideGen」的字面含义，不是实现细节。
+         */
+        final int gen = hideGen;
+        main.post(() -> {
+            /* 先撤掉上一个还没跑的倒计时：同时只允许一个有效 */
+            if (pendingHide != null) {
+                main.removeCallbacks(pendingHide);
+                pendingHide = null;
+            }
+            Runnable r = () -> {
+                pendingHide = null;
+                if (gen != hideGen) {
+                    /*
+                     * 期间发生过 show()/hide()：这个倒计时属于上一代，作废。
+                     * 典型场景是「暂停后 2.9 秒恢复播放」。
+                     */
+                    LogBridge.add(ctx, "LYRIC", "hideAfter dropped: gen " + gen
+                            + " -> " + hideGen);
+                    return;
+                }
+                hide();
+            };
+            pendingHide = r;
+            main.postDelayed(r, ms);
+        });
+    }
+
+    /**
+     * 撤销挂着的自动隐藏倒计时（用户需求：恢复播放 / 关开关时调用）。
+     *
+     * 与 show() 里 hideGen++ 是**两道并行的保险**，不是重复：
+     *   · show() 推进代际 → 保证「即使这个倒计时已经在执行途中」也会作废；
+     *   · 本方法真正 removeCallbacks → 不留下无意义的待执行任务。
+     * 前端两个都调，是因为它能明确知道自己正在「恢复」；
+     * 而如果只有代际、没有这里，队列里会一直躺着一个 3 秒后才跑的 Runnable。
+     */
+    public void cancelLyricOverlayHide() {
+        main.post(() -> {
+            if (pendingHide != null) {
+                main.removeCallbacks(pendingHide);
+                pendingHide = null;
+                LogBridge.add(ctx, "LYRIC", "hideAfter cancelled");
+            }
         });
     }
 
@@ -1097,10 +1236,10 @@ public class LyricOverlay {
         barRowB.setVisibility(View.GONE);
 
         lockBtn = makeBarBtn(GlyphButton.LOCK, L10n.t("锁定", "Lock"), v -> doLock());
-        makeBarBtn(GlyphButton.PREV, L10n.t("上一首", "Previous"), v -> sendCommand("prev"));
+        makeBarBtn(GlyphButton.PREV, L10n.t("上一首", "Previous track"), v -> sendCommand("prev"));
         playBtn = makeBarBtn(GlyphButton.PLAY,
                 L10n.t("播放暂停", "Play or pause"), v -> sendCommand("toggle"));
-        makeBarBtn(GlyphButton.NEXT, L10n.t("下一首", "Next"), v -> sendCommand("next"));
+        makeBarBtn(GlyphButton.NEXT, L10n.t("下一首", "Next track"), v -> sendCommand("next"));
         gearBtn = makeBarBtn(GlyphButton.GEAR, L10n.t("样式", "Style"), v -> {
             setStylePage(!showingStylePage);
         });

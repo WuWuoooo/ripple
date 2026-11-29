@@ -110,6 +110,15 @@ if (!Number.isInteger(PORT) || PORT < 1 || PORT > 65535) {
 }
 const ROOT = path.join(__dirname, 'app');
 const HOST = 'https://music.163.com';
+/*
+ * 1.4.0 听歌识曲的上游。
+ *
+ * 为什么是**另一个主机**：weapi 全部在 music.163.com 下，而识曲
+ * （/api/music/audio/match）只在 interface.music.163.com 上提供 ——
+ * 打 music.163.com 那个 path 会 404。两者也不能共用一个变量：
+ * host 是「这个请求要不要加密」这条不变式的一半（见 assertAudioMatchPath 注释）。
+ */
+const AUDIO_MATCH_HOST = 'https://interface.music.163.com';
 
 /* ================= weapi 加密 ================= */
 
@@ -647,6 +656,15 @@ function assertUpstreamPath(rawPath, url) {
 }
 
 /*
+ * 1.4.0 听歌识曲的路径校验（实现在 server-security.js）。
+ * 与上面分开一整条而不是加个分支：这条走的是**另一个上游主机**，
+ * 而且 path 是常量、不是 weapi 前缀。理由详见 server-security.js 里的注释。
+ */
+function assertAudioMatchPath(rawPath, url) {
+  sec.assertAudioMatchPath(rawPath, url);
+}
+
+/*
  * 上游响应体上限（审查 S-10）。
  * 请求方向已有 256KB 上限，响应方向以前完全没有 —— 实测单请求可累积到 214MB、
  * 两并发 1491MB RSS。这里给一个宽松但有限的上限：正常接口响应最大也就几 MB
@@ -799,6 +817,97 @@ function ncmPost(path, body) {
      * 再压一个绝对时长的守卫，保证任何情况下都会 settle。
      */
     const guard = setTimeout(() => { try { req.destroy(new Error('上游响应超时（硬上限）')); } catch (e) {} }, 25000);
+    req.on('close', () => clearTimeout(guard));
+    req.write(form);
+    req.end();
+  });
+}
+
+/**
+ * 1.4.0：听歌识曲的上游转发（interface.music.163.com/api/music/audio/match）。
+ *
+ * ===== 为什么必须由服务端转发 =====
+ *
+ * 实测（本机 headless Chrome，2026-11-29）：浏览器里 `fetch` 这个接口
+ * 直接被 CORS 挡掉 —— 响应没有 Access-Control-Allow-Origin，
+ * 前端拿到的是 `TypeError: Failed to fetch`。服务端没有同源限制，可以直连。
+ *
+ * ===== 为什么不复用 ncmPost =====
+ *
+ * ncmPost 做三件识曲**不需要**的事：weapi 双层 AES 加密、拼 csrf_token、
+ * 带用户 cookie。识曲接口三样都不吃（实测裸 form + 空登录态就返回 200），
+ * 强行复用会让请求体被加密成上游看不懂的东西。反过来，ncmPost 的
+ * 响应处理（Set-Cookie 合并、代际保护）对识曲也无意义 —— 它不下发会话。
+ *
+ * ===== 安全面 =====
+ *
+ * 与 ncmPost 同级严格：路径是**常量**（见 assertAudioMatchPath），
+ * 请求体上限复用调用方的 256KB，响应体复用 MAX_UPSTREAM_BODY。
+ * 不带任何用户凭据出去 —— 这是本函数与 ncmPost 最重要的差别，
+ * 所以它也**没有** cookie 泄露面。
+ */
+function audioMatchPost(formBody) {
+  return new Promise((resolve, reject) => {
+    let url;
+    try {
+      url = new URL(AUDIO_MATCH_HOST + sec.AUDIO_MATCH_PATH);
+      assertAudioMatchPath(sec.AUDIO_MATCH_PATH.slice(1), url);
+    } catch (e) {
+      return reject(e);
+    }
+    const form = String(formBody || '');
+    const req = https.request({
+      host: url.host,
+      path: url.pathname,
+      method: 'POST',
+      headers: {
+        'User-Agent': UA,
+        /*
+         * 这几个头是照官方「云音乐听歌识曲」Chrome 扩展的真实请求抄的
+         * （扩展 id pgphbbekcgpfaekhcbjamjjkegcclhhd）。
+         *
+         * 实测：不带 Origin / Sec-Fetch-* 也能过（2026-11-29 本机验证
+         * 返回 200 + type:1），所以它们**不是**可用性的必要条件。
+         * 保留的理由是让这条请求与官方插件在网关侧长得一样 ——
+         * 识别服务是按来源做风控的（同一天同一个 IP 大量查询会被降级），
+         * 让指纹贴近真实客户端能少一类「莫名其妙没结果」的排查成本。
+         *
+         * ⚠️ 但不要照抄那个 `origin: chrome-extension://...` ——
+         * 谎称自己是扩展没有实际收益（网关不校验），
+         * 而一旦将来网易校验它，我们反而变成了「伪造来源」。
+         * 这里用中性值：Origin 就是上游自己，等于「同源页面发的请求」。
+         */
+        'Origin': AUDIO_MATCH_HOST,
+        'Referer': AUDIO_MATCH_HOST + '/',
+        'Accept': '*/*',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'Content-Length': Buffer.byteLength(form),
+      },
+    }, (res) => {
+      let data = '';
+      let settled = false;
+      const done = (fn, arg) => { if (settled) return; settled = true; fn(arg); };
+      res.setEncoding('utf8');
+      const seen = makeByteCounter(MAX_UPSTREAM_BODY);
+      res.on('data', (c) => {
+        if (seen.add(c)) {
+          done(reject, new Error('上游响应体过大（超过 ' + (MAX_UPSTREAM_BODY / 1024 / 1024) + 'MB）'));
+          try { req.destroy(); } catch (e) {}
+          return;
+        }
+        data += c;
+      });
+      res.on('end', () => done(resolve, data));
+      /* 与 ncmPost 同一套断流处理（审查 S-02 的结论对这条链路同样成立） */
+      res.on('error', (e) => done(reject, e));
+      res.on('aborted', () => done(reject, new Error('上游连接中断')));
+      res.on('close', () => { if (!res.complete) done(reject, new Error('上游连接提前关闭')); });
+    });
+    req.on('error', (e) => reject(e));
+    req.setTimeout(18000, () => req.destroy(new Error('上游响应超时')));
+    const guard = setTimeout(() => {
+      try { req.destroy(new Error('上游响应超时（硬上限）')); } catch (e) {}
+    }, 25000);
     req.on('close', () => clearTimeout(guard));
     req.write(form);
     req.end();
@@ -984,6 +1093,65 @@ async function ncmCall(cmd, p = {}) {
     }
     case 'personal_fm':
       return ncmPost('v1/radio/get', {});
+    /*
+     * 1.4.0 听歌识曲（前端顶栏的识曲按钮 → 录音 → 指纹 → 这里）。
+     *
+     * 与其余 22 条命令的**本质差别**：它不走 weapi、不需要登录态、
+     * 不打 music.163.com，而是打 interface.music.163.com。
+     *
+     * 所以 checker 对它的处理也与别不同 —— **但绝不是豁免**（N-13：
+     * 上一版这里写「走 LOCAL_ONLY 豁免」，那句在 LOCAL_ONLY 被删掉之后
+     * 就成了纯粹的假信息；同一个文件下方 20 行处早就有正确描述，
+     * 两处并存会让维护者以为这里还在豁免、进而认为桌面端没有实现）。
+     *
+     * 真实做法：Java / Rust / Node **三端各有独立实现**（三份
+     * `AUDIO_MATCH_HOST` + `AUDIO_MATCH_PATH`），
+     * `check-manifest-consistency.js` 的 `independentHostEndpoint()` 走
+     * 「独立上游端点比对」这条专门通道 —— 既有的三套 ncmPost/.post 正则
+     * 认不出这种形状，所以改用一对常量提取，并仍然断言三端端点必须相同。
+     * 这正是 1.4.0 审查 B-1 想要的检查：路径漂了会当场变红。
+     *
+     * 前端仍用同一条 `/ncm/audio_match` 通道，是为了复用令牌 / 同源 /
+     * 限流 / 请求体上限这一整套护栏 —— 另开一个端点是重复实现，不是解耦。
+     *
+     * 参数由前端生成（见 app/js/recognize.js）：
+     *   sessionId   前端生成的 UUID（网易云只当请求 ID 用，不校验归属）
+     *   algorithmCode 固定 shazam_v2
+     *   duration    取样的秒数（前端固定 6，与 48000 个 8kHz 采样对齐）
+     *   rawdata     指纹的 base64（由 afp.wasm 的 ExtractQueryFP 产出）
+     *   times / decrypt  网易云扩展固定的 2 / 1
+     *
+     * 这里**逐字段重建**请求体、而不是把前端给的 JSON 原样透传：
+     * 透传等于让前端决定上游收到什么，等于绕过了本函数所有的校验。
+     */
+    case 'audio_match': {
+      const b64 = String(p.rawdata == null ? '' : p.rawdata);
+      /*
+       * 指纹 base64 的实测长度 1000~1700 字符（6 秒取样，随内容浮动）。
+       * 上限给到 64KB 是留够冗余的——真实指纹最大也就几 KB，
+       * 而这个上限存在的意义只有一个：不让这条通道变成任意大 POST 的中转。
+       */
+      if (!b64 || b64.length > 65536) throw badRequest('audio_match: rawdata 缺失或过大');
+      /* 只允许 base64 字符集（含 padding），挡掉换行 / 空格 / 任何注入尝试 */
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw badRequest('audio_match: rawdata 不是合法 base64');
+      const dur = clampInt(p.duration, 1, 15, 6);
+      const sid = String(p.sessionId == null ? '' : p.sessionId);
+      /*
+       * sessionId 是 UUID 形态。前端用 crypto.randomUUID() 生成；
+       * 老 WebView 没有它时前端会退化成一段随机 hex（见 recognize.js），
+       * 所以这里只要求「十六进制 + 连字符」，不强求标准 UUID 格式。
+       */
+      if (!/^[0-9a-fA-F-]{8,64}$/.test(sid)) throw badRequest('audio_match: sessionId 非法');
+      const body = new URLSearchParams({
+        sessionId: sid,
+        algorithmCode: 'shazam_v2',
+        duration: String(dur),
+        rawdata: b64,
+        times: '2',
+        decrypt: '1',
+      }).toString();
+      return audioMatchPost(body);
+    }
     default:
       /*
        * L-9：未知命令是**客户端**错误，必须让状态码说话。

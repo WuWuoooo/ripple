@@ -32,6 +32,20 @@ const MDNS_HOST_RE = /^[a-z0-9-]+\.local$/;
 /* 上游路径两道闸：拼 URL 之前的原始 path 只允许这组字符，归一化后的 pathname 还得对得上前缀 */
 const SAFE_PATH_SEG_RE = /^[a-z0-9/_-]+$/i;
 const UPSTREAM_PATH_RE = /^\/weapi\/[a-z0-9/_-]+$/i;
+/*
+ * 1.4.0 听歌识曲：识曲走的是**另一个上游主机**（interface.music.163.com），
+ * 而且**不是 weapi** —— 明文 form，不做 AES/RSA。
+ *
+ * 为什么不并进上面那条正则：`/weapi/` 前缀是「这个请求会被加密并带 csrf_token」
+ * 的判据，识曲两条都不满足。混进同一条正则会让「路径前缀 == 加密协商」这条
+ * 不变式消失，以后谁再加一个明文接口就没人分得清了。
+ *
+ * 允许面刻意收得**极窄**：只有这一个 path，不接受任何参数化后缀。
+ * 识曲请求的全部可变部分都在 POST body 里（sessionId / rawdata / duration），
+ * 路径是常量，所以白名单不需要通配能力。
+ */
+const AUDIO_MATCH_PATH = '/api/music/audio/match';
+const AUDIO_MATCH_PATH_RE = /^\/api\/music\/audio\/match$/;
 
 /** 取 Host 的比较键：IPv6 保留 [..] 形式，其余砍掉端口 */
 function hostKey(host) {
@@ -235,6 +249,33 @@ function assertUpstreamPath(rawPath, url) {
 }
 
 /**
+ * 1.4.0 听歌识曲的上游路径校验。
+ *
+ * 与 assertUpstreamPath 分开写、而不是加个 if 分支，理由有两个：
+ *   ① 两条闸的**适用主机不同**（weapi 走 music.163.com，识曲走
+ *      interface.music.163.com），共用一条函数等于默认「主机不参与判据」，
+ *      以后想收紧就没人知道该改哪；
+ *   ② 识曲的 path 是**常量**，不需要通配。单独一条只认一个字符串的校验，
+ *      比「先过通用正则再比字符串」更难写错。
+ *
+ * 仍然按同一套纵深防御来：原始 path 只允许 [a-z0-9/_-]（挡 `..` / `%` / `?`），
+ * 归一化后的 pathname 必须**逐字等于**那个常量。
+ */
+function assertAudioMatchPath(rawPath, url) {
+  if (typeof rawPath !== 'string' || !SAFE_PATH_SEG_RE.test(rawPath) || rawPath.includes('..')) {
+    throw badRequest('bad audio-match path');
+  }
+  if (rawPath !== AUDIO_MATCH_PATH.slice(1)) {
+    /* 传进来的 rawPath 不带前导斜杠（与 ncmPost 的约定一致），这里同样要求 */
+    throw badRequest('bad audio-match path (只允许识曲接口)');
+  }
+  const p = url && url.pathname;
+  if (typeof p !== 'string' || p.includes('..') || !AUDIO_MATCH_PATH_RE.test(p)) {
+    throw badRequest('bad audio-match path: ' + p);
+  }
+}
+
+/**
  * 令牌有效期的人话。
  * TTL 可以用 RIPPLE_TOKEN_TTL_MS 调到 10 秒（调试用），
  * 这时按分钟四舍五入会印出「有效期 0 分钟」—— 所以小于 1 分钟按秒显示。
@@ -260,5 +301,7 @@ module.exports = {
   tokenValid,
   badRequest,
   assertUpstreamPath,
+  assertAudioMatchPath,
+  AUDIO_MATCH_PATH,
   formatTtl,
 };

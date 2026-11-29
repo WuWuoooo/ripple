@@ -1,15 +1,51 @@
 #!/usr/bin/env bash
 #
-# 跑 tests/ 下的全部单元测试。
+# 跑 tests/ 下的全部单元测试，并对「被静默 skip 的用例数」立一道闸。
 #
 # 为什么不让 CI 直接写 `node --test tests/`：
 #   多数 Node 版本支持把目录传给 --test，但实测本机的 Node 24.22.1（arm64 构建）
 #   会把目录当成模块去 import，报 ERR_UNSUPPORTED_DIR_IMPORT / MODULE_NOT_FOUND。
 #   这里显式展开成文件列表再交给 --test，任何 Node 18+ 都能跑，CI 与本机行为一致。
 #
-# 跑法：bash tests/run.sh
+# 跑法：
+#   bash tests/run.sh
+#   RIPPLE_ALLOW_SKIP=1 bash tests/run.sh     # 明知会 skip 时的显式豁免
 #
-set -euo pipefail
+# ---------------------------------------------------------------------------
+# 为什么这个脚本不再用 `exec node --test`，而是「先捕获输出再断言」（N-8）
+#
+# 上一版是 `exec node --test "${files[@]}"` —— exec 让 node 直接接管进程，
+# 退出码自然透传，很干净。但它也意味着**脚本拿不到任何输出**，于是
+# 「有几条被 skipped」这件事永远没人看。
+#
+# 后果有多严重（1.4.0 审查 N-8 实测）：CI 不装 jsdom →
+# tests/i18n.test.js 里 8 条回调层用例全部 `{ skip: NO_JSDOM }`，
+# 其中 3 条还是**元测试**（它们才是证明「判据真的会红」的东西）。
+# CI 报出来的是 `pass 270 / fail 0 / skipped 8` —— 读起来和全绿一模一样，
+# 但那条防线在 CI 上**根本不存在**。这个坑上一版（M-10）已经记过一次，
+# 当时完全没修，这次必须由机器守住。
+#
+# 所以现在改成：把 node 的输出同时灌进终端和日志文件，跑完再从日志里
+# 解析 `ℹ skipped N`，然后**把两者各自的失败都算进最终退出码**。
+#
+# 三个容易写错、这里特意处理掉的点：
+#
+#   ① **不能丢失 node 自己的退出码**。以前 exec 天然透传；现在中间插了一层
+#      管道，`$?` 拿到的是 tee 的退出码，永远是 0。所以用 PIPESTATUS[0]
+#      取管道里第一个命令（node）的状态，并显式 set +e 让脚本活到断言之后。
+#      这条是本脚本唯一真正的正确性要求 —— 它坏了就等于「测试失败也报绿」。
+#
+#   ② skip 的判据必须按「解析出来的总数」而不是「文件里出现 skip 字样」。
+#      node --test 的汇总行是 `ℹ skipped N`（前面有 ℹ，不是 ASCII），
+#      grep 时不能指望 `^skipped`。同时也要容忍没有 skip 行（skipped=0 时
+#      老版本 Node 不打印这一行）——那种情况按 0 处理，不能当成「解析失败」。
+#
+#   ③ 解析不到「总用例数」要**明确报错**，不能静默当成 0 通过。
+#      否则 node 换了输出格式（比如未来改成 TAP）时，这道闸会安静失效 ——
+#      那正是它要防的那种失败模式。
+# ---------------------------------------------------------------------------
+#
+set -uo pipefail
 
 cd "$(dirname "$0")/.."
 
@@ -27,4 +63,79 @@ echo "运行 ${#files[@]} 个测试文件："
 printf '  %s\n' "${files[@]}"
 echo
 
-exec node --test "${files[@]}"
+log="$(mktemp "${TMPDIR:-/tmp}/ripple-tests.XXXXXX.log")"
+# 无论怎么退出都清掉临时日志；日志本身只为本次断言服务
+trap 'rm -f "$log"' EXIT
+
+# 用 tee 同时喂终端和日志：给人看的输出一条都不少。
+# set +e 是必须的 —— 后面还要读 PIPESTATUS 并跑断言，不能让 set -e 提前退出。
+set +e
+node --test "${files[@]}" 2>&1 | tee "$log"
+node_status=${PIPESTATUS[0]}
+set -e
+
+# ---------------------------------------------------------------------------
+# 解析汇总。node --test 的 spec reporter 会为每个文件打印一段汇总，
+# 最后再打印一次全局汇总；`grep ... | tail -1` 取的是最后那次全局汇总。
+# ---------------------------------------------------------------------------
+count_of() {
+  # $1 = 汇总行的键名（tests / pass / fail / skipped）
+  #
+  # 为什么用 awk 而不是 grep -oP / sed：
+  #   · grep -oP 依赖 PCRE 编译选项，macOS 自带 grep 没有 -P（本仓库要照顾
+  #     macOS 的 bash 3.2，见 checker 的 H-14），不能引；
+  #   · `ℹ` 是多字节 UTF-8，sed 的字符类对它不可靠。
+  #
+  # 为什么按**字段**比对而不是按正则切分数字：
+  #   第一版写的是 `split($0, a, /[^A-Za-z]+/)` 然后找 key 的下一段 ——
+  #   实测直接解析失败，因为 `[^A-Za-z]` **也匹配数字**，`tests 278` 被切成
+  #   `["", "tests", ""] `，数字当场丢失（本机 mawk 1.3.4 复现）。
+  #   这正好是「判据看起来对、其实永远解析不到」那一类静默失效 ——
+  #   幸好下面有「解析不到就报错」的兜底把它挡了出来。
+  #
+  # 现在的判据：汇总行形如 `ℹ tests 278` / `ℹ skipped 0`，
+  # 按默认空白切分后**恰好 3 个字段**：符号、键名、数字。
+  # 不依赖符号具体是哪个字符（ASCII 的 `#` 或 `ℹ` 都行），也不受前导缩进影响。
+  awk -v key="$1" '
+    NF == 3 && $2 == key && $3 ~ /^[0-9]+$/ { last = $3 }
+    END { if (last != "") print last }
+  ' "$log"
+}
+
+total="$(count_of tests)"
+skipped="$(count_of skipped)"
+
+# 没解析到总用例数 = 输出格式变了，这道闸已经失效 —— 必须当场报错而不是放过
+if [ -z "$total" ]; then
+  echo "" >&2
+  echo "❌ 解析不到测试总数（node --test 的输出格式可能变了）" >&2
+  echo "   N-8 的 skip 阈值断言依赖 'ℹ tests N' / 'ℹ skipped N' 这两个汇总行；" >&2
+  echo "   解析不到就等于这道闸失效，所以这里选择失败而不是放过。" >&2
+  echo "   日志：$log" >&2
+  exit 1
+fi
+
+# skipped=0 时部分 Node 版本不打印这一行，按 0 处理（不是解析失败）
+skipped="${skipped:-0}"
+
+echo ""
+echo "汇总：tests=$total skipped=$skipped"
+
+if [ "$skipped" -gt 0 ]; then
+  if [ "${RIPPLE_ALLOW_SKIP:-0}" = "1" ]; then
+    echo "⚠️  有 $skipped 条测试被 skip —— 已通过 RIPPLE_ALLOW_SKIP=1 显式豁免" >&2
+    echo "   注意：豁免只是让本次不红，被 skip 的断言**依旧没有执行**。" >&2
+  else
+    echo "❌ 有 $skipped 条测试被跳过 —— CI 上不允许静默 skip（1.4.0 审查 N-8）" >&2
+    echo "   典型原因：缺 jsdom（tests/i18n.test.js 的 8 条回调层用例，含 3 条元测试）" >&2
+    echo "   或缺 Chrome（卡拉OK/封面两条真浏览器用例）。请补依赖；" >&2
+    echo "   确实需要豁免时显式跑：RIPPLE_ALLOW_SKIP=1 bash tests/run.sh" >&2
+    # 即便 node 自己全绿，只要有 skip 就红 —— 这正是本条要立的规矩
+    exit 1
+  fi
+fi
+
+# 最后一步：把 node 自己的退出码原样透传。
+# 顺序很重要 —— skip 断言在**前**，因为它代表「防线缺失」，比单条失败更严重；
+# 但如果 node 本身失败了，两者都要如实反映（先报 skip 也不能掩盖失败的测试）。
+exit "$node_status"

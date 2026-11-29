@@ -819,18 +819,36 @@ public class PlaybackService extends Service {
             b.setStyle(style);
             /*
              * 1.3.5 多语言：四个动作标题会被 TalkBack 朗读，也是紧凑视图的长按提示，
-             * 所以必须跟着语言走。英文刻意用单词（Previous/Pause/Next/Like），
-             * 通知栏这两处空间都很窄，长句会被截成省略号。
+             * 所以必须跟着语言走。
+             *
+             * ===== 1.4.0 审查 N-11：三端译文必须同一个口径 =====
+             *
+             * 这里原来刻意用单词（Previous/Next），理由是「通知栏空间窄、
+             * 长句会被截成省略号」。但那个理由经不起推敲：Android 通知的
+             * Action 标题在收起态本来就只显示图标、展开态有整行宽度，
+             * 而且**截断是由系统按实际宽度做的**，我们提前缩写并不能避免截断，
+             * 只是让两条通路（前端 en.js / 原生）对同一个中文词给出不同英文，
+             * 英文用户会看到「网页里是 Previous track、通知里是 Previous」。
+             *
+             * 现在统一到 app/js/lang/en.js 的口径：
+             *   上一首 → Previous track（en.js:239）
+             *   下一首 → Next track（en.js:235）
+             *   播放   → Playback（en.js:153，「播放」这个词条）
+             *   暂停   → Pause（en.js 里没有单字"暂停"键，取 "播放 / 暂停"
+             *            = "Play / pause" 的动词本体，与播放动作配对）
+             *
+             * 通知栏图标本身已经表达了方向，标题长一点不影响可用性；
+             * 一致性比「省三个字母」重要 —— N-11 报的就是这个漂移。
              */
             Notification.Action prev = new Notification.Action.Builder(
-                    android.R.drawable.ic_media_previous, L10n.t("上一首", "Previous"),
+                    android.R.drawable.ic_media_previous, L10n.t("上一首", "Previous track"),
                     cmdIntent("prev")).build();
             Notification.Action toggle = new Notification.Action.Builder(
                     playing ? android.R.drawable.ic_media_pause : android.R.drawable.ic_media_play,
-                    playing ? L10n.t("暂停", "Pause") : L10n.t("播放", "Play"),
+                    playing ? L10n.t("暂停", "Pause") : L10n.t("播放", "Playback"),
                     cmdIntent("toggle")).build();
             Notification.Action next = new Notification.Action.Builder(
-                    android.R.drawable.ic_media_next, L10n.t("下一首", "Next"),
+                    android.R.drawable.ic_media_next, L10n.t("下一首", "Next track"),
                     cmdIntent("next")).build();
             /*
              * 第 8 条：通知栏加「喜欢」。

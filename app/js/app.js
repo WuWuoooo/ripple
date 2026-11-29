@@ -2570,6 +2570,8 @@
        * 这里清一次去重签名，保证这一帧必定下发。
        */
       pushSbProgressNow();
+      /* 状态栏歌词的显示状态机 —— 见 syncSbPlaying() 的文档 */
+      syncSbPlaying(playing);
     });
     Player.on('time', () => { updateTimes(); syncLyric(); pushSbProgress(); });
     // 曲目变化 → 立刻把新歌推给通知栏（封面/标题/时长）
@@ -3390,6 +3392,30 @@
         clearKaraoke($('#lyrPrev'));
         clearKaraoke($('#lyrCur'));
         clearKaraoke($('#lyrNext'));
+        /*
+         * ===== 状态栏浮层也必须跟着清空（用户反馈的真 bug）=====
+         *
+         * 症状（用户原话）：「播放到其他没有获取到歌词的歌曲时，
+         * 如果上一首歌的状态栏歌词还在，他仍然会显示上一首歌切换前的歌词」。
+         *
+         * 根因就是这一整个 if 分支的 `return`：
+         *   1) 没有歌词时只清了网页三行歌词（上面那三个 textContent），
+         *      **根本没有跨桥通知浮层** —— 浮层只好继续画它最后收到的那个字符串；
+         *   2) 唯一的跨桥路径 pushSbText() 只挂在下面「有歌词」的代码里
+         *      （lineChanged 分支），本条路径永远走不到；
+         *   3) 就算走到了，pushSbText 里还有 `line === _lastSbText` 去重 ——
+         *      而它算出来的 line 会继续取「有歌词时的当前行」……
+         *
+         * 结果：切到一首没歌词的歌，浮层永久停在上一首最后唱到的那一句上，
+         * 直到再切到一首有歌词的歌才会被覆盖。用户看到的就是「串歌」。
+         *
+         * 修法是在这里显式把空串推下去。必须用 force=true：
+         * 把「清空」当成一次强制下发，不能因为去重被吞掉。
+         * 只在「确实从有歌词变成了没歌词」时推一次（上面那个
+         * lyricIdx !== -1 的判据），否则这个函数每 100ms 被调一次，
+         * 会变成每秒十次无意义跨桥。
+         */
+        pushSbText(true);
       }
       return;
     }
@@ -5686,6 +5712,167 @@
       });
     }
     $('#btnSearch').addEventListener('click', () => { go('search'); setTimeout(() => $('#searchInput').focus(), 260); });
+    /*
+     * 听歌识曲（1.4.0）。
+     *
+     * ===== 为什么有两个按钮（1.4.0 审查后调整布局）=====
+     *
+     * 原本只有顶栏一颗。但桌面端顶栏右侧那排会跟窗口的最小化 / 最大化 /
+     * 关闭三个系统按钮挤在一起，而且识曲是「随手用一下」的动作 ——
+     * 所以桌面端（有侧栏时）把它放到侧栏顶部、深浅色切换的左边。
+     *
+     * 两处 DOM 都保留：
+     *   · #railIdentify —— 侧栏顶栏内（宽屏桌面才有侧栏）
+     *   · #btnIdentify  —— 顶栏内（窄屏 / Android / 侧栏被 CSS 隐藏时）
+     * 由 CSS 决定哪一颗可见（见 layouts.css 的 .rail-identify 规则），
+     * **JS 不判断平台**：只把能力判据（available()）用在这两颗上，
+     * 布局归布局、能力归能力。这条分工正是 1.4.0 审查 B-1 的教训 ——
+     * 能力声明散在四处各自漂移，最后谁也说不清哪端能用。
+     *
+     * 为什么不用 toast 之外的反馈：识曲要 6 秒，用户必须知道"正在听"。
+     * 流程是「点一下 → 按钮转圈 → 6 秒后出结果」，中途再点无效（防重入）。
+     */
+    (function bindIdentify() {
+      const R = window.Recognize;
+      /*
+       * 能力不足就把两颗都保持 hidden —— 不给点了没反应的按钮。
+       * 判据只有一处，在 js/recognize.js 的 available()。
+       */
+      if (!R || !R.available()) return;
+      const btns = [$('#railIdentify'), $('#btnIdentify')].filter(Boolean);
+      if (!btns.length) return;
+      for (const b of btns) b.hidden = false;
+      /*
+       * 防重入 + loading 态对所有按钮**同时**生效：
+       * 一颗在转圈时另一颗也必须是 disabled 的，否则用户能点侧栏那颗
+       * 绕过防重入（两颗绑的是同一个 busy 标志，但视觉上必须一致）。
+       */
+      let busy = false;
+      const setBusy = (on) => {
+        busy = on;
+        for (const b of btns) {
+          b.classList.toggle('loading', on);
+          b.disabled = on;
+        }
+      };
+
+      const runIdentify = async () => {
+        if (busy) return;
+        setBusy(true);
+        /*
+         * 采集源的文案必须跟**实际采集方式**一致（1.4.0 审查 H-2）。
+         *
+         * 旧写法是一条三端共用的「请让音乐靠近麦克风」：桌面端抓的是
+         * pulse monitor（系统输出），靠近麦克风这个动作既没用、还会
+         * 串进环境音降低识别率。而失败时又提示「对着麦克风放外音」，
+         * 前后两句话自相矛盾。
+         *
+         * 判据用 Recognize 暴露的 desktopCaptureReady()，而不是这里
+         * 自己判断平台 —— 能力判断只能有一处，抄第二份就会漂（这次
+         * B-1 就是三处能力声明互相矛盾）。
+         */
+        const usingLoopback = R.desktopCaptureReady && R.desktopCaptureReady();
+        toast(
+          '正在聆听…',
+          usingLoopback ? '正在采集系统音频，请确认有音乐正在播放' : '请让音乐靠近麦克风',
+          'bell'
+        );
+        try {
+          const { rawdata, duration } = await R.listen();
+          toast('正在识别…', '', 'bell');
+          const r = await Netease.audioMatch(rawdata, duration);
+          if (!r.matched || !r.songs.length) {
+            /*
+             * 没匹配到。上游的 noMatchReason 一起带出来 ——
+             * 排障时要能区分「没听清」(10) 与「参数不对」(其他值)，
+             * 而用户只看到一句人话。
+             */
+            toast('没有识别出来', '没听清，再试一次', 'warn');
+            Log.add('IDENTIFY', 'no match, reason=' + r.reason);
+            return;
+          }
+          const first = r.songs[0];
+          /*
+           * 第 4 参 descIsData=true：这条 desc 是**远程数据**（识别出的
+           * 歌名/艺人），绝不能被 i18n 翻译。英文界面下若歌名恰好是
+           * 词典短词（「全部」「深」「自动」…en.js 里这类 ≤4 字词条
+           * 有几百条），会被翻成 "All · Dark" —— 1.4.0 审查 B-2。
+           * 见 toast() 的 descIsData 文档。
+           */
+          toast('识别到', first.title + (first.artist ? ' · ' + first.artist : ''), 'check', true);
+          /*
+           * 直接把整批结果送进播放上下文。
+           *
+           * 为什么不是只播第一首：识曲返回的是一组候选（通常是同一首歌的
+           * 不同版本 / 现场版），用户往往想听的不是第一个。整批进队列后，
+           * 用户按「下一首」就能在候选间切换 —— 比弹一个选择框更轻。
+           */
+          App.context = r.songs;
+          /*
+           * 这里**不设** App.contextAt —— 它是死代码（1.4.0 审查 H-8）。
+           *
+           * 全代码库对 contextAt 只有赋值、零处读取；真正决定从哪首开始播的是
+           * playTrack() 内部的 `list.findIndex(...)`。留着这行会误导后来的
+           * 维护者：以为改它能让识曲结果从第 N 首开始播，实际改了没反应。
+           */
+          playTrack(first, r.songs);
+          go('home');
+        } catch (e) {
+          /*
+           * 失败必须分类，因为用户的动作完全不同：
+           *   · 权限被拒        → 去系统设置开权限
+           *   · 没有正在播放的音频 → 去点播放（1.4.0 桌面端新增，见下）
+           *   · 没采到音频      → 靠近声源 / 检查静音
+           *   · 环境不支持      → 换个设备
+           *   · 网络 / 接口     → 检查网络
+           * 混成一句"识别失败"等于什么都没说。
+           *
+           * 「没有正在播放的音频」为什么值得单独一条：桌面端环回录的是
+           * **系统正在播放的声音**，没在放歌时录到的就是静音。这时说
+           * 「没识别出来」会让用户以为是识别算法不行，而实际情况是
+           * 「你还没开始放」。这条文案直接把用户指向正确的动作。
+           */
+          /*
+           * 按**结构化 kind** 分支，不按错误文案做正则匹配。
+           *
+           * 1.4.0 审查 H-7：旧写法用 `/采集|音频|麦克风/i` 之类的正则去猜
+           * 语义，两个方向都会错：
+           *   · 「未知命令：audio_match」不匹配任何正则 → 用户看到内部串；
+           *   · 上游若返回「音频接口异常」含「音频」→ 被归到「没有采集到
+           *     音频」，把用户引向调麦克风的错误方向。
+           * 而且正则匹配的是**已翻译**的文案 —— 英文界面下中文正则全部失效。
+           *
+           * kind 由 recognize.js 的 captureError() / 采集实现挂到 Error 上，
+           * 与 Rust `CaptureError::diagnostic()` 的前缀一一对应。
+           */
+          const kind = (e && e.kind) || '';
+          const msg = String((e && e.message) || e);
+          if (kind === 'silent') {
+            /* 环回/麦克风都正常工作，就是没在放歌 —— 用户动作是「去点播放」 */
+            toast('没有正在播放的音频', '先播放一首歌，或者对着麦克风放外音', 'warn');
+          } else if (kind === 'unsupported') {
+            toast('当前设备不支持听歌识曲', msg, 'warn');
+          } else if (kind === 'tool-missing') {
+            toast('缺少录音工具', msg, 'warn');
+          } else if (kind === 'no-data' || kind === 'timeout') {
+            toast('没有采集到音频', msg, 'warn');
+          } else if (/NotAllowed|Permission|权限/i.test(msg)) {
+            /* 权限类错误来自 getUserMedia，不带 kind，只能看错误名 */
+            toast('需要麦克风权限才能识曲', msg, 'warn');
+          } else {
+            toast('识别失败', msg, 'warn');
+          }
+          Log.add('IDENTIFY', 'fail: ' + msg);
+        } finally {
+          setBusy(false);
+        }
+      };
+
+      /* 两颗按钮绑同一个处理函数，行为完全一致 */
+      for (const b of btns) {
+        b.addEventListener('click', runIdentify);
+      }
+    })();
     $('#btnSettings').addEventListener('click', () => go('settings'));
     /*
      * 主题切换：顶栏按钮和侧栏按钮是同一个行为，抽成一个函数，
@@ -6626,8 +6813,38 @@
       if (row) row.addEventListener('click', (e) => { e.stopPropagation(); openEQ(); });
     })();
     Player.restoreSleep(() => toast('睡眠定时', '已暂停播放', 'moon'));
-    // 上次开着状态栏歌词的话，启动后接上（权限还在就自动显示）
-    if (S().sbLyric) setTimeout(() => syncSbOverlay(), 900);
+    /*
+     * ===== 状态栏歌词的启动行为（用户要求）=====
+     *
+     * 以前这里是「上次开着就自动接上」：`if (S().sbLyric) syncSbOverlay()`。
+     * 于是用户一打开 App，状态栏上就挂着一条歌词 —— 明明还没开始放歌。
+     *
+     * 现在的产品规则是「只在播放音乐时显示」，所以启动时**什么都不做**：
+     * 不调 syncSbOverlay、不 show 浮层。开关状态照旧持久化（用户下次
+     * 真正开始播放时会自动生效，见 Player.on('state') 里的状态机）。
+     *
+     * ⚠️ 但必须做一件事：把「上一轮进程可能残留的浮层」显式收掉。
+     * 原生浮层是系统级窗口，App 被杀死时不会自动跟着消失；
+     * 上次退出时浮层正开着的话，这次进来它会直接盖在那里 —— 正是
+     * 用户说的「即使开启时进入软件也不要显示状态栏歌词」要治的现象。
+     * 这里用 900ms 延迟（等 WebView 与原生桥就绪），且只在开关本来开着时发。
+     */
+    if (S().sbLyric) setTimeout(() => {
+      /*
+       * 再核一次：这 900ms 里用户可能已经开始放歌了（点一下封面就能播）。
+       * 已经在播就不该收，交给正常状态机。
+       */
+      if (Player.playing) return;
+      const N = window.RippleNative;
+      if (!N || typeof N.hideLyricOverlay !== 'function') return;
+      try { N.hideLyricOverlay(); } catch (e) {}
+      _sbHidden = true;
+      _sbWindowUp = false;
+      _sbNativeReady = false;
+      _sbApplySig = '';
+      _lastSbText = '';
+      Log.add('LYRIC', 'startup: cleared leftover overlay (show only while playing)');
+    }, 900);
     // README 写的是 15/30/60/90，实际只有到 60，这里补齐
     cycleSetting('#sleepVal', 'sleepMin', [0, 15, 30, 60, 90], () => {
       Player.sleep(S().sleepMin, () => toast('睡眠定时', '已暂停播放', 'moon'));
@@ -7285,6 +7502,27 @@
   let _sbNativeReady = false;
   let _sbHidden = false;      // 已经确认隐藏过（避免重复跨桥，同时不误判页面重载后的状态）
   let _lastSbText = '';
+  /*
+   * 浮层窗口当前是否「已经被我们拉起来」。
+   *
+   * ⚠️ 不能拿 _sbNativeReady 顶替：那个字段的语义是「跨桥通道通了」，
+   * 而窗口可能已经因为「暂停 3 秒自动收起」被原生拆掉了，通道仍然通。
+   * 两者混用会让 applySbOverlay 的签名幂等误判「已经显示着」而早退，
+   * 于是恢复播放后浮层再也回不来（这是本功能最容易踩的坑）。
+   */
+  let _sbWindowUp = false;
+  /* 暂停提示的自动收起倒计时句柄（见 scheduleSbPauseHide） */
+  let _sbPauseTimer = null;
+
+  /*
+   * 暂停时浮层显示的那句话。
+   *
+   * 必须走词典（app/js/lang/en.js 有对应词条），不能写成内联中文 ——
+   * 英文界面下用户会看到中文。这句话是**界面文案**，不是数据。
+   */
+  const SB_PAUSE_TEXT = '音乐已暂停，三秒后关闭显示';
+  /* 暂停后多久自动收起浮层（与文案里承诺的「三秒」必须一致） */
+  const SB_PAUSE_HIDE_MS = 3000;
 
   function sbNative() {
     const N = window.RippleNative;
@@ -7293,6 +7531,19 @@
 
   function sbEnabled() {
     return !!S().sbLyric && sbNative();
+  }
+
+  /**
+   * 浮层这一刻该不该显示。
+   *
+   * 产品规则（用户明确要求）：
+   *   · 只在**真的在播**时显示歌词；
+   *   · 暂停时短暂显示「音乐已暂停，三秒后关闭显示」，然后收起；
+   *   · 启动进 App 时**什么都不显示** —— 以前是「上次开着就自动接上」，
+   *     于是用户一进软件就在状态栏上看到一条歌词，明明还没开始放歌。
+   */
+  function sbShouldShow() {
+    return sbEnabled() && !!Player.track;
   }
 
   /** 把配置推给原生并（重新）显示 */
@@ -7365,7 +7616,61 @@
     const sbFillOn = !!(s.sbFill && s.karaokeLyric);
     const sig = [!!s.sbLocked, pushColor, s.sbSize, s.sbAlpha, s.sbX, s.sbY,
       !!s.sbBold, !!s.sbShadow, sbFillOn, pushFill].join('|');
-    if (!force && _sbNativeReady && sig === _sbApplySig) return;
+    /*
+     * ===== 新的显示门禁（用户要求：「只在播放音乐时显示」）=====
+     *
+     * 这里的判据必须是「这一刻该不该有窗口」，而不是「开关有没有开」：
+     *   · 开关开着但还没开始放歌（刚启动）→ 不该有窗口；
+     *   · 开关开着但暂停了 → 交给暂停提示那条路（scheduleSbPauseHide），
+     *     而且**不能被这里的重推重新拉起来**，否则「3 秒后收起」永远收不掉 ——
+     *     syncSettingsUI / 切主题 / 改字号都会调到这个函数。
+     *
+     * 注意判据只看 _sbWindowUp 与暂停态，不看 _sbNativeReady：
+     * 后者是「通道通不通」，窗口可能已经收了但通道仍然是通的。
+     */
+    const wantWindow = sbShouldShow() && (Player.playing || _sbWindowUp);
+    if (!wantWindow) {
+      /*
+       * 不该有窗口：如果它还开着，就收掉；然后什么都不做。
+       * 不能在这里 return 之后就不管 —— 开关关掉的路径要落到 stopSbOverlay，
+       * 但窗口「已经因为暂停被收掉」时也要保证 _sbWindowUp 是 false。
+       */
+      if (_sbWindowUp) stopSbOverlay();
+      _sbNativeReady = _sbNativeReady && !!S().sbLyric;
+      return;
+    }
+    /*
+     * ===== 窗口还没建起来时，必须在暂停态也能建（实测踩到的真 bug）=====
+     *
+     * 上面那个 wantWindow 是「该不该**显示**」，而这里要判断的是
+     * 「窗口**对象**建起来了没有」—— 两件事不一样，混在一起会出这个 bug：
+     *
+     *   用户在**暂停**状态下去设置里打开「状态栏歌词」开关
+     *   → Player.playing=false 且 _sbWindowUp=false
+     *   → wantWindow=false → 直接 return，showLyricOverlay **一次都没调过**
+     *   → 二进制里那个窗口根本不存在，_sbNativeReady 永远是 false
+     *   → 之后日志每 30 秒刷一次 `ready=0 notReady=N`，
+     *     表现为「开关打开了、状态显示『已开启』，但播放时什么都不出现」。
+     *
+     * 正确语义：**用户刚把开关打开这一下，必须真的把窗口建出来**
+     * （哪怕当时是暂停的），这样它才知道自己能工作；
+     * 建好之后要不要显示，由 show()/hide() 与暂停提示那条路控制。
+     *
+     * 判据用「通道还没通」而不是「窗口没显示」：
+     *   · _sbNativeReady=false  → 从没成功建过，这次必须建；
+     *   · _sbNativeReady=true 且开关刚打开（force）→ 也重建一次，
+     *     因为窗口可能已经被原生收掉、状态不同步。
+     * 用 sbEnabled() 而不是 sbShouldShow()：后者要求有当前曲目，
+     * 而「刚打开开关」时可能连歌都还没选。
+     *
+     * ⚠️ 这个分支建出来的窗口如果当时是暂停状态，
+     * 必须立刻按暂停规则处理（显示提示 + 3 秒收起），
+     * 否则会出现「刚开开关就冒出一个窗口赖着不走」——
+     * 那正是用户要摆脱的行为。
+     */
+    const needCreateWindow = sbEnabled() && (!_sbNativeReady || force);
+    if (!wantWindow && !needCreateWindow) return;
+    if (!force && _sbWindowUp && sig === _sbApplySig) return;
     _sbApplySig = sig;
     try {
       N.showLyricOverlay(
@@ -7377,27 +7682,209 @@
       );
       _sbNativeReady = true;
       _sbHidden = false;
+      _sbWindowUp = true;
       Log.add('LYRIC', 'overlay apply locked=' + s.sbLocked + ' color=' + s.sbColor);
     } catch (e) {
       Log.err('LYRIC', e, 'showLyricOverlay failed');
+    }
+    /*
+     * 窗口刚建出来，但**当前不是播放态**的话，立刻按暂停规则处理。
+     *
+     * 不处理的后果（就是这条分支存在的原因）：用户在暂停状态下去设置里
+     * 打开开关 → 上面 needCreateWindow 把窗口建出来了 →
+     * 如果不管，它就那么显着一条空窗/旧歌词赖在屏幕上，
+     * 既不是「音乐已暂停，三秒后关闭显示」的提示，也不会自己收起。
+     * 用户要的恰恰是「暂停时显示提示、3 秒后收掉」。
+     *
+     * ⚠️ 但「还没有任何曲目」（刚装好、还没选歌）时不能显示提示 ——
+     * 那时说「音乐已暂停」是假的，而且启动规则明确要求**什么都不显示**。
+     * 这种情况直接收起窗口，保持「开关开着但安静等着」的状态。
+     */
+    if (!Player.playing) {
+      if (!Player.track) {
+        stopSbOverlay();
+        return;
+      }
+      showSbPauseHint();
+      scheduleSbPauseHide();
+      return;
     }
     pushSbText(true);
   }
 
   function stopSbOverlay() {
     const N = window.RippleNative;
-    if (!N || typeof N.hideLyricOverlay !== 'function') return;
     /*
-     * 幂等但保守：只有在「上一次已确认隐藏成功」时才跳过跨桥。
-     * 不能用 _sbNativeReady 反推 —— 页面重载后它是 false，而原生那边的
-     * 浮层可能还留着，那种情况必须真的发一次 hide，否则浮层会卡在屏幕上。
+     * ⚠️ 标志复位必须放在**所有早退之前**。
+     *
+     * 这里原来是先 `if (_sbHidden) return;` 再复位三个标志 ——
+     * 而 _sbHidden 恰恰是「上一次已经隐藏过」的标记。
+     * 于是第二次调 stopSbOverlay 时会直接 return，
+     * _sbWindowUp / _sbNativeReady 保留上一次的值（true）。
+     * 后果：暂停 3 秒收起（原生执行，走到这里置 _sbHidden=true）
+     * → 用户恢复播放 → applySbOverlay 里 `if (!force && _sbWindowUp && sig===...)`
+     * 的条件虽然被 force 绕过，但 pushSbProgress 那条路的
+     * `if (!sbEnabled() || !_sbNativeReady) return;` 会误判通道已断，
+     * 表现为「浮层回来了但进度不染色」。
+     *
+     * 正确语义：_sbHidden 只用来跳过**跨桥调用**，不能用来跳过状态复位。
+     * 所以把它收窄成只保护 hideLyricOverlay 那一句。
      */
-    if (_sbHidden) return;
-    try { N.hideLyricOverlay(); } catch (e) {}
+    if (!_sbHidden && N && typeof N.hideLyricOverlay === 'function') {
+      try { N.hideLyricOverlay(); } catch (e) {}
+    }
     _sbHidden = true;
     _sbNativeReady = false;
+    _sbWindowUp = false;
     _sbApplySig = '';
     _lastSbText = '';
+    cancelSbPauseHide();
+  }
+
+  /**
+   * 取消「暂停 3 秒后收起」的倒计时。
+   *
+   * 三个调用时机都需要：远离暂停态（恢复播放）、开关关掉、浮层已被收起。
+   * 不取消的话，用户暂停后 2 秒又点播放，那个到期的倒计时照样会把
+   * 正在播放的浮层收掉。
+   */
+  function cancelSbPauseHide() {
+    if (_sbPauseTimer) {
+      try { clearTimeout(_sbPauseTimer); } catch (e) {}
+      _sbPauseTimer = null;
+    }
+    /* 原生侧那份倒计时也要撤（它不受 WebView 定时器冻结影响，是主路径） */
+    const N = window.RippleNative;
+    if (N && typeof N.cancelLyricOverlayHide === 'function') {
+      try { N.cancelLyricOverlayHide(); } catch (e) {}
+    }
+  }
+
+  /**
+   * 暂停时显示「音乐已暂停，三秒后关闭显示」，并在 3 秒后收起浮层。
+   *
+   * ===== 为什么倒计时必须交给原生做 =====
+   *
+   * 这里是整个功能最容易写错的地方。用户最典型的使用场景是
+   * 「在别的 App 里从通知栏暂停」——而那时我们的网页在后台。
+   * MainActivity.setWebPlaying() 在后台暂停后会等 1500ms 再调
+   * web.pauseTimers() 冻结 WebView 的定时器。也就是说：
+   *
+   *   · 这个函数里的 setTimeout(3000) 会**永远不触发**（1.5 秒就被冻住），
+   *     浮层会永久停在「三秒后关闭显示」这句话上 ——— 说了要关却没关；
+   *   · 而原生主线程的 Handler.postDelayed 不受 pauseTimers 影响。
+   *
+   * 所以主路径是调原生的 hideLyricOverlayAfter('3000')，
+   * 网页这边的 setTimeout 只是**兜底**（原生没有那个方法时，例如
+   * 用户装的是新网页 + 旧 APK，或者桌面端还没有这个命令）。
+   *
+   * 两条路都带代际保护：原生侧 hideAfter 会在 show() 时推进代际自动作废，
+   * 网页这边的句柄由 cancelSbPauseHide 清掉。
+   */
+  function scheduleSbPauseHide() {
+    cancelSbPauseHide();
+    const N = window.RippleNative;
+    if (N && typeof N.hideLyricOverlayAfter === 'function') {
+      try {
+        N.hideLyricOverlayAfter(String(SB_PAUSE_HIDE_MS));
+        /* 原生已经接管倒计时，不再挂网页兜底（避免两条路互相打架） */
+        return;
+      } catch (e) {
+        Log.err('LYRIC', e, 'hideLyricOverlayAfter failed, fallback to JS timer');
+      }
+    }
+    _sbPauseTimer = setTimeout(() => {
+      _sbPauseTimer = null;
+      /*
+       * 到点了再核一次状态：这 3 秒里用户可能已经恢复播放
+       * （恢复播放会走 cancelSbPauseHide，理论上轮不到这里，
+       *  但定时器可能已经在事件队列里，所以再判一次更稳）。
+       */
+      if (Player.playing) return;
+      stopSbOverlay();
+    }, SB_PAUSE_HIDE_MS);
+  }
+
+  /**
+   * 暂停时把「音乐已暂停，三秒后关闭显示」推到浮层。
+   *
+   * 为什么不复用 pushSbText：那个函数的设计目的是「算当前该显示哪句歌词」，
+   * 它内部是按 Player.time() 二分查表，暂停时算出来的仍然是最后那句歌词 ——
+   * 正好是用户要摆脱的东西。暂停提示是**一件事**，不是一句歌词，
+   * 所以直接下发固定文案。
+   *
+   * 必须同步更新 _lastSbText：否则恢复播放后第一次 pushSbText 会因为
+   * 「line === _lastSbText」的判据算错（仍记着暂停前的最后一句歌词），
+   * 万一恢复那一刻正好又唱到同一句，就会被去重吞掉、浮层继续显示暂停提示。
+   */
+  function showSbPauseHint() {
+    const N = window.RippleNative;
+    if (!N || typeof N.updateLyricOverlay !== 'function') return;
+    if (!sbEnabled() || !_sbNativeReady || !_sbWindowUp) return;
+    const hint = TT(SB_PAUSE_TEXT);
+    _lastSbText = hint;
+    try { N.updateLyricOverlay(hint); } catch (e) {}
+    /*
+     * 暂停提示不是正常歌词，别让它带着卡拉OK填充继续染 ——
+     * 把进度归零并推一次「未播放」的基准点，浮层就不会在这句话上
+     * 半染着停住。
+     */
+    _sbProgLast = -1;
+    _sbTimingSig = '';
+    try { if (typeof N.setLyricTiming === 'function') N.setLyricTiming('0', '0', '1', 'false'); } catch (e) {}
+  }
+
+  /**
+   * 状态栏歌词的显示状态机 —— 「播放时显示 / 暂停三秒后收起 / 启动不显示」。
+   *
+   * 规则（用户明确要求）：
+   *   · 播放中 → 浮层显示当前歌词；
+   *   · 暂停   → 显示「音乐已暂停，三秒后关闭显示」，3 秒后收起；
+   *   · 启动进 App → 什么都不显示（见启动逻辑与 sbShouldShow）。
+   *
+   * 以前的写法是「开关开着就一直显示」，于是用户报了两个问题：
+   *   ① 一进 App 状态栏上就挂着一行歌词（还没开始放歌）；
+   *   ② 暂停后浮层一直停在最后一句上，没有任何「已暂停」的反馈。
+   *
+   * ⚠️ 为什么不把这段直接写在 Player.on('state') 里：
+   *   那个处理器已经被历史上的注释撑得很长，而 tests/review-1.3.1.test.js
+   *   用「处理器开头 3000 字符窗口」去定位里面的过渡窗口守卫。
+   *   第一版我直接把状态机写进去，窗口被撑破，那条老回归防线当场红 ——
+   *   而它守的是「安卓后台播完不续下一首」那个真实用户故障。
+   *   抽成函数既让处理器恢复精简，也把这段逻辑变成可单独阅读的一处。
+   *
+   * @param {boolean} playing 当前是否在播放
+   */
+  function syncSbPlaying(playing) {
+    if (!sbEnabled()) return;
+    if (playing) {
+      /*
+       * 恢复播放：**无条件**重新 apply 一次（force=true）。
+       *
+       * ⚠️ 这里不能写成 `if (!_sbWindowUp) applySbOverlay(true)`。
+       * 原因：「暂停 3 秒后自动收起」是**原生侧**执行的
+       * （hideLyricOverlayAfter 的原生 Handler 倒计时，
+       *  因为它不受 WebView pauseTimers 冻结影响），
+       * 而原生收起窗口后**不会回调前端**，所以网页这边
+       * _sbWindowUp 仍然是 true —— 拿它做判据会误以为窗口还在，
+       * 于是既不 show 也不推文字，恢复播放后浮层永久不出现。
+       *
+       * 无条件 force 重新 show 是安全的：原生 LyricOverlay.show()
+       * 在窗口已经存在时（added=true）会直接早退，不会重复 addView；
+       * 而窗口被收起过时它会重建。一次跨桥换一个确定的状态，值得。
+       */
+      cancelSbPauseHide();
+      applySbOverlay(true);
+      return;
+    }
+    /*
+     * 暂停：先把这句话推下去，再挂 3 秒倒计时。
+     * 顺序不能反 —— 先挂倒计时再改文字的话，
+     * 极端情况下（3 秒被压到极短）会先收起再改字，什么都看不到。
+     */
+    if (!_sbWindowUp) return;
+    showSbPauseHint();
+    scheduleSbPauseHide();
   }
 
   /** 把「当前这一行歌词」推到浮层 */
@@ -7612,8 +8099,20 @@
 
   /** 开关状态变化时的统一入口 */
   function syncSbOverlay() {
-    if (S().sbLyric) applySbOverlay();
-    else stopSbOverlay();
+    /*
+     * ===== 开关只决定「允许不允许」，显示与否交给状态机 =====
+     *
+     * 以前这里是 `if (S().sbLyric) applySbOverlay(); else stopSbOverlay();`
+     * —— 开关一开就立刻把浮层拉起来。于是有两个反直觉的结果：
+     *   ① 用户在设置里打开开关（还没放歌），状态栏上立刻多出一条空浮层；
+     *   ② 暂停后调这个函数（切主题、改字号都会调）会把刚收起的浮层又拉回来，
+     *      「暂停 3 秒后关闭」形同虚设。
+     *
+     * 现在 applySbOverlay 内部已经有 wantWindow 门禁（见那里的注释），
+     * 它会自己判断「该不该有窗口」，所以这里只负责「开关关掉时务必收起」。
+     */
+    if (!S().sbLyric) stopSbOverlay();
+    else applySbOverlay();
     // 设置页那一行的状态
     const h = $('#sbHint');
     if (h) {
@@ -8358,6 +8857,33 @@
     v.textContent = '—';
     return false;
   }
+
+  /**
+   * 原生：麦克风授权流程「接不上」时复位识别状态。
+   *
+   * 触发条件（Java 侧 MainActivity.onRequestPermissionsResult 的 REQ_MIC 分支）：
+   * 用户点了「允许」，但系统回调回来时那个挂起的 PermissionRequest
+   * 已经没了（Activity 重建 / 进程被回收）。旧实现什么都不做，于是
+   * getUserMedia 的 Promise 一直挂到 30 秒兜底 —— 用户看到的是
+   * 「明明点了允许却转圈 30 秒」。
+   *
+   * 这里只做两件事：把识别按钮的转圈态复位、给一句可读的提示。
+   * **不 reload 页面**（那会丢掉正在播放的歌和所有界面状态）。
+   */
+  window.__rippleMicLost = function () {
+    try {
+      /* 两颗按钮都要复位（侧栏那颗 + 顶栏那颗，见 bindIdentify 的注释） */
+      for (const sel of ['#railIdentify', '#btnIdentify']) {
+        const btn = $(sel);
+        if (btn) {
+          btn.classList.remove('loading');
+          btn.disabled = false;
+        }
+      }
+    } catch (e) {}
+    toast('需要麦克风权限才能识曲', '权限已授予，请再点一次识曲', 'warn');
+    if (window.Log) Log.add('IDENTIFY', 'native mic request lost → UI reset');
+  };
 
   /* 原生申请权限后会回调这里，让设置页立刻显示真实状态 */
   window.__rippleNotifyPerm = function (ok) {
@@ -9184,7 +9710,31 @@
   let _lastToastKey = '';
   let _lastToastAt = 0;
 
-  function toast(title, desc, icon) {
+  /**
+   * 顶部通知。
+   *
+   * @param {string} title 标题（**界面文案**，会被 i18n 翻译）
+   * @param {string} [desc] 副标题。多数情况下也是界面文案（"稍等一下"这类），
+   *   但**少数调用点装的是远程数据**（识别出的歌名/艺人）。
+   * @param {string} [icon] 图标键
+   * @param {boolean} [descIsData] desc 装的是远程数据 → 不参与 i18n 翻译。
+   *
+   * ===== 为什么需要第 4 个参数（1.4.0 审查 B-2）=====
+   *
+   * i18n 的翻译器用 MutationObserver 监听 DOM，把新增文本节点按词典整串
+   * 替换。1.3.8 的 B-1 已经用 SKIP_SEL 保护了播放页/歌单里的歌名容器，
+   * 但**识曲成功的提示**走的是全新通路：远程歌名被拼进 toast 的 desc，
+   * 而 `#toasts` 不在 SKIP_SEL 里，于是照翻不误 —— 英文界面下识别出的
+   * 「全部 · 深」变成「All · Dark」。
+   *
+   * 修法必须**精确到调用点**，不能给整个 toast 容器打跳过标记：
+   * 这条函数有 131 个调用方，其中绝大多数 desc 是"稍等一下，马上开始播放"
+   * 这类**界面文案**，整容器跳过会让它们全部退回中文（那是另一种 bug，
+   * 而且听起来更"合理"，更不容易被发现）。
+   *
+   * 所以只有明确装远程数据的那一个调用点传 `descIsData = true`。
+   */
+  function toast(title, desc, icon, descIsData) {
     /*
      * 「设置 → 软件内通知」关掉后，顶部弹出的通知不再显示。
      *
@@ -9220,7 +9770,9 @@
     const el = document.createElement('div');
     el.className = 'toast';
     el.innerHTML = `<div class="ic"><svg><use href="#${ICONS[icon] || 'i-info'}"/></svg></div>
-      <div class="ti"><b>${esc(title)}</b>${desc ? `<p>${esc(desc)}</p>` : ''}</div>`;
+      <div class="ti"><b>${esc(title)}</b>${
+        desc ? `<p${descIsData ? ' data-i18n-skip' : ''}>${esc(desc)}</p>` : ''
+      }</div>`;
     wrap.appendChild(el);
 
     // 超出上限：把最老的立刻收走

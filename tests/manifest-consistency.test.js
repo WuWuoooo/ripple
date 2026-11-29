@@ -67,7 +67,34 @@ function withMutatedCopy(mutate, cb) {
       'app/index.html', 'app/manifest.webmanifest',
       /* [G] 同步侧声明 + 文档侧清单 */
       'android/sync-version.sh', 'CONTRIBUTING.md',
+      /*
+       * [J] 独立上游路径的常量来源（1.4.0 审查 M-12 新增的检查段）。
+       * 与上面注释警告的是同一件事：checker 新读一个文件就必须补进这份清单，
+       * 否则整段在临时副本里 ENOENT 崩掉，断言会变成假失败。
+       */
+      'server-security.js',
+      /* [A/B] 独立主机端点的 Java 侧常量所在文件已在上面覆盖；
+         [H] 需要 capabilities 目录（两份能力文件都要） */
+      'desktop/src-tauri/capabilities/default.json',
+      'desktop/src-tauri/capabilities/lyric.json',
     ];
+    /*
+     * [K]（1.4.0-2 审查 N-3）要校验「index.html / sw.js 引用的每一个前端资源
+     * 是否真的在磁盘上」，它读的是 **app/ 下几乎所有文件**（js / css / assets /
+     * manifest）。这类「读了整棵目录」的检查段没法靠上面的 need 清单逐条追 ——
+     * 手写清单迟早点漏，而漏一个的表现是段内报「文件不存在」的假红。
+     *
+     * 所以 app/ 整棵拷过去，而不是逐文件列。tests/ 同理：run.sh 的
+     * `find tests -name '*.test.js'` 是 [K] 的另一路输入。
+     *
+     * 注意：整棵拷贝必须发生在 mutate() **之前**，否则会把注入的缺陷覆盖掉。
+     */
+    for (const dir of ['app', 'tests']) {
+      const srcDir = path.join(ROOT, dir);
+      if (!fs.existsSync(srcDir)) continue;
+      fs.cpSync(srcDir, path.join(tmp, dir), { recursive: true });
+    }
+
     for (const rel of need) {
       const dst = path.join(tmp, rel);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -159,5 +186,76 @@ test('名单一致性：能抓出「Cargo.toml [package] 之前有 version 键�
       '[package].version 是 1.2.3、文件第一处 version 是最新值时，检查必须失败');
     assert.match(r.all, /Cargo\.toml/,
       '失败信息要点名 Cargo.toml（实际输出：\n' + r.all + '）');
+  });
+});
+
+/* ============================================================
+   [K] 被引用的文件必须① 在磁盘存在 ② 在 git index 里（N-3）
+
+   这是 N-3 的**护栏自己的护栏**：一个抓不到问题的检查器比没有更糟。
+   两条用例分别打两层判据：
+     · 磁盘缺失 —— 引用了一条不存在的资源（删文件/改名忘了改引用）
+     · index 缺失 —— 文件在磁盘上、但不被 git 跟踪（N-3 的原始形态）
+   ============================================================ */
+test('[K]：引用了但磁盘上不存在的文件必须报红（第①层）', () => {
+  withMutatedCopy((tmp) => {
+    /*
+     * 在 sw.js 的 SHELL 里插一条磁盘上根本没有的路径。
+     * 注意不能只改 index.html —— [F] 段会先报「index.html 有、SHELL 没有」，
+     * 那会让失败原因不纯（我们要断言的是 [K] 第①层，不是 F 段）。
+     * 两边都插则 [F] 一致、只有 [K] 会红。
+     */
+    const sw = path.join(tmp, 'app/sw.js');
+    const swSrc = fs.readFileSync(sw, 'utf8');
+    fs.writeFileSync(sw, swSrc.replace(
+      "const SHELL = [\n  './', './index.html', './manifest.webmanifest',",
+      "const SHELL = [\n  './', './index.html', './manifest.webmanifest', './js/zz_k_missing.js',"));
+
+    const html = path.join(tmp, 'app/index.html');
+    const htmlSrc = fs.readFileSync(html, 'utf8');
+    fs.writeFileSync(html, htmlSrc.replace(
+      '<script src="js/recognize.js"></script>',
+      '<script src="js/recognize.js"></script>\n<script src="js/zz_k_missing.js"></script>'));
+  }, (r) => {
+    assert.notStrictEqual(r.status, 0, '引用一条不存在的资源时，检查必须失败');
+    assert.match(r.all, /zz_k_missing\.js[\s\S]*磁盘上不存在/,
+      '[K] 应报「被引用但磁盘上不存在」并点名该文件（实际输出：\n' + r.all + '）');
+  });
+});
+
+test('[K]：被引用但不在 git index 里的文件必须报红（第②层，N-3 原形）', (t) => {
+  /*
+   * 临时副本里**没有 .git**，按设计 [K] 会跳过第②层。
+   * 所以这里必须造一个临时 git 仓库，否则这条用例会「因为根本没有 index 而通过」——
+   * 那是假绿，正是 N-3 那种「检查器看起来在跑、其实没在查」的形态。
+   */
+  const { spawnSync } = require('node:child_process');
+  const probe = spawnSync('git', ['--version'], { encoding: 'utf8' });
+  if (probe.status !== 0) {
+    t.skip('本机没有 git，跳过 index 层用例');
+    return;
+  }
+
+  withMutatedCopy((tmp) => {
+    const git = (args) => spawnSync('git', args, { cwd: tmp, encoding: 'utf8' });
+
+    /* 造 index：把 app/ 整棵加进去（对应「正常状态」），
+       然后单独放一个**未 add** 的文件并让 index.html 引用它。 */
+    git(['init', '-q']);
+    git(['add', '-A']);
+    fs.writeFileSync(path.join(tmp, 'app/js/zz_k_untracked.js'), '/* 未 add 的探针 */\n');
+    const html = path.join(tmp, 'app/index.html');
+    const htmlSrc = fs.readFileSync(html, 'utf8');
+    fs.writeFileSync(html, htmlSrc.replace(
+      '<script src="js/recognize.js"></script>',
+      '<script src="js/recognize.js"></script>\n<script src="js/zz_k_untracked.js"></script>'));
+    const sw = path.join(tmp, 'app/sw.js');
+    fs.writeFileSync(sw, fs.readFileSync(sw, 'utf8').replace(
+      "const SHELL = [\n  './', './index.html', './manifest.webmanifest',",
+      "const SHELL = [\n  './', './index.html', './manifest.webmanifest', './js/zz_k_untracked.js',"));
+  }, (r) => {
+    assert.notStrictEqual(r.status, 0, '引用一个未 git add 的文件时，检查必须失败');
+    assert.match(r.all, /zz_k_untracked\.js[\s\S]*不在 git index 里/,
+      '[K] 应报「不在 git index 里」并点名该文件（实际输出：\n' + r.all + '）');
   });
 });

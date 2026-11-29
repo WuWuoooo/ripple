@@ -325,6 +325,24 @@
     loginClose: function () {},
 
     /**
+     * 听歌识曲：让 Rust 侧采集 6 秒音频（1.4.0）。
+     *
+     * Android 的 `HttpBridge` 没有这个方法 —— 那边网页层 `getUserMedia`
+     * 直接就能用。桌面端两款 WebView 都做不到（Linux 的 WebKitGTK 枚举不到
+     * 设备、Windows 的 WebView2 没有环回 API），所以必须由 Rust 采集。
+     *
+     * 返回 Promise（Tauri 的 invoke 本身就是 Promise），resolve 出：
+     *   { ok:true, pcm:"<base64 s16le>", silent:bool, source:"<设备名>" }
+     *   { ok:false, kind:"unsupported|tool-missing|no-data|timeout", detail:"..." }
+     *
+     * **语音提示不放这里**：这里只负责采集，指纹计算与提交仍在网页层
+     * （`vendor/afp.js` + `Netease.audioMatch`），这样指纹算法三端只有一份。
+     */
+    captureAudio: function () {
+      return invoke('audio_capture');
+    },
+
+    /**
      * 平台标识。
      *
      * Android 的 Java 侧**不写**这个字段（那边一个都没有，前端读到 undefined

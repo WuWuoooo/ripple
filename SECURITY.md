@@ -10,7 +10,7 @@
 | `server.js` 访问令牌 | `.ripple-token`（服务端启动时自动生成，**30 分钟内有效**） | 用于校验 `/ncm/*` 请求，每次页面加载轮换 |
 | 本机导入的音频 | IndexedDB（浏览器）/ 应用私有目录（APK） | 只在本机 |
 | 播放记录、设置 | localStorage / SharedPreferences | 只在本机 |
-| 运行日志 | `Download/Ripple-log.txt` | 含播放与接口调用记录，不含密码 |
+| 运行日志 | `Download/Ripple-log*.txt`（固定名覆盖写）；崩溃 / 错误走 `Ripple-crash-*` / `Ripple-err-*` 分池配额 | 含播放与接口调用记录，不含密码 |
 
 本项目**没有自有服务器**，不上传任何数据到第三方。所有网络请求只发往 `music.163.com` 及其 CDN。
 
@@ -86,6 +86,13 @@
   这样比旧文档描述的「全应用放开明文」更严：在线请求全部是 https，
   用户若在系统里配了 http 私有代理，需要在 `network_security_config.xml` 里自行加一行放行。
 - **状态栏歌词需要悬浮窗权限**：这是 Android 的机制限制，不是本项目额外索取。
+- **听歌识曲需要麦克风权限（`RECORD_AUDIO`）**：1.4.0 新增。只有在用户主动点顶栏识曲按钮时
+  才会请求该权限并录音，且**固定 6 秒后立刻停止**（`getUserMedia` 的 stream 在 finally 里
+  `getTracks().forEach(t => t.stop())`，麦克风指示灯随之熄灭）；不点识曲不会触发任何录音。
+  `MODIFY_AUDIO_SETTINGS` 是同一功能的配套声明（部分 ROM 不带它会在关闭自动增益时报
+  `NotReadableError`）。权限清单与理由见 `android/app/src/main/AndroidManifest.xml` 的注释。
+- **桌面端的「系统环回」不经过任何权限系统**：Linux 用 `parec` 抓 PulseAudio 的 monitor 源，
+  录的是本机正在播放的数字信号；采 6 秒后子进程被 kill（含进程组），不会长期驻留。
 - **`.ripple-cookie` 是明文**：网易云的登录态本身就是 cookie，无法加密存储。
   服务端会尝试 `chmod 0600`，但在 `/sdcard`（fuseblk）上不生效，实测为 `660`（见上文）。
 - **同机其它程序可自行取到访问令牌**：令牌防的是跨站网页，不是本机上的其它进程。

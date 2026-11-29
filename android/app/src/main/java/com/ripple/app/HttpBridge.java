@@ -556,6 +556,28 @@ public class HttpBridge {
     }
 
     /**
+     * ms 毫秒后自动隐藏状态栏歌词。
+     *
+     * 为什么需要原生做这个倒计时：后台暂停 1.5 秒后 WebView 定时器会被
+     * pauseTimers() 冻结，前端的 setTimeout 在那个场景下永远不会触发。
+     * 详见 LyricOverlay.hideAfter 的注释。
+     *
+     * 注册进 JS 的类名上有一层 allowlist 校验（见 configureWeb 里的
+     * addJavascriptInterface 调用点），新方法不需要额外登记 ——
+     * 但名字必须与前端 N.hideLyricOverlayAfter 完全一致。
+     */
+    @JavascriptInterface
+    public void hideLyricOverlayAfter(String ms) {
+        try { act.hideLyricOverlayAfter(ms); } catch (Throwable ignored) {}
+    }
+
+    /** 撤销 hideLyricOverlayAfter 挂着的倒计时（恢复播放 / 关开关时调） */
+    @JavascriptInterface
+    public void cancelLyricOverlayHide() {
+        try { act.cancelLyricOverlayHide(); } catch (Throwable ignored) {}
+    }
+
+    /**
      * safeMode 状态。
      * 进入 safeMode 会关掉 edge-to-edge（界面不再全屏铺边）并跳过 cookie 初始化
      * （登录态可能失效），但在网页侧完全看不出来 —— 用户只会觉得「怎么突然变样了」。

@@ -449,3 +449,53 @@ test('formatTtl：短 TTL 按秒显示，不再出现「有效期 0 分钟」（
   assert.equal(sec.formatTtl(NaN), '0 秒');
   assert.equal(sec.formatTtl(undefined), '0 秒');
 });
+
+/* ---------------------------------------------------------------- 听歌识曲路径（1.4.0） */
+
+/*
+ * 识曲是唯一一条**不打 weapi、走另一个上游主机**的接口，
+ * 所以它有独立的 assertAudioMatchPath。这几条用例守的是：
+ *   · 常量路径能过；
+ *   · 任何参数化 / 穿越 / 换路径都拒；
+ *   · pathname 也必须逐字对得上（纵深防御第二层）。
+ *
+ * 元测试性质：故意塞坏输入证明判据真的会红 —— 这是本仓库对
+ * 「判据类代码」的一贯要求（见 CHANGELOG 1.3.x 的 B-4 / H-12）。
+ */
+test('assertAudioMatchPath：识曲常量路径放行', () => {
+  assert.doesNotThrow(() => sec.assertAudioMatchPath(
+    'api/music/audio/match',
+    new URL('https://interface.music.163.com/api/music/audio/match')));
+});
+
+test('assertAudioMatchPath：参数化 / 穿越 / 别的 path 全部拒', () => {
+  const url = new URL('https://interface.music.163.com/api/music/audio/match');
+  const bad = [
+    'api/music/audio/match/extra',   // 后缀
+    'api/music/audio/match?x=1',     // 想混 query 进 path
+    'api/music/audio/matc',          // 拼错一个字母
+    '../api/music/audio/match',      // 穿越
+    'api/music/audio/match%2f',      // 编码
+    'v1/song/detail',                // 完全是另一条命令
+    '',                              // 空
+  ];
+  for (const p of bad) {
+    assert.throws(() => sec.assertAudioMatchPath(p, url), /bad audio-match path/,
+      '应当拒绝：' + JSON.stringify(p));
+  }
+});
+
+test('assertAudioMatchPath：pathname 不是识曲接口也拒（纵深防御）', () => {
+  /* 原始 path 对、但 URL 落到了别处 —— 说明构造 URL 的那一层被改坏了 */
+  assert.throws(() => sec.assertAudioMatchPath(
+    'api/music/audio/match',
+    new URL('https://interface.music.163.com/user/level')), /bad audio-match path/);
+  assert.throws(() => sec.assertAudioMatchPath('api/music/audio/match', null),
+    /bad audio-match path/);
+});
+
+test('AUDIO_MATCH_PATH 是常量且与谓词一致（防止两处各写一遍）', () => {
+  assert.equal(sec.AUDIO_MATCH_PATH, '/api/music/audio/match');
+  /* 复用同一个常量判断，避免「改了一处忘了另一处」 */
+  assert.equal(sec.AUDIO_MATCH_PATH.slice(1), 'api/music/audio/match');
+});

@@ -41,6 +41,7 @@ desktop (Windows / Linux)**.
 | **A status-bar lyric you can lock** | When locked it **does not intercept touch at all**, so it never gets in the way of using the phone |
 | **Resume restores lyrics too** | Quit and reopen: the song, the position and the lyric line are all where you left them |
 | **Desktop runs the exact same logic** | It reuses the same frontend through a bridge layer that reproduces the Android interface verbatim — not a second implementation |
+| **Song identification, with no ads to sit through** | One microphone button: record 6 seconds → build an audio fingerprint → ask NetEase directly; the matched songs go into the play queue in one batch. Android / browser use the microphone, **Linux desktop captures system loopback** (the digital signal being played, no ambient noise), Windows desktop falls back to the microphone |
 
 ## What it looks like
 
@@ -300,7 +301,7 @@ desktop/                ← desktop client (Tauri); see desktop/README_en.md
 ├── bridge.js           ← reproduces the RippleNative bridge, so the frontend needs no change
 ├── lyric.html          ← standalone always-on-top lyric window
 ├── build-frontend.sh   ← app/ + bridge.js + lyric.html → dist/ (pure bash, no npm)
-└── src-tauri/          ← Rust: weapi crypto + 22 NetEase commands + Tauri entry
+└── src-tauri/          ← Rust: weapi crypto + 23 NetEase commands + Tauri entry
 server.js               ← local server for browser mode (static + /ncm proxy)
 server-security.js      ← its security checks (Host / same-origin / token / upstream path), unit-testable
 version.json            ← the single source of truth for the version number
@@ -312,7 +313,9 @@ desktop all pick it up.
 
 ## Contributing
 
-Issues and PRs are welcome; please read [CONTRIBUTING_en.md](./CONTRIBUTING_en.md) first.
+Issues and PRs are welcome. Please read [CONTRIBUTING_en.md](./CONTRIBUTING_en.md) first for the build
+environment; to understand *why the code looks the way it does, where the traps are and what will break*,
+read the [maintainer handbook](./MAINTAINER_HANDBOOK.md) (Chinese: [维护者手册](../维护者手册.md)).
 
 **Android / web** deliberately avoid Kotlin, AndroidX, npm dependencies and a frontend build
 chain — that is what keeps "one `node server.js` and it runs" true.
@@ -321,6 +324,19 @@ chain — that is what keeps "one `node server.js` and it runs" true.
 the unavoidable cost of system-level client capabilities, so it is isolated in its own
 directory and its own CI and **does not affect** the zero-dependency builds of the other two.
 The trade-off is written up in [desktop/README_en.md](../../desktop/README_en.md).
+
+## Credits and third-party components
+
+Song identification is built on someone else's audio fingerprint engine. Attribution (also stated in
+the header of each source file):
+
+| Component | Source | Licence | How it is used |
+|---|---|---|---|
+| `app/vendor/afp.js` (fingerprint computation) | [userZheng686/wyySongIdentify](https://github.com/userZheng686/wyySongIdentify) | MIT | Ported with three minimal changes (see the file header) |
+| the `afp.wasm` embedded in `app/vendor/afp-wasm.js` | upstream [MelodyYuuka/NeteaseCloudMusic-Audio-Recognize](https://github.com/MelodyYuuka/NeteaseCloudMusic-Audio-Recognize) | LGPL-2.1 | **Dynamically loaded**: the wasm binary is inlined as base64 and decoded into a blob URL at runtime; it is not statically linked with this project's code. Source and licence are stated both here and in the source file headers |
+
+Thanks to the authors of both projects for packaging NetEase's official identification capability
+into a reusable form.
 
 ## Licence
 

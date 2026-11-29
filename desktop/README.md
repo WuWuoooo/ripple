@@ -4,10 +4,11 @@
   <b>简体中文</b> | <a href="./README_en.md">English</a>
 </p>
 
-Ripple 的桌面客户端。**复用 `app/` 那 8200 行前端，一行不改**，
+Ripple 的桌面客户端。**复用 `app/` 那约 2.1 万行前端，源码一行不改**
+（`build-frontend.sh` 只往 `dist/` 的副本里注入 `bridge.js`，不动 `app/`），
 只补一个 Rust 侧的原生桥和网易云客户端。
 
-> **当前状态：已随 1.3.4 发布**（桌面端与歌词窗一起进同一个公开 Release）
+> **当前状态：已随 1.4.0 发布**（桌面端与歌词窗一起进同一个公开 Release）
 >
 > 桌面端产物（`.deb` / `.AppImage` / `.tar.gz` / `-setup.exe` / `.zip`）
 > 与 Android APK **一起发布在同一个公开 Release** 里；CI 另传 Artifacts 便于排查。

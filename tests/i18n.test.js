@@ -185,14 +185,38 @@ test('register() 能加第三门语言，且立刻可切换', () => {
 function extractUiStrings() {
   const CJK = /[\u4e00-\u9fff]/;
   const STR = /'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`/g;
-  const SKIP = /(Log\.\w+|console\.\w+|LogBridge)\s*\(/;
+  /*
+   * 日志 / 控制台调用里的中文不进词典（它们是给开发者看的诊断串）。
+   *
+   * 1.4.0 审查 H-3 暴露的第二个洞：旧正则要求 `Log.` 紧贴行首 40 字符内，
+   * 而 recognize.js 用的是 `g.Log.add('IDENTIFY', '…中文…')` —— `g.` 前缀
+   * 让这条规则失效，于是识别日志串被当成"用户可见文案"报未覆盖。
+   * 这里把可选的 `g.` / `window.` 前缀也纳入。
+   */
+  const SKIP = /(?:(?:\bg\.|\bwindow\.)?(?:Log|LogBridge)\.\w+|console\.\w+)\s*\(/;
   const out = new Set();
   const dyn = new Set();
 
-  const files = [
-    'app/js/app.js', 'app/js/store.js', 'app/js/player.js', 'app/js/netease.js',
-    'app/js/log.js', 'app/js/perf.js', 'app/js/qrcode.js', 'app/js/lrc.js',
-  ];
+  /*
+   * ===== 自动发现，不再手写清单（1.4.0 审查 H-3）=====
+   *
+   * 旧写法是手写文件名数组，1.4.0 新增 `recognize.js` 时没人记得加进来，
+   * 于是这个测试的取样范围**静默**漏掉了整个识曲模块 —— 三条新增错误
+   * 文案在英文界面蹦中文，而 `node --test` 依然全绿。
+   *
+   * 这是 1.3.8 M-19「手写清单」老病灶的复发。修法不是「记得把新文件加进去」
+   * （那是靠人），而是让清单自动跟随目录：以后再加前端文件，
+   * 只要放在 app/js/ 下就自动被扫，不可能再漏。
+   *
+   * 排除的两类：
+   *   · vendor/ —— 第三方（afp.js 等），不是我们的界面文案；
+   *   · lang/*.js —— 词典本身，扫它自己会把词条当成"未覆盖文案"。
+   */
+  const files = fs
+    .readdirSync(path.join(ROOT, 'app/js'))
+    .filter((f) => f.endsWith('.js'))
+    .sort()
+    .map((f) => 'app/js/' + f);
   /*
    * 显式包了 TT('…') 的模板串单独收集。
    *
@@ -207,10 +231,22 @@ function extractUiStrings() {
 
   for (const f of files) {
     const src = fs.readFileSync(path.join(ROOT, f), 'utf8');
-    const lines = src.split('\n');
+    /*
+     * 先把**整块注释**抹掉再按行扫。
+     *
+     * 原来只跳过以 * 或 // 开头的行，漏了块注释内部那些不以 * 开头的行 ——
+     * i18n.js 的文档注释里就有一行
+     *    `这些在源码里显式包一层 T('共 {n} 首', {n})（23 处）`
+     * 被当成"界面文案"要求进词典（实测报出来的就是它）。
+     * 注释里的示例不该参与覆盖统计，用整块替换比逐行猜可靠。
+     */
+    const cleaned = src.replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .map((l) => l.replace(/(^|[^:'"\\])\/\/.*$/, '$1'));
+    const lines = cleaned;
     for (const line of lines) {
       const t = line.trim();
-      if (t.startsWith('*') || t.startsWith('//') || t.startsWith('/*') || t.startsWith('*/')) continue;
+      if (t.startsWith('*') || t.startsWith('//')) continue;
       TT_RE.lastIndex = 0;
       let tm;
       while ((tm = TT_RE.exec(line)) !== null) {
@@ -222,7 +258,13 @@ function extractUiStrings() {
       while ((m = STR.exec(line)) !== null) {
         const body = m[0].slice(1, -1);
         if (!CJK.test(body)) continue;
-        if (SKIP.test(line.slice(0, m.index).slice(-40))) continue;
+        /*
+         * 用**整行前缀**判断而不是尾部 40 字符：`g.Log.add('IDENTIFY',
+         * 'desktop capture failed (' + k + ')，回退网页层麦克风')`
+         * 里的中文离调用点有 50+ 字符，40 字符窗口看不到 Log.add，
+         * 于是这条日志串被误当成界面文案（实测就是这样漏的）。
+         */
+        if (SKIP.test(line.slice(0, m.index))) continue;
         /* 带 ${} 的串不可能是词典里的键，跳过（它们内部的 TT 实参上面已经收过） */
         if (body.includes('${')) continue;
         out.add(body.replace(/\\'/g, "'").replace(/\\"/g, '"'));
@@ -245,6 +287,25 @@ function extractUiStrings() {
   }
   return { static: out, dyn };
 }
+
+/*
+ * 元测试：取样范围必须覆盖 app/js 下每一个文件。
+ *
+ * 1.4.0 审查 H-3 的根因不是"漏加了 recognize.js 这一个文件"，而是
+ * **取样清单是手写的**。上面已经改成自动发现，这条元测试守住那个改动：
+ * 以后谁把自动发现改回手写清单（或加了 exclude），这里立刻红。
+ */
+test('i18n 取样范围覆盖 app/js 下全部前端文件（防手写清单复发）', () => {
+  const dir = path.join(ROOT, 'app/js');
+  const all = fs.readdirSync(dir).filter((f) => f.endsWith('.js')).sort();
+  assert.ok(all.length >= 8, `app/js 下应有至少 8 个 js 文件，实际 ${all.length}`);
+  /* 关键断言：源码里不能再出现手写的文件数组（那是 H-3 的形状） */
+  const src = fs.readFileSync(__filename, 'utf8');
+  assert.ok(
+    !/const files = \[\s*'app\/js\//.test(src),
+    'i18n 测试的取样清单必须自动发现，不能退回手写数组'
+  );
+});
 
 test('词典覆盖源码里所有中文界面文案（缺一条就会静默回落中文）', () => {
   const I = boot();

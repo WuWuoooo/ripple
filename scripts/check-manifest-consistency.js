@@ -24,6 +24,7 @@
      E. 首页缓存清理只允许一个入口
      F. sw.js 的 SHELL 名单 vs index.html 的脚本/样式清单（M-2）
      G. 版本副本清单 ↔ sync-version.sh ↔ CONTRIBUTING.md 三方一致（H-5 自检 / M-6）
+     K. 被引用的前端文件必须① 在磁盘存在 ② 在 git index 里（1.4.0-2 审查 N-3）
 
    跑法：node scripts/check-manifest-consistency.js
    退出码：0 = 一致；1 = 有不一致（CI 直接红）
@@ -326,6 +327,55 @@ function implementedNames(srcRaw, kind) {
   return set;
 }
 
+/* ---------------------------------------------------------------
+ * 「独立上游主机」通道的路径提取（1.4.0 审查 B-1 的教训）
+ *
+ * 有一条命令不满足三端共用 `weapi/...` 形态：听歌识曲打的是
+ * interface.music.163.com，明文 form、不走 weapi。所以那三套
+ * `ncmPost('...')` / `.post("...")` 正则一条都匹配不上。
+ *
+ * 修法不是加回豁免（那正是 B-1 的成因），而是让三端把这条通道的
+ * 事实写成**同样形状**的一对常量：
+ *
+ *   Node   : server.js 的 AUDIO_MATCH_HOST + server-security.js 的 AUDIO_MATCH_PATH
+ *   Java   : NeteaseClient.java 的 AUDIO_MATCH_HOST + AUDIO_MATCH_PATH
+ *   Rust   : netease.rs 的 AUDIO_MATCH_HOST + AUDIO_MATCH_PATH
+ *
+ * Java 原先是在方法里直接拼字面量 —— 三种形状让提取器无法统一认，
+ * 所以顺手把它也提成了常量。现在提取规则只有一种，三端端点必须相同。
+ *
+ * 返回 `host/path`；本文件没有这对常量时返回 null（说明不走这条通道）。
+ * --------------------------------------------------------------- */
+function independentHostEndpoint(src, auxSrc, cmd) {
+  /*
+   * 哪些命令走独立上游主机 —— 必须显式列出。
+   *
+   * 不能只看「文件里有没有这对常量」：常量是整个模块一份的，于是
+   * 每条 weapi 命令都会被拉进来比对同一对常量（第一版就这么错了，
+   * 改歪一个路径会报出 21 条一模一样的错，完全指不到真正的问题命令）。
+   * 也不能靠猜代码形状（`case` 块切片），audio_match 排在命令表最后，
+   * `indexOf` 会先撞上注释里的同名文本。
+   *
+   * 这张表是**新增独立上游通道时唯一要改的地方**，比隐式推断可靠。
+   */
+  const INDEPENDENT_HOST_CMDS = new Set(['audio_match']);
+  if (!INDEPENDENT_HOST_CMDS.has(cmd)) return null;
+  const both = stripComments(src) + '\n' + stripComments(auxSrc || '');
+  /*
+   * 引号两种都要认：Node 侧习惯单引号（`const X = '...'`），
+   * Java / Rust 侧必须是双引号。只认双引号时 server.js 会返回 null，
+   * 而那时的报错信息会是「server.js 没有常量」——把人引向错误方向。
+   */
+  const Q = '["\']';
+  const hm = both.match(new RegExp('AUDIO_MATCH_HOST\\s*(?::\\s*&?str\\s*)?=\\s*' + Q + '([^"\']+)' + Q));
+  if (!hm) return null;
+  const pm = both.match(new RegExp('AUDIO_MATCH_PATH\\s*(?::\\s*&?str\\s*)?=\\s*' + Q + '([^"\']+)' + Q));
+  if (!pm) return null;
+  const host = hm[1].replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  const path = pm[1].startsWith('/') ? pm[1] : '/' + pm[1];
+  return host + path;
+}
+
 /*
  * 这些命令是纯前端 / 纯本地能力，不该出现在三端的命令表里 ——
  * 它们**豁免**「三端都必须实现」的断言（这是历史结论，不是漏项）。
@@ -414,6 +464,36 @@ function checkCommandsAndPaths() {
     /* 只看三端都有实现的命令；缺端的情况 A 已经报过，不重复报 */
     if (!ends.every(([, , names]) => names.has(cmd))) continue;
     if (isExemptLocalOnly(cmd)) continue;
+
+    /*
+     * 走**独立上游主机**的命令（目前只有 audio_match）：三端各自用
+     * AUDIO_MATCH_HOST + AUDIO_MATCH_PATH 一对常量拼端点，既有的三套
+     * ncmPost/.post 正则都认不出来。这里走专门的提取器，并仍然做
+     * 「三端端点必须相同」的比对 —— 这正是 1.4.0 审查 B-1 想要的那种检查。
+     *
+     * 判据是「该端有没有这对常量」，不猜代码形状：
+     * 有 → 必须能提取且三端相同；没有 → 落回原来的路径比对。
+     */
+    const indep = [
+      ['Java', javaSrc, ''],
+      ['server.js', nodeSrc, read('server-security.js')],
+      ['Rust', rustSrc, ''],
+    ].map(([name, src, aux]) => [name, independentHostEndpoint(src, aux, cmd)]);
+    if (indep.some(([, ep]) => ep)) {
+      const missing = indep.filter(([, ep]) => !ep).map(([name]) => name);
+      if (missing.length) {
+        fail(`命令 "${cmd}" 走独立上游主机，但 ${missing.join(' / ')} 端没有 AUDIO_MATCH_HOST/PATH 常量`);
+        continue;
+      }
+      const uniq = new Set(indep.map(([, ep]) => ep));
+      if (uniq.size > 1) {
+        fail(
+          `命令 "${cmd}" 三端独立上游端点不一致：` +
+            indep.map(([n, ep]) => `${n}=${ep}`).join(' / ')
+        );
+      }
+      continue;
+    }
 
     const detail = ends
       .map(([name, paths]) => `${name}=${JSON.stringify(paths.get(cmd) || [])}`)
@@ -1070,6 +1150,202 @@ function checkBuildChainGuards() {
 }
 
 /* ---------------------------------------------------------------
+ * J：独立上游路径常量单一来源（1.4.0 审查 M-12）
+ *
+ * 识曲的路径 `/api/music/audio/match` 只在 server-security.js 里以常量
+ * 形式存在一次；server.js 通过 `sec.AUDIO_MATCH_PATH` 引用它，并由
+ * `assertAudioMatchPath()` 在运行时再校验一遍。这是**运行期**的双保险，
+ * 但如果有人图省事在 server.js 里又写一遍字面量，两处就可能在某次
+ * 改动后悄悄分叉 —— 运行期断言会挡住（请求 4xx），可那时已经是线上故障了。
+ *
+ * 这条检查把分叉提前到提交前：server.js 里不允许出现该路径字面量。
+ * --------------------------------------------------------------- */
+function checkAudioMatchPathSingleSource() {
+  console.log('\n[J] 独立上游路径常量单一来源');
+  const before = failures;
+
+  const sec = read('server-security.js');
+  const srv = read('server.js');
+  const m = sec.match(/const AUDIO_MATCH_PATH = '([^']+)'/);
+  if (!m) {
+    fail('server-security.js 里找不到 AUDIO_MATCH_PATH 常量');
+    return;
+  }
+  const literal = m[1];
+
+  /*
+   * server.js 里不得出现这个字面量。注释里提到没关系（那是在解释实现），
+   * 所以先把注释剥掉再查 —— 用与 A/B 同一套 stripComments，判据一致。
+   */
+  const srvCode = stripComments(srv);
+  if (srvCode.includes(`'${literal}'`) || srvCode.includes(`"${literal}"`)) {
+    fail(`server.js 里出现了 "${literal}" 字面量（应从 server-security.js 的常量引用）`);
+  }
+  /* 必须真的通过 sec. 引用它，而不是拼一条自己的 */
+  if (!/sec\.AUDIO_MATCH_PATH/.test(srvCode)) {
+    fail('server.js 没有使用 sec.AUDIO_MATCH_PATH（应当是单一来源引用）');
+  }
+
+  if (failures === before) ok('识曲上游路径只有 server-security.js 一处常量，server.js 按常量引用');
+}
+
+/* ---------------------------------------------------------------
+ * K：被引用的文件必须① 在磁盘存在 ② 在 git index 里（1.4.0-2 审查 N-3）
+ *
+ * 1.4.0 发布前抓到的最严重一条（P0）：`app/js/recognize.js` 与
+ * `app/vendor/afp*.js` 三个文件**从未 git add**，而 `index.html:961-963`
+ * 与 `sw.js:20` 都在引用它们。CI 的 actions/checkout 只检出 git 里的内容
+ * → 全新 checkout 出来的包里这三个 script 全部 404 → `window.Recognize`
+ * 是 undefined → 识曲按钮静默保持 hidden，**不报错、不报红、checker 全绿**。
+ * 发布出去的 APK / 桌面包里根本没有识曲功能，而 CHANGELOG 写着「新增识曲」。
+ *
+ * 为什么 [F] 段拦不住：它只比「index.html 引用的清单」与「sw.js 预缓存的
+ * 清单」是否一致 —— 两处**都**引用了这三个文件，所以一致性检查通过。
+ * 「引用是否一致」和「被引用的东西是否真的在包里」是两件事。
+ *
+ * 所以这条检查往下一层：不看两份清单是否互相一致，而看**它们指向的文件
+ * 是否真的存在、是否真的进了 git**。判据分两层：
+ *   ① 文件在磁盘上存在 —— 挡住「引用了但没写/被删了」
+ *   ② 文件在 git index 里 —— 挡住「写了但忘了 add」，这才是 N-3 的真坑
+ *
+ * 引用来源取三处（都是「别处的清单会加载它」的地方）：
+ *   · app/index.html 的 <script src> / <link href> 与 manifest 的 icons
+ *   · app/sw.js 的 SHELL 预缓存清单
+ *   · tests/run.sh 的 `find tests -name '*.test.js'`（未 add 的测试 = CI 从不跑）
+ *   · desktop/src-tauri/src/lib.rs / main.rs 的 `mod X;` 声明
+ *
+ * ② 层需要 git。没有 .git（比如测试里的临时副本）或没有 git 二进制时
+ * 自动跳过 ② 层，只做 ① —— 宁可少查一层，也不要在无 git 环境里整段崩掉。
+ * 写完就跑测试、最后一起 add 的习惯会被 ② 层误报，所以留了
+ * RIPPLE_ALLOW_UNTRACKED=1 显式豁免开关（默认仍然严格）。
+ * --------------------------------------------------------------- */
+
+/*
+ * index.html 里引用、但磁盘上本来就不该有的条目。
+ * 每项必须写明原因 —— 白名单不做无理由的兜底。
+ */
+const REF_NOT_ON_DISK = new Map([
+  [
+    'ripple-token.js',
+    /* 由 server.js 在响应 index.html 时**就地注入**（window.RIPPLE_TOKEN），
+       不是静态文件，磁盘上当然没有。与 [F] 段的 SHELL_HTML_ONLY_WHITELIST
+       是同一条事实的两个侧面。 */
+  ],
+]);
+
+/** 三处引用来源合起来的「相对 app/ 的路径」集合 */
+function referencedAppFiles() {
+  const set = new Set([...offlineRequiredRefs()]);
+  const shell = shellList();
+  if (shell) for (const s of shell) set.add(s);
+  return [...set].sort();
+}
+
+/** tests/ 下磁盘上的测试文件（相对仓库根） */
+function testFilesOnDisk() {
+  const out = [];
+  let names = null;
+  try {
+    names = fs.readdirSync(path.join(ROOT, 'tests'));
+  } catch (e) {
+    return out;   /* 临时副本里没有 tests/ —— 不是本段要报的错 */
+  }
+  for (const f of names.sort()) {
+    if (/[.]test[.]js$/.test(f)) out.push('tests/' + f);
+  }
+  return out;
+}
+
+/** Rust 侧 `mod X;` 声明对应的源文件（相对仓库根） */
+function rustModFiles() {
+  const out = [];
+  for (const rel of ['desktop/src-tauri/src/lib.rs', 'desktop/src-tauri/src/main.rs']) {
+    const src = readIfExists(rel);
+    if (src === null) continue;   /* 临时副本里没有桌面端 —— 跳过 */
+    /* 只认 `mod x;` / `pub mod x;`，`mod x { ... }` 是内联模块，没有对应文件 */
+    for (const m of src.matchAll(/^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?mod[ \t]+([A-Za-z_][A-Za-z0-9_]*)[ \t]*;/gm)) {
+      out.push('desktop/src-tauri/src/' + m[1] + '.rs');
+    }
+  }
+  return out;
+}
+
+/** 用 git 判定一批路径是否都在 index 里；返回不在 index 里的那些 */
+function untrackedPaths(relPaths) {
+  const { spawnSync } = require('child_process');
+  const git = (args) => spawnSync('git', args, { cwd: ROOT, encoding: 'utf8' });
+
+  /* 先整体问一次：全都在就一次进程搞定（本机实测 24 个路径约 0.07s） */
+  const batch = git(['ls-files', '--error-unmatch', '--', ...relPaths]);
+  if (batch.error) return { unsupported: batch.error.code || String(batch.error) };
+  if (batch.status === 0) return { missing: [] };
+
+  /* 有缺的就逐个问：`--error-unmatch` 的 stderr 只说第一个失配的，
+     靠它点名会漏掉同批的其它未跟踪文件，而「漏报」正是这条护栏要消灭的。 */
+  const missing = [];
+  for (const rel of relPaths) {
+    const one = git(['ls-files', '--error-unmatch', '--', rel]);
+    if (one.status !== 0) missing.push(rel);
+  }
+  return { missing };
+}
+
+function checkReferencedFilesTracked() {
+  console.log('\n[K] 被引用的文件必须在磁盘存在、且在 git index 里');
+
+  const before = failures;
+  let checked = 0;
+
+  const refs = referencedAppFiles()
+    .map((rel) => 'app/' + rel)
+    .filter((rel) => {
+      const base = rel.slice('app/'.length);
+      if (REF_NOT_ON_DISK.has(base)) return false;
+      return true;
+    });
+
+  /* ---------- ① 磁盘存在 ---------- */
+  const missingOnDisk = refs.filter((rel) => !exists(rel));
+  for (const rel of missingOnDisk) {
+    fail(`${rel} 被 index.html / sw.js 引用，但磁盘上不存在`
+      + '（引用了一个不存在的文件 = 运行时 404，而所有「名单一致性」检查仍然是绿的）');
+  }
+  checked += refs.length - missingOnDisk.length;
+
+  /* ---------- ② 在 git index 里 ---------- */
+  const allRefs = [
+    ...refs.filter((rel) => exists(rel)),
+    ...testFilesOnDisk(),
+    ...rustModFiles().filter((rel) => exists(rel)),
+  ];
+
+  if (process.env.RIPPLE_ALLOW_UNTRACKED === '1') {
+    console.log('  （RIPPLE_ALLOW_UNTRACKED=1 —— 跳过「在 git index 里」这一层，'
+      + '发布前请去掉这个环境变量再跑一次）');
+  } else if (!fs.existsSync(path.join(ROOT, '.git'))) {
+    console.log('  （没有检测到 .git —— 跳过 index 层，只校验磁盘存在性）');
+  } else {
+    const r = untrackedPaths(allRefs);
+    if (r.unsupported) {
+      console.log(`  （git 不可用：${r.unsupported} —— 跳过 index 层）`);
+    } else {
+      for (const rel of r.missing) {
+        fail(`${rel} 被引用 / 会被执行，但**不在 git index 里**（git ls-files 找不到它）`
+          + '：CI 只检出 git 里的内容，全新 checkout 出来的包里没有这个文件'
+          + '（1.4.0 审查 N-3：三个识曲文件未 git add，发布包里整个功能消失，'
+          + '而当时所有检查都是绿的）。请 git add 它，或临时用 RIPPLE_ALLOW_UNTRACKED=1 跑本地测试');
+      }
+      checked += r.missing.length === 0 ? allRefs.length : 0;
+    }
+  }
+
+  if (failures === before) {
+    ok(`被引用的 ${allRefs.length} 个文件都在磁盘上、且都在 git index 里`
+      + '（未 git add 的新文件会在这一项直接红）');
+  }
+}
+
+/* ---------------------------------------------------------------
  * 跑全部
  * --------------------------------------------------------------- */
 console.log('名单一致性检查（审查 3.1 的结构性防护）');
@@ -1081,6 +1357,8 @@ runSection('H', checkCapabilityScopes);
 runSection('F', checkServiceWorkerShell);
 runSection('G', checkVersionTargetsAgree);
 runSection('I', checkBuildChainGuards);
+runSection('J', checkAudioMatchPathSingleSource);
+runSection('K', checkReferencedFilesTracked);
 
 console.log('');
 if (failures === 0) {

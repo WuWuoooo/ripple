@@ -421,6 +421,30 @@ img{display:block;max-width:100%}
   border:1px solid transparent;transition:.25s var(--ease);flex:none}
 .tb-btn:active{transform:scale(.92);background:var(--panel)}
 .tb-btn svg{width:19px;height:19px}
+/*
+ * 听歌识曲的「正在听」状态（1.4.0）。
+ *
+ * 为什么不用旋转 loading 图标：要再加一个 @keyframes 和一个替换 SVG，
+ * 而这件事只要「让用户知道它在动」。改成图标本身的呼吸 + 强调色描边，
+ * 复用已有的 .tb-btn 结构，不新增任何 DOM。
+ *
+ * 6 秒采样期间必须看得见 —— 用户如果以为没反应会再点一次，
+ * 而 JS 侧已经做了防重入，第二次点击会被静默忽略、体验更差。
+ */
+.tb-btn.loading{color:var(--accent);border-color:var(--accent);animation:tbPulse 1.1s var(--ease-inout) infinite}
+.tb-btn.loading:disabled{cursor:default}
+/*
+ * 侧栏那颗识曲按钮（#railIdentify）带的是 .rail-fold 而不是 .tb-btn，
+ * 所以要单独接一条 loading 规则 —— 否则桌面端点下去**看不到任何反馈**，
+ * 用户会以为没点上（这正是 1.3.x 里「点了没反应」那类反馈问题的形状）。
+ * 动画本身与顶栏那颗共用同一个 @keyframes tbPulse。
+ */
+.rail-fold.loading{color:var(--accent);border-color:var(--accent);animation:tbPulse 1.1s var(--ease-inout) infinite}
+.rail-fold.loading:disabled{cursor:default;opacity:1}
+@keyframes tbPulse{
+  0%,100%{transform:scale(1);opacity:1}
+  50%{transform:scale(.88);opacity:.55}
+}
 .hello{flex:1;min-width:0}
 .hello small{display:block;font-size:10px;letter-spacing:.14em;color:var(--text3);
   text-transform:uppercase;line-height:1.3}

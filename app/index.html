@@ -86,6 +86,14 @@
   <symbol id="i-heart-o" viewBox="0 0 24 24"><path d="M12 20.3S5.2 16 3.5 11.8A4.4 4.4 0 0 1 12 7.4a4.4 4.4 0 0 1 8.5 4.4C18.8 16 12 20.3 12 20.3z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></symbol>
   <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5M5 9.5V20h14V9.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
   <symbol id="i-lib" viewBox="0 0 24 24"><circle cx="7" cy="18" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="18" cy="15.5" r="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M10 18V6l11-2v11.5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <!--
+    听歌识曲图标（1.4.0）：麦克风 + 两侧声波。
+
+    第一版画的是「中心圆点 + 四道斜线」（像个准星），用户反馈不像识曲。
+    麦克风才是这个动作的通用符号（网易云 / Shazam / QQ音乐都用它），
+    声波两道表示「正在听」。改的时候保持 stroke 风格与其它 tb-btn 图标一致。
+  -->
+  <symbol id="i-identify" viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3.2M8.8 21.2h6.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/><path d="M2.6 8.2a9.4 9.4 0 0 0 0 6.6M21.4 8.2a9.4 9.4 0 0 1 0 6.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" opacity=".55"/></symbol>
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7" fill="none" stroke="currentColor" stroke-width="2"/><path d="m16.5 16.5 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.1A1.7 1.7 0 0 0 7 19.4a1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1A1.7 1.7 0 0 0 3 15a1.7 1.7 0 0 0-1.6-1H1a2 2 0 1 1 0-4h.1A1.7 1.7 0 0 0 3 9a1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1A1.7 1.7 0 0 0 7 4.6h.1A1.7 1.7 0 0 0 9 3V3a2 2 0 1 1 4 0v.1A1.7 1.7 0 0 0 15 4.6a1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1A1.7 1.7 0 0 0 19.4 9v.1a1.7 1.7 0 0 0 1.6 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></symbol>
   <symbol id="i-lyric" viewBox="0 0 24 24"><path d="M4 7h9M4 12h16M4 17h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
@@ -174,6 +182,23 @@
     -->
     <div class="rail-foldrow">
       <!--
+        听歌识曲（1.4.0）。放在侧栏顶部、深浅色切换的**左边**。
+
+        为什么不放顶栏：顶栏右侧那排按钮在桌面端会被窗口的最小化/最大化/关闭
+        三个系统按钮挤在一起，而且识曲是"随手用一下"的动作，放在侧栏顶部更顺手。
+
+        可见性由 JS 控制（js/recognize.js 的 available()）：三端现在都支持，
+        但没有可用的采集通路时保持 hidden —— 与项目一贯的「不提供能力 =
+        自动降级」原则一致，而不是给一个点了没反应的按钮。
+
+        收起态（68px 窄栏）下这一行会变成竖排三颗，见 layouts.css 的
+        .rail-foldrow 规则。
+      -->
+      <button type="button" class="rail-fold rail-identify" id="railIdentify"
+              aria-label="听歌识曲" title="听歌识曲" hidden>
+        <svg><use href="#i-identify"/></svg>
+      </button>
+      <!--
         夜间模式：宽屏（桌面 / 横屏大屏）下放在「展开/收起箭头」的左边。
         窄屏 / Android 上不显示这一颗 —— 那边没有侧栏，
         主题开关仍然在顶栏上（见 .topbar 的 #btnTheme）。
@@ -221,6 +246,15 @@
     </div>
 
     <button class="tb-btn" id="btnSearch" title="搜索" aria-label="搜索"><svg><use href="#i-search"/></svg></button>
+    <!--
+      听歌识曲（顶栏版）。
+
+      宽屏（有侧栏）时这颗粒被 CSS 隐藏，改由侧栏顶部的 #railIdentify 承担；
+      窄屏 / Android 没有侧栏，用这一颗。两颗按钮绑同一个处理函数，
+      可见性全交给 CSS（见 layouts.css 的 .tb-identify 与 .rail-identify 规则），
+      JS 只负责按能力决定显示与否 —— 布局与能力判据分离。
+    -->
+    <button class="tb-btn tb-identify" id="btnIdentify" title="听歌识曲" aria-label="听歌识曲" hidden><svg><use href="#i-identify"/></svg></button>
     <button class="tb-btn" id="btnTheme" title="切换深浅色" aria-label="切换深色 / 浅色主题"><svg><use href="#i-moon"/></svg></button>
     <button class="tb-btn" id="btnSettings" title="设置" aria-label="打开设置"><svg><use href="#i-settings"/></svg></button>
   </header>
@@ -520,15 +554,24 @@
             <div class="tx"><b>染色颜色</b><span>已播放部分用的颜色</span></div>
             <div class="val" id="karaokeColorVal">默认 ›</div>
           </div>
-          <!-- D-06：这两行同样是 Android 专属（依赖 LyricOverlay 悬浮窗 + SYSTEM_ALERT_WINDOW），
-               桌面端没有这个权限可给 —— 用 data-desktop-hide 标记，由 JS 按名单统一隐藏，
-               以后再加这类行只要标一下，不会又忘一处。 -->
-          <div class="set-row" data-desktop-hide>
+          <!--
+            D-06：这一行原先是 data-desktop-hide 的，理由是「依赖 LyricOverlay 悬浮窗
+            + SYSTEM_ALERT_WINDOW，桌面端没有这个权限可给」—— 那个理由在 1.3.x
+            之后就过期了：桌面端**已经实现**了同等能力（`desktop/bridge.js` 的
+            showLyricOverlay 系列 → Rust 的独立无边框置顶小窗口，见
+            `src-tauri/src/main.rs` 的「歌词窗」注释块），而且它不需要任何系统权限
+            （创建窗口在桌面端天然允许）。
+
+            留着 hide 的真实后果是：桌面端用户在设置里**看不到这个开关**，
+            功能等于不存在 —— 而这正是 1.4.0 收尾审查里反复出现的那类
+            「能力声明与实际实现不一致」。所以把两行的 data-desktop-hide 去掉。
+          -->
+          <div class="set-row">
             <div class="ic"><svg><use href="#i-lyric"/></svg></div>
             <div class="tx"><b>状态栏歌词</b><span id="sbHint">关闭</span></div>
             <button type="button" class="sw" role="switch" aria-checked="false" data-set="sbLyric" aria-label="状态栏歌词"></button>
           </div>
-          <div class="set-row" role="button" tabindex="0" id="rowSbTune" data-desktop-hide aria-label="状态栏歌词样式">
+          <div class="set-row" role="button" tabindex="0" id="rowSbTune" aria-label="状态栏歌词样式">
             <div class="ic"><svg><use href="#i-eq"/></svg></div>
             <div class="tx"><b>状态栏歌词样式</b><span>颜色 / 字号 / 位置 / 锁定</span></div>
             <div class="val" id="sbLockVal">已锁定 ›</div>
@@ -916,6 +959,17 @@
 <script src="js/lrc.js"></script>
 <script src="js/lyricfill.js"></script>
 <script src="js/netease.js"></script>
+<!--
+  听歌识曲（1.4.0）：三个文件，顺序有依赖，不能调换。
+    · vendor/afp-wasm.js 先把 wasm 二进制解成 blob URL（必须在 afp.js 之前，
+      因为 afp.js 在模块顶层就读 Q）
+    · vendor/afp.js 是网易云音频指纹引擎（见文件头来源与许可）
+    · js/recognize.js 是业务层：采集 → 指纹 → 提交
+  体积：afp-wasm.js 约 300 KB（gzip 后约 90 KB），APK 会整体压缩。
+-->
+<script src="vendor/afp-wasm.js"></script>
+<script src="vendor/afp.js"></script>
+<script src="js/recognize.js"></script>
 <script src="js/store.js"></script>
 <script src="js/player.js"></script>
 <!--
