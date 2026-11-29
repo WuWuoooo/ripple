@@ -5,7 +5,7 @@
   "identifier": "com.ripple.app.desktop",
   "build": {
     "frontendDist": "../dist",
-    "beforeBuildCommand": "bash -c 'for f in ../build-frontend.sh desktop/build-frontend.sh; do if [ -f \"$f\" ]; then exec bash \"$f\"; fi; done; echo \"build-frontend.sh not found (cwd=$(pwd))\" >&2; exit 1'"
+    "beforeBuildCommand": "bash -c 'for f in build-frontend.sh ../build-frontend.sh desktop/build-frontend.sh; do if [ -f \"$f\" ]; then exec bash \"$f\"; fi; done; echo \"build-frontend.sh not found (cwd=$(pwd))\" >&2; exit 1'"
   },
   "app": {
     "windows": [
