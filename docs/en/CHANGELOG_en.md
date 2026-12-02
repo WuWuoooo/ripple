@@ -6,6 +6,256 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.4.1 — Eighteenth Version
+
+- Added song details on all three targets: album and artist descriptions are now shown, instead of only artist and duration
+- Fixed blurry text in the Windows lyric window (it opened after 1.3.9, but was fuzzy)
+- Fixed the song-details button bar and the comment section headers not sharing the same liquid glass as the body (both used to be pale solid strips floating on the glass)
+- Added "load more" to comments: it used to show only the first page, with no hint that more existed
+- Fixed the "more play settings" button in the desktop player being out of line with the window's minimise/maximise/close buttons
+- Fixed the Linux lyric window turning into a black block when no compositor is running
+
+---
+
+## 1.4.1 details (technical record)
+
+> **Basis**: two things reported by the owner.
+> ① "On the Windows 11 slim build the lyrics window opens now, but it is very blurry; the phone
+> doesn't have this problem."
+> ② "The song info only shows the artist and duration; it doesn't show an actual description."
+>
+> **① Root cause of the blur** (not CSS — the window composition mode):
+> On Windows a transparent window makes WebView2/DirectWrite **disable ClearType** and fall back to
+> grayscale antialiasing. ClearType needs to know the final background colour to do subpixel
+> rendering, and a transparent window has no definite background, so it gives up. This is known
+> behaviour for WPF/WebView2 transparent windows, not something specific to this project.
+> Our text stroke made it worse: the desktop side hard-coded `0 0 6px`, while Android uses
+> `max(2, sizeSp * 0.28)` (15sp ≈ 4.2px) — the same line of text gets a stroke roughly 40% thicker
+> on desktop. The phone has no DWM composition path, so it is unaffected.
+>
+> **② Root cause of the missing description** (not a missing UI block — the id was never carried):
+> `mapSong()` kept only the album name and artist name as strings and dropped `al.id` / `ar[].id`;
+> and the `al` object from `v3/song/detail` **only** contains id/name/picUrl — no description,
+> briefText, publishTime or company (verified field by field on this machine). So the description
+> has to be fetched separately from `v1/album/<id>` and `v1/artist/<id>`.
+> Measured locally without logging in: a 426-character album description and a 704-character
+> artist description, both retrievable.
+
+### ① Windows lyric window: prefer an opaque window
+
+- **On Windows, try the opaque window first**: with a solid backing, ClearType comes back and the
+  text becomes sharp immediately. The cost is losing the "text floating on the desktop" look, in
+  exchange for legibility — the same principle as the 1.3.9 note that "making the feature unusable
+  for the sake of looks is putting the cart before the horse", except that this time what becomes
+  unusable is **being able to read the text** at all
+- **Linux unchanged**: X11 composition has no such ClearType constraint (this project ships no macOS
+  bundle either), and the owner reports it working fine; a problem on one platform should not break another
+- Whether each of the two creation attempts is transparent is now driven by `prefer_opaque`, and
+  the `opaque` flag follows the actual mode
+
+### ② Lyric text: shadow scales with font size, no blur on a solid window
+
+- **Shadow radius now scales with font size** (0.28 factor, the same formula as Android) instead of
+  a hard-coded 6px
+- **Gaussian shadow is switched off entirely on an opaque window**, leaving only a faint drop
+  shadow: the window background is already a solid dark colour, so the stroke's only purpose
+  (readability on any background) no longer exists, and keeping it only makes the text blurrier
+- `applyOpaque()` re-renders after switching mode — toggling the class without re-rendering would
+  leave the shadow at the old mode's value, i.e. "the window is solid now but the text is still
+  fuzzy"
+
+### ③ Song details: from "a few fields" to readable descriptions
+
+- **Track objects now carry `albumId` / `artistIds`**: this was the break in the chain — no id
+  means no description. Purely additive fields; no existing logic is affected
+- **New `album_detail` / `artist_detail` commands** (three backends plus server.js, with byte-identical paths)
+- **Details panel rewritten**: cover + title + artist + album (with release date and label) + album
+  description + artist description
+- Descriptions **load asynchronously, skeleton first then fill in**: each request takes a few
+  hundred milliseconds, and waiting for both before showing the dialog would make the user think
+  the tap did nothing
+- A failing request does not affect the other sections; the failure reason is shown in its own block
+- Long descriptions scroll within a capped height (measured at 426 / 704 characters), and upstream
+  line breaks are preserved (NetEase separates paragraphs with blank lines)
+- Description text goes through `textContent` / `createTextNode`, never string-concatenated into
+  `innerHTML` — the description is **arbitrary text returned by the upstream**, and concatenating
+  it would hand an XSS surface to a third-party API
+- The async path checks `wrap.isConnected`, because the user may close the dialog while the request
+  is still in flight
+
+### ④ Also fixed a bug in one of our own guards
+
+- **`android/sync-version.sh` was verifying against the wrong field**:
+  the `SYNC_TARGETS` loop ran `grep -qF "$VN"` (versionName) against every entry, but `app/sw.js`
+  carries only the **versionCode** (`const CACHE = 'ripple-141';`). It had been "passing" by pure
+  luck — sw.js contained a comment saying "听歌识曲（1.4.0）" and $VN happened to be 1.4.0 at the
+  time. That comment was not updated for this release, so the guard immediately reported
+  "you didn't sync sw.js"
+- Fix: stop guessing the field in bash and ask the single source of truth,
+  `scripts/version-facts.js`. Added a `--verify-path` subcommand that verifies each copy against the
+  field it declares, and uses exit code 2 to distinguish "path not registered in COPIES" from
+  "value mismatch" — the two need completely different fixes, and merging them into one code would
+  make accurate guidance impossible
+- A guard that cries wolf is worse than no guard: it drowns real omissions in noise, and eventually
+  everyone learns to ignore the red light
+
+### ⑤ Modal button bar: from "a strip floating on the glass" to part of the glass itself
+
+> The owner reported this twice. First: "there's no theme coverage under the 'OK' button".
+> Second, with a screenshot of the same spot: "the bottom of the song-details page still isn't
+> the same liquid glass as the rest of the page".
+
+**The first fix was half wrong, and that lesson matters more than the conclusion.**
+
+- The first diagnosis was correct: both `.modal-btns` and `.cmt-hd` used
+  `background: color-mix(in srgb, var(--bg) XX%, ...)`, and `--bg` is the **opaque solid
+  application background** (light `#F1EEEA` / dark `#07070b`). Painting it onto glass is like
+  taping a strip of solid colour onto frosted glass
+- But the first fix was only half right: switching to `var(--panel2)` plus `backdrop-filter`
+  turned the tests green while the **real device stayed white**. I had skipped one check —
+  `.modal` is already `.glass`, so its background is a translucent white gradient; adding another
+  42% white on top multiplies two translucent layers and kills most of the transmission, so the
+  bar is permanently brighter than the body. Re-adding `backdrop-filter` on the bar only makes it
+  worse: it samples what is *under* the parent glass and blurs it again, ending up whiter and
+  fuzzier
+- **This time the issue was reproduced in a measurable way instead of judged by eye**: a repro
+  page reusing the real `lg-warp` SVG filter from `index.html` plus the real CSS, rendered in
+  headless Chrome and pixel-sampled. Before the fix the bar differed from adjacent body pixels by
+  ~**100/255**; after, by ~**2/255** — no visible seam
+- The actual root cause is **structure**: as long as the bar is "something floating on the glass"
+  it must carry its own background to hide text scrolling underneath, and any background makes it
+  a separate layer. So the structure changed: `.modal` becomes a column flex container, scrolling
+  moves into a new `.modal-body`, and `.modal-btns` becomes an ordinary non-scrolling child with
+  `background: transparent`
+- `sticky` is then unnecessary, and so is "cover text with an opaque colour" — the bar simply is
+  not in the scroll flow. `min-height: 0` is required, otherwise a flex child keeps its default
+  `min-height: auto`, refuses to shrink, and the dialog is blown open instead of scrolling
+- `modal()` performs the DOM move centrally (lifting `.modal-btns` out of `.modal-body`), so
+  **none of the 10 call sites had to change** and none can be missed
+- The guard was upgraded: the previous assertion only caught "`--bg` painted solid", not the real
+  problem of "`--panel2` stacking a second layer". The new assertions lock the structure — the bar
+  must be `background: transparent`, must not carry `backdrop-filter`, must not be `sticky`;
+  `modal()` must move the bar out of the scroll area; `.modal` must be a column flex container and
+  must not scroll itself; `.modal-body` must set `min-height: 0`. Four mutations (restoring
+  `--panel2`, restoring `sticky`, removing the move, letting `.modal` scroll itself) were all
+  verified to go red
+
+### ⑥ Load more comments
+
+> The owner reported "comments only show some of them, and there's no load-more button".
+
+- This is not a bug but a **missing feature**: the frontend requested `limit=30 / offset=0` once and
+  stopped, with no hint in the UI that more existed — a song with 1605 comments looked like it had 30
+- All three backends (server.js / Java / Rust) **already supported** offset / beforeTime paging;
+  only the frontend entry point was missing
+- 20 per page (30 was too many to fit a screen, which made paging slower)
+- An explicit button at the end of the list labelled with "N more"; three states each have copy:
+  loading / reached the end ("That's all · N total") / failed (tap to retry)
+- Hot comments and latest comments live in separate containers: "load more" appends only to the
+  latest list, otherwise new comments would appear to be a continuation of the hot section
+- Paging state carries a `key` (song identity) plus an offset re-check: if the user switches songs
+  while a request is in flight, the old song's next page is not appended to the new song's list
+  (the same cross-song leak risk as L-17, which this path hits more easily)
+- A `loading` flag prevents re-entry: double-tapping will not request the same offset twice
+
+### ⑥-b Comment section headers also merged into the glass
+
+> The owner added: "the comments section also needs to merge in too" (with a screenshot showing the
+> two section headers still as white strips).
+
+- Same illness as the button bar in ⑤, but **not the same fix**: "精彩评论 · N" and "最新评论 · N"
+  live *inside* the `#cmtBody` scroll container and were `position: sticky`
+- The previous version changed them to `--panel2` + `backdrop-filter` like the button bar, and the
+  real device still showed white strips. Two reasons:
+  ① `--panel2` is 42% white; stacked on the already-translucent `.np-sheet` glass, two translucent
+     layers multiply and kill most of the transmission, so it is permanently brighter than its
+     surroundings;
+  ② **the `backdrop-filter` here does nothing at all** — the ancestor `.np-sheet` already has a
+     `backdrop-filter`, which forms a backdrop root, so the child cannot sample what is under the
+     sheet
+- ② was found by experiment this round: rendering "blur only, no background" and "fully transparent"
+  as two variants produced screenshots with **byte-identical md5**, proving the blur did nothing.
+  In other words, "hide text with blur" simply does not work at this nesting level
+- That leaves two options: keep an opaque background (the source of the white strip) or stop sticking.
+  Chose the latter: `background: transparent` + `position: static`, so the header scrolls away with
+  the list
+- **Why the background alone cannot be removed while keeping `sticky`**: a sticky element must cover
+  whatever scrolls underneath it. If it cannot, **two lines of text overlap**. That form was tested
+  with a long list and real scrolling; it is the worst of the three options, so `sticky` had to go too
+- Cost: the current group name no longer stays pinned while scrolling. But hot/latest are just group
+  labels, not navigation controls, so losing them mid-scroll does not hurt usability, and the reward
+  is one continuous pane of glass
+- The guard was upgraded too: `.cmt-hd` must be `transparent`, must not have `backdrop-filter`, must
+  not be `sticky`/`fixed`, and must not reintroduce `--panel2`. Two mutations (restoring
+  `--panel2` + blur, and removing only the background while keeping `sticky`) were verified to go red
+
+### ⑦ Desktop titlebar button alignment
+
+- Symptom: in the player page the top-right "⋯" (more play settings) was not on the same line as the
+  window buttons (minimise / maximise / close)
+- Root cause: the two sets are **positioned independently with no shared baseline**. The window
+  buttons are placed by `bridge.js` with `position:fixed` (old code: `top:0; height:56px`, centre at
+  28px), while the page buttons sit in normal flow (`padding-top: var(--safe-t)` plus button height,
+  centre around 35~36px on desktop). Measured gap: 11.8px
+- First attempt: make both start from `var(--safe-t)` — **still off by 7px** in practice. Page
+  buttons are also affected by margins, line-height and parent padding, and the player page's
+  `.np-top` differs in structure and height from the home page's `.topbar`, so pure CSS cannot
+  compute it accurately
+- Final fix: **measure at runtime** — use `getBoundingClientRect()` on the currently visible titlebar
+  button and derive the container's `top`. After the change both centres measured 162.5px, exactly
+  coincident
+- The measurement prefers `#npMore` (the button that is actually visible when the player page is
+  open); measuring the home titlebar instead re-introduces the offset because the two differ in height
+
+### ⑧ Linux lyric window falls back to a solid background without a compositor
+
+- Symptom: running the desktop app on local Xvfb, the lyric window was a **black block** covering
+  the top-left of the screen
+- Root cause is environmental, not code: transparent-window alpha blending **depends entirely on a
+  compositor** (X11's `_NET_WM_CM_S0`). Without one, `transparent(true)` can only degrade to an
+  opaque black background
+- Such environments are real: old desktops running a window manager but no compositor, slim distros,
+  remote X, Xvfb in containers. For those users a transparent window is not "ugly" but **unusable**
+- Fix: probe once on Linux; without a compositor go straight to an opaque window (dark `#0b0b12`)
+- **Two pitfalls hit along the way, both recorded**:
+  1. The first version used `gtk::Screen::is_composited()`, which panicked on the real machine:
+     `Attempted to initialize GTK from two different threads` — the function is called from a tauri
+     worker thread, while GTK can only be initialised on the main thread
+  2. The second version used `xprop -root _NET_WM_CM_S0` but checked `status.success()`.
+     **xprop exits 0 even when the property is absent**, so the check was always true and the fallback
+     never triggered. The correct check is whether the output contains `not found`
+- The check is now "output non-empty and does not contain `not found`", and the decision is logged
+  (`[LYRIC] 窗口形态决策：prefer_opaque=...`) — judgements whose inputs come from the external
+  environment must leave a trace in the log, otherwise user reports can only be guessed at
+
+### ⑨ Build-time syntax self-check of the artefact (a real accident this round)
+
+- Accident: `bridge.js` contains a large block of CSS inside a template string. While rewriting a
+  comment I wrote a backtick, terminating the template string early and breaking the whole file
+- The consequence was not "some style is broken" but **the entire adapter layer executing nothing** —
+  window buttons, the `RippleNative` bridge and lyric forwarding all disappeared; the UI looked like
+  features had been removed
+- The build was green throughout: `build-frontend.sh` only copies and substitutes text without
+  parsing JS; `cargo` only compiles Rust; and the frontend test suite does not cover `bridge.js`.
+  It was only found by running the app, screenshotting it, and noticing the top-right buttons were gone
+- Fix: run `node --check` on the **artefact** (`dist/bridge.js`) at the end of the build. Checking the
+  artefact rather than the source, because the artefact is what actually ships
+- Mutation-verified: deliberately breaking the backtick makes the build fail immediately and prints
+  the reason
+
+### Tests and guards
+
+- JS tests 308 → 324 (new `tests/release-1.4.1.test.js` with 16 tests)
+- Every new guard was **mutation-verified** (setting `prefer_opaque` back to false, removing the
+  `isConnected` check, restoring the hard-coded 6px shadow, reverting `.cmt-hd` to a `--bg` solid
+  fill, removing the first-screen footer concat, inserting a backtick into the `bridge.js` template
+  string) and each one does go red — they are not decoration
+- `node scripts/check-manifest-consistency.js` is green (25 commands consistent across three targets)
+- `cargo fmt --check` clean, 35 Rust unit tests pass
+- Added 20 English strings so the details panel and comment paging are no longer half-English
+
+---
+
 ## 1.4.0 — Seventeenth Version
 
 > **Basis**: one real complaint from the owner — "the app has no song identification, so every time I

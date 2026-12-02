@@ -738,6 +738,34 @@ impl Client {
                 serde_json::json!({ "id": s("id"), "tv": -1, "lv": -1, "rv": -1, "kv": -1, "_nmclfl": 1 }),
             ),
 
+            /*
+             * 专辑详情 / 歌手详情（1.4.1，歌曲详情面板的数据源）。
+             *
+             * `v3/song/detail` 返回的 al 对象里只有 id/name/picUrl，**没有**
+             * description / publishTime / company —— 简介必须另打这两条接口。
+             *
+             * id 会被拼进上游 URL 路径，只接受纯数字（与 Java / server.js
+             * 同一强度）。post() 里另有 is_safe_upstream_path 兜底，
+             * 两处都做是不依赖单一防线。
+             */
+            "album_detail" => {
+                let raw = s("id");
+                let aid = raw.trim();
+                if aid.is_empty() || !aid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(i18n::t("专辑 id 不合法", "Invalid album id").into());
+                }
+                self.post(&format!("v1/album/{aid}"), Value::Object(Default::default()))
+            }
+
+            "artist_detail" => {
+                let raw = s("id");
+                let arid = raw.trim();
+                if arid.is_empty() || !arid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(i18n::t("歌手 id 不合法", "Invalid artist id").into());
+                }
+                self.post(&format!("v1/artist/{arid}"), Value::Object(Default::default()))
+            }
+
             "playlist" => self.post(
                 "v6/playlist/detail",
                 serde_json::json!({ "id": s("id"), "n": 300, "s": 8 }),

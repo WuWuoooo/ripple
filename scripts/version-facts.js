@@ -293,6 +293,53 @@ function main(argv) {
     return 0;
   }
 
+  /*
+   * --verify-path <path>：按**该路径自己的字段**验收一个副本文件。
+   *
+   * 为什么需要它：android/sync-version.sh 的 SYNC_TARGETS 遍历要对每一项
+   * 断言「写完之后确实带了新版本号」，但它自己并不知道每一项该带
+   * versionName 还是 versionCode —— app/sw.js 只承载 versionCode（缓存名
+   * ripple-<code>），硬拿 versionName 去 grep 必然误判。
+   *
+   * 1.4.1 之前那段就是 `grep -qF "$VN"` 一刀切，而它一直「报绿」纯属侥幸：
+   * 当时 sw.js 里有一句注释正好写着「听歌识曲（1.4.0）」，$VN 也是 1.4.0，
+   * 于是 grep 命中注释、断言通过。注释一漂移，护栏立刻误报成「你没同步」，
+   * 把真正漏掉的副本淹在噪音里 —— 护栏本身成了不可信的噪音源。
+   *
+   * 现在判据只有一份：字段在 COPIES 里声明，本函数按声明取值比对。
+   *
+   * 退出码区分三种情况（调用方靠它给人不同的修法提示）：
+   *   0 = 全部通过
+   *   2 = 该路径不在 COPIES 里（清单加了一项但没登记解析器）
+   *   1 = 解析不出 / 值与真值源不一致
+   */
+  if (args.includes('--verify-path')) {
+    const i = args.indexOf('--verify-path');
+    const target = args[i + 1];
+    if (!target) {
+      console.error('✗ --verify-path 需要一个路径参数');
+      return 1;
+    }
+    /* 归一化：允许传 './app/sw.js' 或带反斜杠的写法 */
+    const norm = String(target).replace(/^\.\//, '').replace(/\\/g, '/');
+    const rows = Object.values(facts.copies).filter((c) => c.path === norm);
+    if (rows.length === 0) {
+      console.error(`✗ ${norm} 不在 scripts/version-facts.js 的 COPIES 里`);
+      console.error('  清单（SYNC_TARGETS）与解析器必须同时登记，用 --list 查看现有项');
+      return 2;
+    }
+    let bad = 0;
+    for (const r of rows) {
+      if (r.ok) continue;
+      bad += 1;
+      console.error(`  ✗ ${r.path} 的 ${r.field}：`
+        + (r.missing ? '文件不存在' : `实际 ${JSON.stringify(r.actual)}`)
+        + `，期望 ${JSON.stringify(r.expected)}`);
+    }
+    if (bad) return 1;
+    return 0;
+  }
+
   if (args.includes('--assert')) {
     console.log(`[D] 版本号一致性（唯一解析器 scripts/version-facts.js）`);
     console.log(`  真值源 ${VERSION_JSON} → ${facts.versionName} (${facts.versionCode})`);

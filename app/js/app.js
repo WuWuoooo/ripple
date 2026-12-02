@@ -4981,11 +4981,18 @@
      */
     $('#cmtCount').textContent = '读取中…';
     $('#cmtBody').innerHTML = skeletonComments(6);
+    /*
+     * 1.4.1：每次打开评论面板都从第一页重新开始。
+     *
+     * 不清空的话，上一首歌残留的分页状态会让「加载更多」用错 offset ——
+     * 表现是点一下加载出上一首歌的评论，或直接跳到第 N 页。
+     */
+    _cmtPage = { key: '', offset: 0, total: 0, loading: false };
     openComments();
 
     let data;
     try {
-      data = await Netease.comments(t.neId, 30, 0);
+      data = await Netease.comments(t.neId, CMT_PAGE_SIZE, 0);
       Log.add('CMMT', 'loaded ' + t.title + ' total=' + data.total
         + ' hot=' + data.hot.length + ' list=' + data.list.length);
     } catch (e) {
@@ -5001,6 +5008,20 @@
       Log.add('CMMT', 'stale comments dropped for ' + t.title);
       return;
     }
+
+    /*
+     * 分页状态（1.4.1）。
+     *
+     * 为什么需要：用户报「评论区只显示部分评论，没有加载更多按钮」。
+     * 起因是第一版只请求 limit=30、offset=0 一次就完事，之后再也不请求 ——
+     * 一首歌 1605 条评论却只能看到其中一小段，而且界面上**没有任何提示**
+     * 说明「还有更多」，看起来就像评论只有这么点。
+     *
+     * 后端其实早就支持翻页（三条命令都有 offset / beforeTime 参数），
+     * 缺的只是前端的按钮与状态。这里把状态集中在一个对象里，
+     * 而不是散成几个模块级变量 —— 它们必须一起变，散着写必然漂移。
+     */
+    _cmtPage = { key: wantId, offset: data.list.length, total: data.total, loading: false };
 
     /*
      * 数量格式化：中文用「万」，英文用「K」（审查 1.3.8 的 H-7）。
@@ -5038,32 +5059,407 @@
      * 永远是「1.2 万 条」。'{n} 条' 由组长加进 en.js。
      */
     $('#cmtCount').textContent = TT('{n} 条', { n: fmtN(data.total) });
-    $('#cmtBody').innerHTML = hot + list;
+    /*
+     * 精彩评论单独放在一个容器里，加载更多的追加只往 #cmtLatest 里塞。
+     *
+     * 为什么要分开：精彩评论是「热评」，它不参与翻页（上游按热度给固定一批）。
+     * 如果直接从 #cmtBody 末尾追加，新评论会接在热评段落之后，
+     * 看起来像是热评的延续 —— 分节标题也会被顶到上面去。
+     *
+     * 1.4.1：列表底部要带上「加载更多」那一行。没有它的话，
+     * 用户只能看到一页 20 条，界面上却没有任何「还有更多」的提示 ——
+     * 这正是用户报「评论区只显示部分评论」的直接原因。
+     */
+    $('#cmtBody').innerHTML = hot
+      + `<div id="cmtLatest">${list}${cmtFooterHtml(_cmtPage.offset, _cmtPage.total)}</div>`;
+    bindCmtMore();
     $('#cmtBody').scrollTop = 0;
   }
 
+  /*
+   * ===== 评论加载更多（1.4.1）=====
+   *
+   * 用户报「评论区只显示部分评论，没有加载更多按钮」。修法三件：
+   *   ① 每页 20 条（原 30 太大，一屏塞不完，翻页反而慢）；
+   *   ② 列表底部给一个明确的按钮，写清「还剩多少条」；
+   *   ③ 加载中 / 到底了 / 失败 三种状态都有对应文案，不让用户猜。
+   *
+   * 状态放在一个对象里而不是散变量：key 用来防止「切歌后旧请求把结果
+   * 追加到新歌的列表里」（与 L-17 是同一类错误，只是翻页这条路更容易踩）。
+   */
+  const CMT_PAGE_SIZE = 20;
+  let _cmtPage = { key: '', offset: 0, total: 0, loading: false };
+
+  /** 评论列表底部那一行：按钮 + 状态文案 */
+  function cmtFooterHtml(loaded, total) {
+    const isEn = !!(window.I18n && window.I18n.lang === 'en');
+    const fmtN = (n) => {
+      const v = Number(n) || 0;
+      if (v < 10000) return String(v);
+      return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
+    };
+    if (!total || loaded >= total) {
+      /* 全部看完了：给一句收尾，而不是留一个点了没反应的按钮 */
+      return `<div class="cmt-more done">${esc(TT('已经到底了 · 共 {n} 条', { n: fmtN(total) }))}</div>`;
+    }
+    return `<div class="cmt-more"><button type="button" class="btn" id="cmtMore">
+        ${esc(TT('加载更多评论', { }))}
+      </button><span class="cmt-more-hint">${esc(TT('还有 {n} 条', { n: fmtN(total - loaded) }))}</span></div>`;
+  }
+
+  /** 点「加载更多」：取下一页并追加到 #cmtLatest 末尾 */
+  async function loadMoreComments() {
+    const t = Player.track;
+    if (!t || t.source !== 'online') return;
+    if (_cmtPage.loading) return;
+    /* 切歌了就不再为上一首翻页 —— 追加进去会串歌 */
+    if (_cmtPage.key !== t.id) return;
+    if (_cmtPage.offset >= _cmtPage.total) return;
+
+    const latest = $('#cmtLatest');
+    if (!latest) return;
+
+    _cmtPage.loading = true;
+    const btn = $('#cmtMore');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = TT('加载中…', { });
+    }
+    const wantOffset = _cmtPage.offset;
+
+    let page;
+    try {
+      page = await Netease.comments(t.neId, CMT_PAGE_SIZE, wantOffset);
+    } catch (e) {
+      Log.err('CMMT', e, 'load more offset=' + wantOffset);
+      _cmtPage.loading = false;
+      /* 失败要把按钮恢复可点，否则用户以为彻底坏了，只能重开面板 */
+      const b2 = $('#cmtMore');
+      if (b2) {
+        b2.disabled = false;
+        b2.textContent = TT('加载更多评论', { });
+      }
+      const hint = $('.cmt-more-hint');
+      if (hint) hint.textContent = TT('加载失败，点按钮重试', { });
+      return;
+    }
+    _cmtPage.loading = false;
+
+    /*
+     * 回来后必须再核对一次：这批数据是**为哪首歌、哪个 offset** 取的。
+     * 期间用户可能切了歌（key 变）或重开了面板（offset 归零）。
+     * 不核对的话会把旧歌的评论追加到新歌列表里。
+     */
+    if (!Player.track || Player.track.id !== _cmtPage.key) return;
+    if (_cmtPage.offset !== wantOffset) return;
+
+    const isEn = !!(window.I18n && window.I18n.lang === 'en');
+    const fmtN = (n) => {
+      const v = Number(n) || 0;
+      if (v < 10000) return String(v);
+      return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
+    };
+    const line = (c) => `<div class="cmt">
+        <div class="ava"><img src="${safeCover(c.avatar)}" alt="" loading="lazy"></div>
+        <div class="bd">
+          <b>${esc(c.user)}</b>
+          <p>${esc(c.content)}</p>
+          <small>${esc(TT('{n} 赞', { n: fmtN(c.liked) }))}</small>
+        </div>
+      </div>`;
+
+    /*
+     * 上游翻页到尾部时可能回**空数组**（评论被删、或总数是估算值）。
+     * 这时不能把 offset 往前推，否则会陷入「点一次没反应」的死循环 ——
+     * 直接把 total 收敛成已加载数，让底部变成「已经到底了」。
+     */
+    const items = page.list || [];
+    if (!items.length) {
+      _cmtPage.total = _cmtPage.offset;
+    } else {
+      /* 用 div 包一层再取 innerHTML，比字符串拼装更安全（浏览器解析一次） */
+      const box = document.createElement('div');
+      box.innerHTML = items.map(line).join('');
+      while (box.firstChild) latest.insertBefore(box.firstChild, latest.querySelector('.cmt-more'));
+      _cmtPage.offset += items.length;
+      /* total 以上游最新值为准：评论数会变（有人发了新评论） */
+      if (page.total) _cmtPage.total = Math.max(_cmtPage.total, page.total);
+    }
+
+    /* 重画底部：按钮换成「已到底」或更新剩余条数 */
+    const oldFooter = latest.querySelector('.cmt-more');
+    const wrap = document.createElement('div');
+    wrap.innerHTML = cmtFooterHtml(_cmtPage.offset, _cmtPage.total);
+    const newFooter = wrap.firstChild;
+    if (oldFooter) oldFooter.replaceWith(newFooter);
+    else latest.appendChild(newFooter);
+    bindCmtMore();
+  }
+
+  /** 给「加载更多」绑事件（每次重画底部都要重绑，因为节点是新建的） */
+  function bindCmtMore() {
+    const btn = $('#cmtMore');
+    if (btn && !btn._bound) {
+      btn._bound = true;
+      btn.addEventListener('click', loadMoreComments);
+    }
+  }
+
+  /*
+   * 歌曲详情（1.4.1 重写）。
+   *
+   * 用户反馈：原来的面板只有「作者、时长」这类短字段，看不到歌曲/专辑简介 ——
+   * 别的播放器打开歌曲信息能看到大段介绍文字。
+   *
+   * 为什么以前没有：不是 UI 少画了一块，而是**链路上根本没带 id**。
+   * `mapSong` 只留下了专辑名与歌手名（字符串），把 al.id / ar[].id 丢了；
+   * 而 `v3/song/detail` 返回的 al 对象里**也只有** id/name/picUrl，
+   * 没有 description / briefDesc / publishTime / company（本机逐字段实测）。
+   * 所以简介必须另外打 `v1/album/<id>` 与 `v1/artist/<id>`。
+   *
+   * 设计取舍：
+   *  · 短字段（时长/来源/音质）保留但压缩成一行小字，把版面让给简介 ——
+   *    那些字段是「看一眼确认」，简介才是用户真正想看的内容。
+   *  · 简介异步加载，**先出骨架再填充**：这两个请求各要几百毫秒，
+   *    如果等数据齐了再弹窗，用户点了会以为没反应。
+   *  · 任一接口失败都不影响其它部分 —— 专辑简介取不到不该让歌手简介也消失。
+   *  · 简介可能很长（实测 426 / 704 字），用限高滚动，不撑爆屏幕。
+   *  · 全部内容 esc() 转义：简介是**上游返回的任意文本**，直接塞 innerHTML
+   *    等于把 XSS 面交给第三方接口。
+   */
   function showTrackDetail() {
     const t = Player.track;
     if (!t) return toast('还没在播放', '', 'info');
-    const rows = [
-      ['歌曲', t.title],
-      ['歌手', t.artist],
-      ['专辑', t.album || '—'],
-      ['时长', fmtTime(t.duration)],
-      ['来源', t.source === 'online' ? '网易云' : t.source === 'local' ? '本地文件' : '—'],
-      ['音质', t.format || '—'],
-    ];
-    if (t.source === 'online') {
-      rows.push(['歌曲 ID', t.neId]);
-      if (t.maxBr) rows.push(['最高码率', Math.round(t.maxBr / 1000) + ' kbps']);
-    }
+
+    const online = t.source === 'online';
+    const meta = [
+      fmtTime(t.duration),
+      online ? '网易云 · 在线' : t.source === 'local' ? '本地文件' : '—',
+      t.format || '',
+    ].filter(Boolean).join(' · ');
+
+    /*
+     * 简介区先放占位，等接口回来再填。
+     * 用 data 属性标记而不是 id，因为这个 panel 可能被重复打开。
+     */
+    const skeleton = (key) => `<div class="td-sec" data-sec="${key}" hidden>
+        <div class="td-h" data-h></div>
+        <p class="td-p" data-body></p>
+        <p class="td-muted" data-err hidden></p>
+      </div>`;
+
+    /*
+     * 版面结构（1.4.1 实机调过一轮）。
+     *
+     * 第一版把「专辑名」单独做一行放在头部下面，实机截图一看就发现问题：
+     * 单曲的专辑名往往**就等于歌名**（如「心动一半」既是歌名也是 EP 名），
+     * 于是同一个词在一屏里出现两次，看起来像重复渲染。
+     *
+     * 现在把专辑信息并进头部那一块（歌名 / 歌手 / 专辑 · 时长 · 音质），
+     * 不再单起一行；技术信息（歌曲 ID / 专辑 ID / 歌手 ID / 最高码率）
+     * 默认**折叠**——那是排查问题时才需要的东西，占着正文空间挤走简介，
+     * 对普通用户全是噪音。
+     */
     modal(`
       <h3>歌曲详情</h3>
-      <div class="detail-list">
-        ${rows.map(([k, v]) => `<div class="drow"><b>${esc(k)}</b><span>${esc(String(v))}</span></div>`).join('')}
+      <div class="td-head">
+        ${t.cover ? `<img class="td-cover" src="${esc(t.cover)}" alt="">` : ''}
+        <div class="td-meta">
+          <b class="td-title">${esc(t.title)}</b>
+          <span class="td-sub">${esc(t.artist || '未知艺人')}</span>
+          <span class="td-muted">${esc(meta)}</span>
+        </div>
       </div>
+      ${t.album || online ? `<div class="td-album">${t.album && t.album !== t.title ? `<b>${esc(t.album)}</b>` : ''}<span data-album-sub></span></div>` : ''}
+      ${skeleton('album')}
+      ${skeleton('artist')}
+      <details class="td-raw">
+        <summary>技术信息</summary>
+        <div class="detail-list">
+          ${[
+            ['歌曲 ID', online ? t.neId : '—'],
+            ['专辑 ID', online && t.albumId ? t.albumId : '—'],
+            ['歌手 ID', online && t.artistIds && t.artistIds.length ? t.artistIds.join(' / ') : '—'],
+            ['最高码率', t.maxBr ? Math.round(t.maxBr / 1000) + ' kbps' : '—'],
+          ].map(([k, v]) => `<div class="drow"><b>${esc(k)}</b><span>${esc(String(v))}</span></div>`).join('')}
+        </div>
+      </details>
       <div class="modal-btns"><button class="btn solid" data-ok>知道了</button></div>
-    `, { confirm: true });
+    `, {
+      confirm: true,
+      onMount(wrap) {
+        /* 本地文件没有网易云 id，直接说明原因，不留空白区域 */
+        if (!online) {
+          const sec = $('[data-sec="album"]', wrap);
+          if (sec) {
+            sec.hidden = false;
+            $('[data-h]', sec).textContent = '简介';
+            $('[data-body]', sec).textContent = '本地文件没有在线简介。';
+            const ar = $('[data-sec="artist"]', wrap);
+            if (ar) ar.remove();
+          }
+          return;
+        }
+        fillAlbum(wrap, t);
+        fillArtist(wrap, t);
+      },
+    });
+  }
+
+  /**
+   * 补齐老曲目的 albumId / artistIds（1.4.1）。
+   *
+   * 为什么需要这一步 —— 这是**升级兼容问题**，本机实测抓到的：
+   * 1.4.1 才开始在 mapSong 里输出 albumId / artistIds。而播放队列、
+   * 「我喜欢的」、上次播放的那首，都是**升级前就存在本地存储里的曲目对象**，
+   * 它们没有这两个字段。不加兜底的话，老用户升级后打开任何一首老歌，
+   * 详情面板都会写「这首曲目没有带上专辑信息」—— 功能看起来完全没生效。
+   *
+   * 所以当字段缺失、又有 neId 时，用 song_detail 重新拉一次这份元数据，
+   * 把结果**写回曲目对象**（同一个对象，队列里的引用也跟着更新），
+   * 这样只补一次，之后点开就是现成的。
+   *
+   * 失败不抛：补不上就返回 false，调用方按「取不到」正常提示，
+   * 不能因为一次补数据失败让详情面板整个炸掉。
+   */
+  async function ensureTrackIds(t) {
+    if (!t || t.source !== 'online' || !t.neId) return false;
+    /* 已经有 id 就不必再请求 —— 这是最常见的路径（新曲目） */
+    if (t.albumId || (t.artistIds && t.artistIds.length)) return true;
+    try {
+      const list = await Netease.songDetail([t.neId]);
+      const fresh = list && list[0];
+      if (!fresh) return false;
+      /*
+       * 只回填这两个字段，不整体替换 t。
+       * 整体替换会丢掉 src / srcAt（播放地址与它的过期时间）——
+       * 那正是「暂停后恢复变成重新拉流」那类 bug 的来源。
+       */
+      if (fresh.albumId) t.albumId = fresh.albumId;
+      if (fresh.artistIds && fresh.artistIds.length) t.artistIds = fresh.artistIds;
+      return !!(t.albumId || (t.artistIds && t.artistIds.length));
+    } catch (e) {
+      if (g.Log) {
+        try { g.Log.add('DETAIL', '补曲目 id 失败 ' + t.neId + ': ' + (e && e.message)); } catch (e2) {}
+      }
+      return false;
+    }
+  }
+
+  /** 填专辑简介（showTrackDetail 的异步一半） */
+  async function fillAlbum(wrap, t) {
+    const sec = $('[data-sec="album"]', wrap);
+    if (!sec) return;
+    if (!Netease.ready) {
+      sec.hidden = false;
+      $('[data-h]', sec).textContent = '专辑简介';
+      $('[data-body]', sec).textContent = '离线状态下无法获取简介。';
+      return;
+    }
+    /* 老曲目对象可能没有 albumId（升级前存进队列的），先补一次 */
+    if (!t.albumId && t.source === 'online') await ensureTrackIds(t);
+    if (!wrap.isConnected) return;
+    if (!t.albumId) {
+      /* 有专辑名却没有 id（上游没给）—— 说清楚，不留空白 */
+      sec.hidden = false;
+      $('[data-h]', sec).textContent = '专辑简介';
+      $('[data-body]', sec).textContent = '这首曲目没有带上专辑信息，取不到简介。';
+      return;
+    }
+    try {
+      const a = await Netease.albumDetail(t.albumId);
+      /* 弹窗可能已经被关掉（用户点得快）—— 节点没了就不再碰 DOM */
+      if (!wrap.isConnected) return;
+      const sub = $('[data-album-sub]', wrap);
+      if (sub) {
+        const bits = [];
+        /*
+         * 专辑名与歌名相同时（单曲/EP 往往如此）上面那行 <b> 不渲染，
+         * 否则「心动一半」会在一屏里出现两次。这时这行就只剩日期与公司，
+         * 所以补一个「专辑」前缀，让它单独看也说得通。
+         */
+        if (!t.album || t.album === t.title) bits.push('专辑');
+        if (a.publishTime) bits.push(new Date(a.publishTime).toLocaleDateString());
+        if (a.company) bits.push(a.company);
+        sub.textContent = bits.join(' · ');
+      }
+      sec.hidden = false;
+      $('[data-h]', sec).textContent = '专辑简介';
+      if (a.description) {
+        $('[data-body]', sec).textContent = a.description;
+      } else {
+        $('[data-body]', sec).textContent = '这张专辑没有提供简介。';
+      }
+    } catch (e) {
+      if (!wrap.isConnected) return;
+      sec.hidden = false;
+      $('[data-h]', sec).textContent = '专辑简介';
+      const err = $('[data-err]', sec);
+      if (err) {
+        err.hidden = false;
+        err.textContent = '取专辑简介失败：' + (e && e.message ? e.message : '未知错误');
+      }
+    }
+  }
+
+  /** 填歌手简介（showTrackDetail 的异步一半） */
+  async function fillArtist(wrap, t) {
+    const sec = $('[data-sec="artist"]', wrap);
+    if (!sec) return;
+    if (!Netease.ready) {
+      sec.hidden = false;
+      $('[data-h]', sec).textContent = '歌手简介';
+      $('[data-body]', sec).textContent = '离线状态下无法获取简介。';
+      return;
+    }
+    /* 同上：老曲目对象可能没有 artistIds，先补一次 */
+    if (!(t.artistIds && t.artistIds.length) && t.source === 'online') await ensureTrackIds(t);
+    if (!wrap.isConnected) return;
+    const ids = (t.artistIds || []).slice(0, 3);   // 合唱最多取前三位，避免刷屏
+    if (!ids.length) {
+      sec.hidden = false;
+      $('[data-h]', sec).textContent = '歌手简介';
+      $('[data-body]', sec).textContent = '这首曲目没有带上歌手信息，取不到简介。';
+      return;
+    }
+    try {
+      const list = await Promise.all(ids.map((id) => Netease.artistDetail(id).catch(() => null)));
+      if (!wrap.isConnected) return;
+      const good = list.filter((x) => x && x.briefDesc);
+      sec.hidden = false;
+      if (!good.length) {
+        $('[data-h]', sec).textContent = '歌手简介';
+        $('[data-body]', sec).textContent = '这位歌手没有提供简介。';
+        return;
+      }
+      /*
+       * 多位歌手时把每位的简介分段渲染，并带上名字。
+       * 用 textContent 逐段写入而不是 innerHTML 拼串：简介是上游任意文本，
+       * 拼串就要再赌一次转义正确，没必要。
+       */
+      const h = $('[data-h]', sec);
+      const body = $('[data-body]', sec);
+      h.textContent = good.length > 1 ? '歌手简介' : good[0].name;
+      body.textContent = '';
+      good.forEach((ar, i) => {
+        if (i > 0) body.appendChild(document.createElement('br'));
+        if (good.length > 1) {
+          const strong = document.createElement('strong');
+          strong.textContent = ar.name + '：';
+          body.appendChild(strong);
+        }
+        body.appendChild(document.createTextNode(ar.briefDesc));
+      });
+    } catch (e) {
+      if (!wrap.isConnected) return;
+      sec.hidden = false;
+      $('[data-h]', sec).textContent = '歌手简介';
+      const err = $('[data-err]', sec);
+      if (err) {
+        err.hidden = false;
+        err.textContent = '取歌手简介失败：' + (e && e.message ? e.message : '未知错误');
+      }
+    }
   }
 
   async function downloadTrack() {
@@ -9211,7 +9607,24 @@
       /* 对话框语义：读屏会念"对话框"，且知道它是模态的 */
       wrap.setAttribute('role', 'dialog');
       wrap.setAttribute('aria-modal', 'true');
-      wrap.innerHTML = `<div class="modal glass">${html}</div>`;
+      /*
+       * 1.4.1：弹窗内部拆成「滚动内容区 + 固定按钮条」两层。
+       *
+       * 为什么要拆 —— 详见 components.css 里 .modal-btns 的注释（背面那段）：
+       * 按钮条如果和正文同处一个滚动容器，它就必须自己带背景色才能在滚动时
+       * 遮住底下的文字，而**任何背景色叠在半透明玻璃上都会显得比主体白一截**，
+       * 用户看到的就是"底部那条没跟主体同材质"。
+       *
+       * 拆开之后按钮条是 .modal 的直接子元素、不参与滚动，
+       * 底色就是玻璃本身的颜色，天然连续。
+       *
+       * 这里用 DOM 移动而不是让 10 个调用点各写一层 div ——
+       * 调用点只管写内容，结构由 modal() 统一保证，不会漏改。
+       */
+      wrap.innerHTML = `<div class="modal glass"><div class="modal-body">${html}</div></div>`;
+      const _modalEl = wrap.firstElementChild;
+      const _btns = _modalEl.querySelector('.modal-btns');
+      if (_btns) _modalEl.appendChild(_btns);   // 移出 .modal-body，成为固定底栏
       document.body.appendChild(wrap);
       requestAnimationFrame(() => wrap.classList.add('on'));
       /* 记下打开前的焦点，关闭时还回去 */

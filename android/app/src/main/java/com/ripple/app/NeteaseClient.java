@@ -585,6 +585,37 @@ final class NeteaseClient {
                 o.put("tv", -1); o.put("lv", -1); o.put("rv", -1); o.put("kv", -1); o.put("_nmclfl", 1);
                 return post("song/lyric", o.toString());
             }
+            /*
+             * 专辑详情 / 歌手详情（1.4.1，歌曲详情面板的数据源）。
+             *
+             * 为什么 song_detail 不够：`v3/song/detail` 返回的 al 对象里只有
+             * id/name/picUrl，**没有** description / publishTime / company
+             * （本机实测逐字段确认）。简介必须另打这两条接口。
+             *
+             * id 会被拼进上游 URL 路径，所以只接受纯数字 —— 与 comments
+             * 同一个理由（以前 comments 不校验，id="1../../logout" 能跳出白名单）。
+             * post() 里还有一道通用的 assertSafePath，两处都做是不依赖单一防线。
+             */
+            case "album_detail": {
+                String aid = p.optString("id").trim();
+                if (!aid.matches("^\\d+$")) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("专辑 id 不合法", "Invalid album id"));
+                    return bad.toString();
+                }
+                return post("v1/album/" + aid, "{}");
+            }
+            case "artist_detail": {
+                String arid = p.optString("id").trim();
+                if (!arid.matches("^\\d+$")) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("歌手 id 不合法", "Invalid artist id"));
+                    return bad.toString();
+                }
+                return post("v1/artist/" + arid, "{}");
+            }
             case "playlist": {
                 JSONObject o = new JSONObject();
                 o.put("id", p.optString("id"));

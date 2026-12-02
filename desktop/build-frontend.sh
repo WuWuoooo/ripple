@@ -160,4 +160,29 @@ sync_toml()
 sync_lock()
 PY
 
+# 4. 产物语法自检（1.4.1 加，起因是一次真实事故）
+#
+# 为什么需要：bridge.js 里有一大段 CSS 是写在**模板字符串**里的
+# （css.textContent = `...`）。我在改写其中一段注释时用了反引号
+# `top:0; height:56px`，模板字符串被提前终止，整个 bridge.js 语法错误。
+# 后果不是「某个样式坏了」，而是**整个适配层一行都不执行** ——
+# 窗口按钮、RippleNative 桥、歌词转发全部消失，界面看起来像「功能没了」。
+#
+# 而当时的构建流程一路绿灯：build-frontend.sh 只做复制和文本替换，
+# 不解析 JS；cargo 编译的只是 Rust；前端 JS 的测试据集里也没有 bridge.js。
+# 最后是靠跑起来截图、肉眼发现右上角按钮不见了才查到的。
+#
+# 这类错误必须由构建自己拦：node --check 是纯语法检查，毫秒级、零依赖。
+# 检查对象是**产物**而不是源文件，因为产物才是真正会被打进包的那份。
+for _js in "$DIST/bridge.js"; do
+  [ -f "$_js" ] || continue
+  if ! node --check "$_js" 2>/tmp/ripple-synerr; then
+    echo "[desktop] ❌ 产物语法错误：$_js" >&2
+    cat /tmp/ripple-synerr >&2
+    echo "[desktop]    常见原因：往模板字符串的注释里写了反引号，把字符串提前终止了" >&2
+    exit 1
+  fi
+done
+echo "[desktop] 产物语法自检通过（bridge.js）"
+
 echo "[desktop] 完成：$(find "$DIST" -type f | wc -l) 个文件"

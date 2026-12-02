@@ -165,6 +165,15 @@
     if (document.documentElement) {
       document.documentElement.classList.toggle('opaque', !!on);
     }
+    /*
+     * 1.4.1：形态变了要重画一次。
+     *
+     * render() 现在会根据 html.opaque 决定文字阴影（不透明窗关掉模糊阴影，
+     * 见 render 里的注释）。若只切换 class 不重画，首次切换后阴影会停留在
+     * 旧形态的值上 —— 表现为「窗口是实底了，字还是糊的」。
+     * 这是纯读类 + 幂等操作，重复调用无副作用。
+     */
+    if (typeof render === 'function') render();
   }
 
   /*
@@ -302,9 +311,32 @@
     el.style.fontSize = (isFinite(size) && size > 0 ? size : 15) + 'px';
     el.style.fontWeight = st.bold ? '600' : '400';
     el.style.opacity = String(Number(st.alpha) || 1);
-    el.style.textShadow = st.shadow
-      ? '0 0 6px rgba(0,0,0,.85),0 1px 2px rgba(0,0,0,.75)'
-      : 'none';
+    /*
+     * 文字描边（1.4.1 调整）。
+     *
+     * 原来的固定值 `0 0 6px` + `0 1px 2px` 在 Windows 上明显发虚，两个成因叠加：
+     *  ① 透明窗口下 DirectWrite 关掉 ClearType、退回灰度抗锯齿，字本来就发毛；
+     *  ② 6px 的高斯模糊阴影比 Android 侧粗得多 —— 那边是
+     *     max(2, sizeSp * 0.28)，15sp ≈ 4.2px。同样一行字，桌面端描边粗约 40%。
+     *
+     * 修法分两层，缺一不可：
+     *  · Rust 侧：Windows 改成优先不透明窗（见 ensure_lyric_window），
+     *    有实底后 ClearType 恢复，这是根治的一半；
+     *  · 这里：阴影半径改成**跟字号成比例**，与 Android 的公式对齐，
+     *    不再写死 6px；并且**不透明窗下直接关掉模糊阴影** —— 窗口底色已是
+     *    纯深色，描边的唯一用途（保证在任意桌面背景上可读）已经不存在，
+     *    留着只会让字更糊。
+     *
+     * 判断「是不是不透明窗」用 html.opaque（由 Rust 的 opaque 字段驱动，
+     * 与铺底用的是同一个信号，不引入第二处状态）。
+     */
+    var opaqueWin = document.documentElement.classList.contains('opaque');
+    var shR = Math.max(2, (isFinite(size) && size > 0 ? size : 15) * 0.28);
+    el.style.textShadow = !st.shadow ? 'none'
+      /* 不透明窗：底色可控，只留一层极淡的投影钩边，不加高斯模糊 */
+      : opaqueWin ? '0 1px 2px rgba(0,0,0,.55)'
+        /* 透明窗：盖在任意桌面背景上，仍需模糊阴影保证可读，但半径跟字号走 */
+        : '0 0 ' + shR.toFixed(1) + 'px rgba(0,0,0,.85),0 1px 2px rgba(0,0,0,.75)';
 
     /*
      * 染色开关。

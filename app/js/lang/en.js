@@ -836,5 +836,38 @@
        正在播放那首的 blob URL 永不回收）。清理后要告诉用户「那一首先留着」。 */
     "正在播放的那首会在切歌后回收":
       "The one currently playing will be freed after you switch tracks",
+
+    /* ===== 1.4.1：歌曲详情面板（专辑 / 歌手简介）=====
+       这一组来自 app.js 的 showTrackDetail / fillAlbum / fillArtist，以及
+       三条后端命令的参数校验（专辑 id / 歌手 id 不合法）。
+       i18n 测试会扫 app/js 下所有中文字面量，漏一条就在英文界面回落中文 ——
+       面板一共十几行文字，缺几条会变成「半英半中」，比整块没翻更难看。 */
+    "专辑 ID": "Album ID",
+    "歌手 ID": "Artist ID",
+    "简介": "About",
+    "本地文件没有在线简介。": "Local files have no online description.",
+    "专辑简介": "About the album",
+    "这首曲目没有带上专辑信息，取不到简介。":
+      "This track carries no album info, so no description can be loaded.",
+    "离线状态下无法获取简介。": "Descriptions aren't available offline.",
+    "这张专辑没有提供简介。": "No description was provided for this album.",
+    "取专辑简介失败：": "Couldn't load the album description: ",
+    "歌手简介": "About the artist",
+    "这首曲目没有带上歌手信息，取不到简介。":
+      "This track carries no artist info, so no description can be loaded.",
+    "这位歌手没有提供简介。": "No description was provided for this artist.",
+    "取歌手简介失败：": "Couldn't load the artist description: ",
+    "专辑 id 不合法": "Invalid album id",
+    "歌手 id 不合法": "Invalid artist id",
+
+    /* ===== 1.4.1：评论分页（加载更多）=====
+       用户报「评论区只显示部分评论，没有加载更多按钮」。
+       措辞刻意与搜索页已有的「已经到底了 · 共 {n} 首」保持同一句式，
+       让两处的结束提示看起来是一套东西。 */
+    "加载更多评论": "Load more comments",
+    "还有 {n} 条": "{n} more",
+    "加载中…": "Loading…",
+    "加载失败，点按钮重试": "Failed to load — tap to retry",
+    "已经到底了 · 共 {n} 条": "That's all · {n} total",
   });
 })(window);

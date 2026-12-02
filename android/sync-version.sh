@@ -340,12 +340,25 @@ fi
 # JSON 读改写），没法统一成一条 sed —— 所以「真正遍历」不是让数组驱动写入，
 # 而是让数组驱动**验收**：
 #
-#   对清单里的每一项断言 ① 文件存在 ② 文件里真的出现了 $VN。
+#   对清单里的每一项断言 ① 文件存在 ② 文件里真的承载了新版本号。
 #
 # 这样做的价值在于「加第 9 个副本」这件事不再是单点：只要忘了写对应的写入分支，
 # 这里就会点名报错，而不是 checker 隔天在 CI 里报一句「检查了却没人同步」。
-# 数组从此有了唯一的消费方，不再是一段没人读的注释性代码。
-echo "[verify] 按 SYNC_TARGETS 逐项验收新版本号"
+#
+# ⚠️ 1.4.1 修的真实缺陷（不是格式调整）：原来这里对每一项都 `grep -qF "$VN"`，
+# 即拿 **versionName（1.4.1）** 去比对**所有**副本。但 app/sw.js 只承载
+# **versionCode**（`const CACHE = 'ripple-141';`），文件里根本没有 versionName。
+#
+# 它此前一直「通过」纯粹是碰巧：sw.js 里有一句历史注释写着「听歌识曲（1.4.0）」，
+# 而当时的 $VN 正好也是 1.4.0 —— 于是 grep 命中注释、断言报绿。
+# 注释是随手写的、会漂移，一旦它不再等于当期版本号（本次即如此），
+# 这个「防漏同步」的护栏就会误报成「你没同步」，把真正的漏项淹掉。
+#
+# 修法：不再自己猜「哪一项该含 versionName」，改为向唯一解析器
+# scripts/version-facts.js 问「这一项按它自己的格式应该是什么值」。
+# 每一项的 field 在 COPIES 里已经声明（sw.js → versionCode，其余 → versionName），
+# 判据从此只有一份，不会再和真实约定对不上。
+echo "[verify] 按 SYNC_TARGETS 逐项验收新版本号（按各副本自己的字段）"
 _missing_sync=0
 for _rel in "${SYNC_TARGETS[@]}"; do
   _abs="$ROOT/$_rel"
@@ -354,16 +367,32 @@ for _rel in "${SYNC_TARGETS[@]}"; do
     _missing_sync=1
     continue
   fi
-  if ! grep -qF -- "$VN" "$_abs"; then
-    echo "❌ SYNC_TARGETS 里的 $_rel 写完后仍不含版本号 $VN" >&2
-    echo "   清单里有它、但没有对应的写入分支 —— 请在上面加一段（或从清单里删掉它）" >&2
+  # 向唯一解析器要「这一项按它自己的字段是否已同步」。
+  #
+  # 为什么不是自己 grep：不同副本承载的字段不同 —— app/sw.js 只有
+  # versionCode（CACHE = 'ripple-<code>'），其余是 versionName。
+  # 这里一刀切地 grep $VN（原写法）会把 sw.js 判错，详见上方注释。
+  # 字段声明在 scripts/version-facts.js 的 COPIES 里，判据只该有那一份。
+  _rc=0
+  node "$ROOT/scripts/version-facts.js" --verify-path "$_rel" >/dev/null 2>&1 || _rc=$?
+  if [ "$_rc" = "2" ]; then
+    echo "❌ SYNC_TARGETS 里的 $_rel 在 scripts/version-facts.js 的 COPIES 里没有登记" >&2
+    echo "   清单与解析器必须同步：只加这里，checker 的 [G] 段也会报「检查了却没人同步」" >&2
+    _missing_sync=1
+  elif [ "$_rc" != "0" ]; then
+    # 让解析器把具体是哪一项、实际值多少打到 stderr（人读的那份）
+    node "$ROOT/scripts/version-facts.js" --verify-path "$_rel" >&2 || true
+    echo "❌ SYNC_TARGETS 里的 $_rel 写完后与真值源不一致（见上一行）" >&2
+    echo "   清单里有它、但没有对应的写入分支（或写入判据已失配）—— 请在上面加一段" >&2
     _missing_sync=1
   fi
 done
 if [ "$_missing_sync" != "0" ]; then
   exit 1
 fi
-echo "      SYNC_TARGETS 的 ${#SYNC_TARGETS[@]} 项都含 $VN"
+# 措辞刻意不写「都含 $VN」：副本承载的字段不同（sw.js 是 versionCode），
+# 说「都含版本号」才是准确的那句话。旧文案会让读日志的人以为 sw.js 里有 1.4.1。
+echo "      SYNC_TARGETS 的 ${#SYNC_TARGETS[@]} 项都已同步到 $VN / $VC"
 
 # ---------- 收尾：用唯一解析器复核一遍 ----------
 #

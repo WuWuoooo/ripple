@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "ripple-desktop"
-version = "1.4.0"
+version = "1.4.1"
 dependencies = [
  "aes",
  "base64 0.22.1",

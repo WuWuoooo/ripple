@@ -957,6 +957,75 @@ fn want_reset_pos(x: &str, y: &str, cur_x: i32, cur_y: i32) -> bool {
 /// 三个平台都能走到，但 Linux 上没有合成器时透明窗口可能创建失败 ——
 /// 那种情况下把 window_ok 置 false 并返回 Err，调用方据此让前端走降级路径
 /// （前端所有 RippleNative 调用点都有 typeof 判空，返回失败不会崩）。
+/// Linux 上「当前会话有合成器吗」。
+///
+/// 为什么需要：透明窗口的 alpha 混合完全依赖合成器（X11 的 `_NET_WM_CM_S0`）。
+/// 没有合成器时，`transparent(true)` 的窗口只能退化成一块不透明黑底 ——
+/// 用户看到的是一块黑板盖在屏幕上，比「难看」严重得多，是**完全不可用**。
+///
+/// 这在真实世界里会发生：只跑窗口管理器不跑 compositor 的老桌面、
+/// 精简版发行版、远程 X、容器里的 Xvfb。本轮实机测试就在 Xvfb 上踩到了。
+///
+/// ===== 为什么不用 gtk::Screen::is_composited()（走过的弯路）=====
+///
+/// 第一版用的是 GDK 的结论，看着最省事（GTK 已经替我们核对过实现细节）。
+/// 但它在真机上**崩溃**：
+///
+///   thread 'tokio-rt-worker' panicked at gtk-0.18.2/src/rt.rs:122:
+///   Attempted to initialize GTK from two different threads.
+///
+/// 原因是这个函数由 tauri 的 worker 线程调用，而 GTK 初始化必须发生在
+/// 主线程 —— `gtk::init()` 虽然是幂等的，但「在错误线程上调用」它会直接 panic
+/// （GTK 的硬性约束，不是能绕过去的实现细节）。要把这个调用挪回主线程
+/// 就得再加一层线程调度，为了一个探测值不值得。
+///
+/// 所以改成直接读 X11 根窗口的 `_NET_WM_CM_S0` 属性 —— 这**正是**合成器
+/// 自己声明的「我接管了 0 号屏幕的合成」标记，是 EWMH 标准，
+/// 所有主流合成器（picom/mutter/kwin/xfwm4/compiz）都会设置它。
+/// 纯属性读取，不初始化任何工具包，因此**线程无关**，在 worker 线程里也安全。
+///
+/// 退出码语义陷阱（本轮实测踩到的）：
+///
+/// ⚠️ `xprop -root <prop>` 在属性**不存在**时**仍然以 0 退出**！
+/// 手工验证：查一个不存在的属性，输出 `_NET_WM_CM_S0:  not found.`，退出码 0。
+/// 所以第一版写的 `status.success()` 恒为 true —— 探测永远认为「有合成器」，
+/// 降级逻辑一次都不会触发（本机没有合成器，歌词窗仍是黑板，就是这个原因）。
+///
+/// 正确判据只能看**输出内容**：属性存在时输出形如
+/// `_NET_WM_CM_S0(CARDINAL) = 1`；不存在时输出 `<名字>:  not found.`。
+/// 所以这里捕获 stdout，判它不含 "not found" 且非空。
+#[cfg(target_os = "linux")]
+fn linux_has_compositor() -> bool {
+    /*
+     * 用 `xprop -root _NET_WM_CM_S0` 探测。
+     *
+     * 为什么调外部命令而不是直接链 x11 库：
+     *   · x11-dl 是**动态加载**库，异常路径（库缺失、DISPLAY 无效）会 panic；
+     *   · 真正的属性读取要自己写 XGetWindowProperty + 原子查找，几十行 unsafe，
+     *     只为一个布尔值不划算 —— 而且这部分逻辑没法被现有测试覆盖。
+     * xprop 是 x11-utils 的标配，桌面 Linux 几乎必有；缺了就当「没有合成器」，
+     * 然后走不透明窗 —— 这个降级方向是安全的（最坏结果只是少了透明观感）。
+     *
+     * 用 output() 而不是 status()：必须拿到 stdout 才能分辨
+     * 「属性存在」与「not found」（原因见上面的注释）。
+     */
+    let out = std::process::Command::new("xprop")
+        .args(["-root", "_NET_WM_CM_S0"])
+        .stderr(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(o) => {
+            /* 非 UTF-8 时 lossy 转换即可：我们只关心里面有没有 ASCII 的 "not found" */
+            let text = String::from_utf8_lossy(&o.stdout).to_ascii_lowercase();
+            let trimmed = text.trim();
+            /* 空输出 = 命令没给结果（异常），按「没有合成器」处理，走安全降级 */
+            !trimmed.is_empty() && !trimmed.contains("not found")
+        }
+        /* xprop 不存在 / 跑不起来 → 当作没有合成器，降级为不透明窗 */
+        Err(_) => false,
+    }
+}
+
 fn ensure_lyric_window(app: &tauri::AppHandle, st: &LyricState) -> Result<bool, String> {
     if app.get_webview_window(LYRIC_WINDOW).is_some() {
         /* 窗口已存在：沿用它在 state 里记录的形态，不要凭猜测重算 */
@@ -973,30 +1042,107 @@ fn ensure_lyric_window(app: &tauri::AppHandle, st: &LyricState) -> Result<bool, 
      * 用户看到的只有「点了开关没反应」。
      *
      * 现在分两步走：**透明窗失败就退一步，用不透明窗再建一次**。
-     *   · 透明成功 → 跟以前一样，文字直接浮在桌面上（最好看）
-     *   · 透明失败 → 退成带深色底的不透明窗（难看一点，但**能用**），
-     *     并让 lyric.html 知道要自己去铺底（见 fallback 参数）
      * 只有两步都失败才算真失败，那时才写日志 + 弹 toast。
      *
-     * 为什么值得这样退让：歌词窗的核心价值是「在别的程序前面显示歌词」，
-     * 透明只是观感。为了观感让整个功能不可用，是本末倒置。
+     * ===== 1.4.1：Windows 上把顺序反过来（用户实测「能开了，但很糊」）=====
+     *
+     * 起因：1.3.9 之后用户在 Win11 精简版上终于能打开歌词窗了，但**字发虚**，
+     * 而手机端没有这个问题。根因不在 CSS，在窗口合成方式：
+     *
+     *   · 透明窗口（WS_EX_LAYERED / DWM 合成）下，DirectWrite **关闭 ClearType**，
+     *     退回灰度抗锯齿 —— ClearType 需要知道最终背景色才能做次像素渲染，
+     *     而透明窗口没有确定的背景，只能放弃。表现为整行字发灰、发毛。
+     *     这是 WebView2/WPF 透明窗口的已知行为，不是本项目独有的 bug。
+     *   · 我们那份文字描边更是雪上加霜：桌面端固定 6px 模糊阴影，
+     *     而 Android 侧是按字号算的 max(2, sizeSp*0.28)（15sp ≈ 4.2px）。
+     *     同样一行字，桌面端的阴影比手机粗约 40%，再叠上灰度抗锯齿 => 糊。
+     *
+     * 所以 Windows 上改成**优先不透明**：窗口有实底，ClearType 恢复，
+     * 字立刻变清晰；代价是失去「文字浮在桌面上」的观感，换来可读性。
+     * 这个取舍跟 1.3.9 那句「为了观感让功能不可用是本末倒置」是同一条原则 ——
+     * 只是这次不可用的不是功能，是**看清字**这个最基本的要求。
+     *
+     * Linux 保持原顺序（透明优先）：X11 合成没有这个 ClearType 问题，
+     * 用户实测 Linux 端一直正常。
+     *
+     * ===== 1.4.1：Linux 上「没有合成器」也要先降级（本轮实机测试抓到的）=====
+     *
+     * 本机在 Xvfb（没有 compositor）上跑桌面端时，歌词窗是一块**黑色方块**。
+     * 这不是产品 bug，是环境差异，但值得处理：透明窗口的 alpha 混合
+     * **完全依赖合成器**（X11 的 _NET_WM_CM_S0）。没有合成器时，
+     * 窗口只能退化成不透明黑底 —— 用户看到的就是那块黑。
+     *
+     * 现实里确实存在这种环境：精简版发行版、只跑窗口管理器不跑合成器的
+     * 老式桌面、远程 X、容器里的 Xvfb。对这些用户，透明窗不但不好看，
+     * 而是**完全不可用**（一块黑板盖在屏幕上）。
+     *
+     * 所以 Linux 上加一次探测：拿不到合成器就直接走不透明窗。
+     * 判据见 linux_has_compositor()（X11 的 _NET_WM_CM_S0）。
      */
-    match build_lyric_window(app, st, true) {
-        Ok(()) => Ok(false), // 透明成功 = 非降级
+    #[cfg(target_os = "windows")]
+    let prefer_opaque = true;
+    #[cfg(target_os = "linux")]
+    let prefer_opaque = !linux_has_compositor();
+
+    /*
+     * 把探测结果写进日志。
+     *
+     * 为什么必须留这一行：这个探测的**输入来自外部环境**（有没有合成器），
+     * 而我们无法在 CI 或本机稳定复现用户的桌面形态。没有日志的话，
+     * 「用户说歌词窗是黑块」时我们只能猜；有这一行就能立刻看出
+     * 走的是透明还是实底、以及探测判成了什么。
+     *
+     * 本轮就吃过这个亏：第一版判据写错（用了 status.success()，而 xprop
+     * 在属性不存在时也以 0 退出），探测恒为 true、降级从不触发，
+     * 但日志里没有任何痕迹，只能靠反复改代码去试。
+     */
+    log_line_at(
+        app,
+        &format!(
+            "[LYRIC] 窗口形态决策：prefer_opaque={prefer_opaque}（平台 {}）",
+            std::env::consts::OS
+        ),
+    );
+
+    let (first_transparent, second_transparent) = if prefer_opaque {
+        (false, true)
+    } else {
+        (true, false)
+    };
+
+    match build_lyric_window(app, st, first_transparent) {
+        Ok(()) => Ok(!first_transparent),
         Err(first_err) => {
+            let first_kind = if first_transparent {
+                "透明"
+            } else {
+                "不透明"
+            };
+            let second_kind = if second_transparent {
+                "透明"
+            } else {
+                "不透明"
+            };
             log_line_at(
                 app,
                 &format!(
-                    "[LYRIC] 透明歌词窗创建失败，降级为不透明窗重试：{first_err}（平台 {}）",
+                    "[LYRIC] {first_kind}歌词窗创建失败，改用{second_kind}窗重试：{first_err}（平台 {}）",
                     std::env::consts::OS
                 ),
             );
-            match build_lyric_window(app, st, false) {
+            match build_lyric_window(app, st, second_transparent) {
                 Ok(()) => {
-                    log_line_at(
-                        app,
-                        "[LYRIC] 已降级为不透明窗（功能可用，仅少了桌面透明观感）",
-                    );
+                    if second_transparent {
+                        log_line_at(
+                            app,
+                            "[LYRIC] 已降级为透明窗（观感更好，但 Windows 上文字可能发虚）",
+                        );
+                    } else {
+                        log_line_at(
+                            app,
+                            "[LYRIC] 已降级为不透明窗（功能可用，仅少了桌面透明观感）",
+                        );
+                    }
                     /*
                      * 返回「是不是降级形态」而不是在这里改 state：
                      * 本函数拿不到 State（它只收 AppHandle），
@@ -1004,7 +1150,7 @@ fn ensure_lyric_window(app: &tauri::AppHandle, st: &LyricState) -> Result<bool, 
                      * 由调用方（lyric_overlay_show）把它写进 LyricState，
                      * 再随 payload 传给页面。
                      */
-                    Ok(true)
+                    Ok(!second_transparent)
                 }
                 Err(second_err) => Err(i18n::tf(
                     "透明窗与不透明窗都创建失败：{a} / {b}",

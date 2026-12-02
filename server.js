@@ -1015,6 +1015,25 @@ async function ncmCall(cmd, p = {}) {
       });
     case 'lyric':
       return ncmPost('song/lyric', { id: p.id, tv: -1, lv: -1, rv: -1, kv: -1, _nmclfl: 1 });
+    /*
+     * 专辑详情 / 歌手详情（1.4.1，歌曲详情面板的数据源）。
+     *
+     * `v3/song/detail` 返回的 al 对象里只有 id/name/picUrl，**没有**
+     * description / publishTime / company —— 简介必须另打这两条接口。
+     *
+     * id 会被拼进上游 URL 路径，只允许纯数字。与 comments 同一理由：
+     * 不校验的话 `x/../../../../user/level` 能靠 URL 归一化跳出白名单。
+     */
+    case 'album_detail': {
+      const aid = String(p.id == null ? '' : p.id).trim();
+      if (!/^\d+$/.test(aid)) throw badRequest('album_detail: id 必须是数字');
+      return ncmPost('v1/album/' + aid, {});
+    }
+    case 'artist_detail': {
+      const arid = String(p.id == null ? '' : p.id).trim();
+      if (!/^\d+$/.test(arid)) throw badRequest('artist_detail: id 必须是数字');
+      return ncmPost('v1/artist/' + arid, {});
+    }
     case 'playlist':
       /* E-16：与 NeteaseClient.java:194-204 一致，只要 300 首（以前是 100000） */
       return ncmPost('v6/playlist/detail', { id: p.id, n: 300, s: 8 });

@@ -554,13 +554,34 @@
     const css = document.createElement('style');
     css.textContent = `
       /*
-       * 容器：零高度、不参与页面布局，只负责把按钮摆到右上角。
+       * 容器：不参与页面布局，只负责把按钮摆到右上角。
        * pointer-events:none 让容器本身不挡内容，按钮再单独收回点击事件。
+       *
+       * ===== 1.4.1：垂直基准改成与页面顶栏同一个来源（用户报「没对齐」）=====
+       *
+       * 旧写法是 top:0 + 固定 height:56 + align-items:center ——
+       * 把按钮摆在「一块固定 56px 高、从窗口顶开始」的容器中线上，
+       * 也就是距顶 28px。而页面里的顶栏按钮是这样定位的：
+       *   顶栏 padding-top = var(--safe-t)（桌面端 18px），按钮 34~36px 高
+       *   → 其垂直中线在 safe-t + 约 18 ≈ 35~36px 处
+       * 两套元素**各自算各的**，必然错开。实测屏幕上是 11.8px
+       * （截图逐像素量出来的，不是估的）。
+       *
+       * 为什么不能「把 56 改成 72」了事：--safe-t 是变量，手机/桌面/横屏
+       * 各不同，写死一个数必然在某个形态下又错开。所以这里改成
+       * **直接消费页面侧同一个变量**：top 用 var(--safe-t)、高度用按钮高。
+       * 两边都从 --safe-t 出发，改一处两边一起动，不可能再分叉。
+       *
+       * 兜底：变量没定义时 --safe-t 回落 0（与旧 :root 默认一致），
+       * 高度回落 36px（与按钮设计尺寸一致），不会更糟。
        */
       #tauri-winbtns{
-        position:fixed;top:0;right:${TB_EDGE}px;z-index:99999;
+        position:fixed;
+        top:var(--safe-t, 0px);
+        right:${TB_EDGE}px;
+        z-index:99999;
         display:flex;align-items:center;gap:${TB_GAP}px;
-        height:56px;              /* 与页面顶栏同一视觉中线，但不吃布局 */
+        height:${TB_BTN}px;       /* 与页面顶栏按钮同高，中线自然重合 */
         pointer-events:none;
         -webkit-app-region:no-drag;  /* 万一将来开 Tauri 原生 drag region，别把按钮算进去 */
       }
@@ -662,6 +683,62 @@
     // 页面切换（JS 重绘顶栏）后再补一次，避免拖动区丢失
     setTimeout(setDragRegion, 1200);
     setTimeout(setDragRegion, 3000);
+
+    /*
+     * ===== 对齐页面顶栏按钮（1.4.1）=====
+     *
+     * 用户报「播放页右上角那三个点与窗口的最小化/最大化/关闭没对齐」。
+     *
+     * 上面 CSS 里已经把容器的 top 从写死的 0 改成 var(--safe-t)，
+     * 但那只解决「用同一个起点」，**不能保证中线重合** —— 因为：
+     *   · 页面按钮有 margin / line-height / 父容器 padding 等一堆因素参与；
+     *   · 播放页的 .np-top 与首页的 .topbar 结构不同、高度也不同。
+     * 纯靠 CSS 推是推不准的（实测改完还差 7px，换算到逻辑像素约 10px）。
+     *
+     * 所以改成**直接量**：取当前可见的那个顶栏按钮，用
+     * getBoundingClientRect() 拿到它在视口里的实际中线，再把窗口按钮容器
+     * 的 top 设成「中线 - 容器高/2」。量出来的值永远是对的，
+     * 与 CSS 怎么改无关。
+     *
+     * 什么时候量：注入时量一次（首页），以及每次切到/切离播放页时重量
+     * （播放页的顶栏与首页不同）。用 rAF 等一帧，确保布局已经稳定。
+     */
+    const alignTitlebar = () => {
+      /*
+       * 取「当前真正可见的那套顶栏里的右侧圆按钮」作为基准。
+       * 优先级：#npMore（播放页打开时它才是可见的那个）→ .topbar .tb-btn。
+       * 用 offsetParent 判断可见性：播放页收起时 .np 是 visibility:hidden，
+       * 其内部元素的 offsetParent 为 null，正好可以用来排除。
+       */
+      const cands = [document.getElementById('npMore'),
+        document.querySelector('.topbar .tb-btn:last-of-type'),
+        document.querySelector('.topbar .tb-btn')];
+      let ref = null;
+      for (const el of cands) {
+        if (!el) continue;
+        const r = el.getBoundingClientRect();
+        /* 有尺寸、且在视口内，才算「真的可见」 */
+        if (r.width > 0 && r.height > 0 && r.bottom > 0) { ref = r; break; }
+      }
+      if (!ref) return;
+      const mid = ref.top + ref.height / 2;       // 目标中线（视口坐标）
+      const h = box.offsetHeight || TB_BTN;        // 容器实际高度
+      box.style.top = Math.max(0, Math.round(mid - h / 2)) + 'px';
+    };
+    /* rAF 再嵌套一层：等样式/布局都落地，避免量到过渡中的值 */
+    const scheduleAlign = () => requestAnimationFrame(() => requestAnimationFrame(alignTitlebar));
+    scheduleAlign();
+    /*
+     * 页面切换 / 窗口尺寸变化都要重量。
+     * 监听 clicks 太吵，这里只挂两个真正会改变顶栏形态的时机：
+     * resize（窗口缩放会改 --safe-t 等）与播放页开关（点 npClose/npMore 链路）。
+     * 再加一个低频兜底，因为页面内部切换（如进设置页）不触发上面两个。
+     */
+    g.addEventListener('resize', scheduleAlign);
+    document.addEventListener('visibilitychange', scheduleAlign);
+    /* 轻量轮询：顶栏在页面间切换时会重建，事件式监听抓不全；
+       800ms 一次、只做一次 getBoundingClientRect + 一次赋值，开销可忽略 */
+    setInterval(scheduleAlign, 800);
   }
 
   if (document.readyState === 'loading') {

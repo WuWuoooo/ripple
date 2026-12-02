@@ -38,15 +38,92 @@
   padding:24px;background:rgba(0,0,0,.42);
   -webkit-backdrop-filter:blur(6px);backdrop-filter:blur(6px);opacity:0;transition:opacity .24s var(--ease)}
 .modal-wrap.on{opacity:1}
-.modal{width:100%;max-width:340px;border-radius:22px;padding:22px;transform:translateY(10px) scale(.97);
+/*
+ * 弹窗 = 一块液态玻璃，内部纵向分成「滚动内容区 + 固定按钮条」。
+ *
+ * ⚠️ padding 从 .modal 移到了 .modal-body。
+ * 为什么：滚动容器必须是不含 padding 的那一层，否则 padding 会跟着内容一起滚
+ * （上边距跑到内容里、下边距把按钮条推开）。所以外层只管尺寸和圆角，
+ * 内边距交给里面的滚动区。
+ *
+ * overflow:hidden 而不是 auto：滚动交给 .modal-body，外层只负责
+ * 把超出的圆角裁掉（否则滚动时内容会盖住圆角）。
+ */
+.modal{width:100%;max-width:340px;border-radius:22px;padding:0;transform:translateY(10px) scale(.97);
+  /*
+   * 1.4.1：给弹窗一个高度上限。
+   *
+   * 以前所有弹窗都是几行短字段，高度天然不会超屏，所以没有上限。
+   * 歌曲详情加入简介后内容变成可变长的大段文本，实测能到 700 字 ——
+   * 不设上限时弹窗会顶出屏幕上下边，底部的「知道了」按钮点不到。
+   *
+   * .modal-wrap 已经有 padding:24px，所以这里的 100% 是「减去那圈留白」之后
+   * 的可用高度，再乘 .85 留出上下呼吸，比写死 100vh 稳妥（不同机型安全区不同）。
+   */
+  max-height:85%;
+  display:flex;
+  flex-direction:column;
+  overflow:hidden;
   transition:transform var(--dur) var(--ease)}
+/*
+ * 可滚动的内容区。
+ *
+ * min-height:0 是必须的：flex 子项默认 min-height:auto，
+ * 内容再长也不会收缩，overflow 就永远不触发 —— 弹窗会被内容撑破。
+ */
+.modal-body{flex:1 1 auto;min-height:0;overflow-y:auto;
+  -webkit-overflow-scrolling:touch;overscroll-behavior:contain;
+  padding:22px 22px 18px}
 .modal-wrap.on .modal{transform:none}
 .modal h3{font-family:var(--display);font-size:17px;margin:0 0 8px;font-weight:640}
 .modal p{font-size:12px;line-height:1.7;color:var(--text2);margin:0 0 16px}
 .modal-input{width:100%;height:42px;border-radius:12px;background:var(--panel2);
   border:1px solid var(--line2);padding:0 12px;font-size:12px;outline:none;margin-bottom:16px}
 .modal-input:focus{border-color:var(--accent)}
-.modal-btns{display:flex;gap:10px;justify-content:flex-end}
+/*
+ * 弹窗底部按钮条 —— 它是弹窗玻璃的**一部分**，不是另一块材质。
+ *
+ * 三轮才修对，把走过的弯路记下来，免得再回头：
+ *
+ * ① 最早是 `background:color-mix(in srgb,var(--bg) 90%,...)`。
+ *    --bg 是应用的**不透明实色**（浅色 #F1EEEA / 深色 #07070b），
+ *    等于在毛玻璃上贴一条纯色胶带。用户报「这个按钮下面没有主题覆盖」。
+ *
+ * ② 改成 `var(--panel2)` + `backdrop-filter:blur(14px)`。看着"玻璃"了，
+ *    实机截图仍然是**一条明显发白的实心带**（用户这次发的图就是它）。
+ *    原因是这层底色的本质：--panel2 浅色是 42% 白，而它叠在已经
+ *    半透明的 .glass 之上 —— 两层半透明相乘，透出来的壁纸被压掉一大半，
+ *    于是永远比主体亮一截。加 backdrop-filter 也救不回来：
+ *    .modal 自己就有 backdrop-filter，子元素的 backdrop 采样的是
+ *    父级之下的画面，再叠一层只会更糊、更白，不会更透。
+ *
+ * ③ 真正的病根是**结构**：把按钮条做成一块"浮在玻璃上的条"，
+ *    它就必须自己有背景色，有背景色就必然和玻璃分层。
+ *    所以现在改结构 —— 见下面 .modal / .modal-body：
+ *    弹窗变成纵向 flex，内容区滚动、按钮条是**不滚动的普通子元素**，
+ *    两者共用一个 .glass 背景，按钮条自己**不带任何背景**。
+ *
+ * 效果：滚动到最底时，按钮条底色就是弹窗玻璃本身的颜色，
+ * 和主体完全连续，液态玻璃的高光/折射也是同一层渲染的。
+ *
+ * 只剩一条顶部分隔线，用来区分"内容区结束"；用 --line 而不是实色，
+ * 浅深两套主题都自洽。
+ *
+ * 为什么不再需要 sticky：sticky 是给"按钮条跟着内容一起滚动"兜底的。
+ * 现在按钮条在滚动容器**外面**，天然不参与滚动，永远贴底 —— 不需要 sticky，
+ * 也就不需要靠不透明背景去遮住从下面滚过的文字（那正是发白的来源）。
+ */
+.modal-btns{display:flex;gap:10px;justify-content:flex-end;
+  flex:none;
+  /*
+   * padding 左右 22px 与 .modal-body 对齐，按钮和正文左边缘齐平；
+   * margin 全 0 —— 它现在是 flex 布局里的最后一项，不是浮在内容上的条，
+   * 不需要再用负 margin 去"抵消父级 padding"（padding 已经搬进 .modal-body 了）。
+   */
+  margin:0;padding:14px 22px;
+  background:transparent;
+  border-top:1px solid var(--line);
+  border-bottom-left-radius:22px;border-bottom-right-radius:22px}
 .modal-btns .btn{height:38px;padding:0 18px;font-size:12px}
 
 /* 紧凑密度 */
@@ -123,14 +200,121 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
 .drow b{width:62px;flex:none;color:var(--text3);font-weight:500}
 .drow span{flex:1;min-width:0;word-break:break-all}
 
+/*
+ * 歌曲详情（1.4.1 重写）：封面 + 标题 + 专辑/歌手简介。
+ *
+ * 为什么会有一个独立的样式组：原来的面板只有 .detail-list 那几行短字段，
+ * 弹窗高度很稳。加了简介之后内容是**可变长的大段文本**（实测 400~700 字），
+ * 直接塞进 .modal 会把弹窗撑到超出屏幕 —— 而 .modal 是定宽的居中框，
+ * 超出去就是「按钮点不到、文字被裁」。
+ *
+ * 所以这里给弹窗一个上限：头部与按钮固定，简介区自己滚动。
+ * 不写成 max-height:100vh 是因为要减去按钮与标题占的高度。
+ */
+.td-head{display:flex;gap:12px;align-items:center;margin:2px 0 12px}
+.td-cover{width:60px;height:60px;border-radius:12px;object-fit:cover;flex:none;
+  background:var(--panel2)}
+.td-meta{display:flex;flex-direction:column;gap:3px;min-width:0}
+.td-title{font-size:14.5px;line-height:1.35;word-break:break-word}
+.td-sub{font-size:11.5px;color:var(--text2);word-break:break-word}
+.td-muted{font-size:10.5px;color:var(--text3)}
+
+/* 专辑行：名字 + 发行日期/唱片公司。不用大字重，避免和上方歌名抢视线 */
+.td-album{display:flex;flex-direction:column;gap:2px;padding:9px 0;
+  border-top:1px solid var(--line);font-size:11.5px}
+.td-album b{font-weight:500;color:var(--text2)}
+.td-album span{font-size:10.5px;color:var(--text3)}
+.td-album span:empty{display:none}
+
+/*
+ * 技术信息默认折叠。
+ *
+ * 这四项（歌曲 ID / 专辑 ID / 歌手 ID / 最高码率）是排查问题时才需要的，
+ * 常驻展开会占掉七八行高度，把真正的正文（简介）挤到滚动区外面 ——
+ * 实机截图里那一坨「歌曲 ID …」正是最占地方又最没人看的部分。
+ * 用原生 <details> 而不是自己写折叠：零 JS、键盘可达、读屏天然支持。
+ */
+.td-raw{margin:2px 0 10px;border-top:1px solid var(--line);padding-top:8px}
+.td-raw>summary{font-size:10.5px;color:var(--text3);cursor:pointer;
+  list-style:none;-webkit-user-select:none;user-select:none}
+.td-raw>summary::-webkit-details-marker{display:none}
+/* 折叠态给一个小三角提示，否则用户不知道能点 */
+.td-raw>summary::before{content:"▸ ";display:inline-block;transition:transform .16s var(--ease)}
+.td-raw[open]>summary::before{content:"▾ "}
+.td-raw .detail-list{margin:6px 0 0}
+
+/* 简介区：自己滚动，最多占弹窗高度的一半，把按钮留在屏幕内 */
+.td-sec{padding:10px 0;border-top:1px solid var(--line)}
+.td-h{font-size:10px;letter-spacing:.1em;color:var(--text3);margin-bottom:6px;
+  text-transform:uppercase}
+.td-p{margin:0;font-size:11.5px;line-height:1.75;color:var(--text2);
+  /* 长简介限高滚动：允许用户在弹窗内读完，而不是撑爆或截断 */
+  max-height:30vh;overflow-y:auto;
+  /* 上游简介里有换行（\n），保留它们 —— 网易云的专辑简介靠空行分段 */
+  white-space:pre-wrap;
+  /* 长英文单词/URL 不撑破容器 */
+  word-break:break-word;
+  -webkit-overflow-scrolling:touch}
+.td-p:empty{display:none}
+
 /* 评论弹窗 */
 /* 评论已经改成底部 sheet 方案（内容挂在 #cmtBody 上），
    所以这里不再需要 .cmt-wrap 那套弹窗样式。 */
-.cmt-hd{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--text3);
-  padding:10px 0 6px;position:sticky;top:0;background:color-mix(in srgb,var(--bg) 82%,transparent);
-  -webkit-backdrop-filter:blur(10px);backdrop-filter:blur(10px);z-index:1}
 /*
- * 评论骨架屏：用一个横扫的高光渐变表示「在加载」。
+ * 分节标题（「精彩评论 · N」/「最新评论 · N」）—— 玻璃本体的一部分，不是独立条。
+ *
+ * 用户报了三轮，这一处和弹窗底部按钮条是**同一个病**，但修法不同：
+ *
+ * ① 最早 `background:color-mix(in srgb,var(--bg) 82%,transparent)`。
+ *    --bg 是应用背景的实色（浅色 #F1EEEA），铺在毛玻璃 sheet 上就是一条白横条，
+ *    用户描述成「没有被主题覆盖」。
+ * ② 上一版改成 `var(--panel2)` + `backdrop-filter`。**真机仍然发白** ——
+ *    用户这次附了截图，两条标题依旧是实心白带。
+ *    原因同 .modal-btns：--panel2 是 42% 白，叠在已经半透明的 sheet 玻璃上，
+ *    两层半透明相乘、透光率被压掉一大半，永远比周围亮一截。
+ *    而 backdrop-filter 在这里**根本不生效** —— 祖先 .np-sheet 自己就有
+ *    backdrop-filter，它形成了 backdrop root，子元素采不到 sheet 之下的画面。
+ *    实测：只加模糊、不加背景，像素输出与完全透明**完全一致**（md5 相同），
+ *    所以"靠模糊遮字"这条路在这个嵌套层级上是行不通的。
+ * ③ 现在：背景 `transparent` + 不再吸顶（position:static）。
+ *
+ * **为什么必须一起去掉 sticky**（这是本轮的关键取舍，不是顺手改的）：
+ * 吸顶的元素必须遮住从它下面滚过的内容，要么靠不透明底色（就是白条的来源），
+ * 要么靠模糊（上面已证明在嵌套 backdrop root 里无效）。
+ * 只把底色去掉、保留 sticky 会得到最糟的结果 —— 滚动时两行字直接叠在一起。
+ * 实测截图确认过这个形态。而标题跟着列表滚走，就既不需要遮、也不会重叠。
+ *
+ * 代价：滚动时顶部不再一直显示"当前在哪个分组"。
+ * 但这两个标题只是分组标签（热评/最新），不是导航控件，
+ * 滚动中丢失它不影响使用；换来的是一整块连续玻璃，与用户诉求一致。
+ *
+ * 分隔线保留一条 --line：它是结构信息（热评区结束），不是材质。
+ */
+.cmt-hd{font-size:10px;letter-spacing:.14em;text-transform:uppercase;color:var(--text3);
+  padding:10px 0 6px;
+  background:transparent;
+  border-bottom:1px solid var(--line)}
+
+/*
+ * 「加载更多评论」那一行（1.4.1）。
+ *
+ * 用户报「评论区只显示部分评论，没有加载更多按钮」——
+ * 后端一直支持 offset 翻页，缺的就是这个入口。
+ *
+ * 样式要点：
+ *   · 居中 + 上下留白，明确是列表的「结尾区」而不是又一条评论；
+ *   · 「还剩 N 条」用弱一级的字号与颜色，它是提示不是主操作；
+ *   · .done（到底了）不显示按钮，只留一句收尾 ——
+ *     留一个点了没反应的按钮比没有更糟。
+ */
+.cmt-more{display:flex;flex-direction:column;align-items:center;gap:6px;padding:16px 0 10px}
+.cmt-more .btn{height:36px;padding:0 20px;font-size:12px;
+  background:var(--panel);border:1px solid var(--line2);color:var(--text)}
+.cmt-more .btn:disabled{opacity:.55}
+/* 「已经到底了」：纯文字提示，不需要按钮外观 */
+.cmt-more.done{font-size:10.5px;color:var(--text3);padding:18px 0 12px;text-align:center}
+.cmt-more-hint{font-size:10px;color:var(--text3)}
+/* 评论骨架屏：用一个横扫的高光渐变表示「在加载」。
  * 纯 CSS 动画，不用图片，暗色/浅色主题都自适应。
  */
 .sk-wrap{padding-top:6px}

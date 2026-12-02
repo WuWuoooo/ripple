@@ -479,6 +479,19 @@
         title: s.name || '未知曲目',
         artist: ar.map((a) => a.name).filter(Boolean).join(' / ') || '未知艺人',
         album: al.name || '',
+        /*
+         * 1.4.1：把专辑 id 与歌手 id 留在曲目对象上，供「歌曲详情」面板取简介。
+         *
+         * 以前不留这两个 id，于是详情面板只能显示歌名/歌手/专辑/时长 ——
+         * 拿不到简介不是「没做 UI」，而是**链路上根本没带 id**，
+         * 面板即使想查也无从查起。留着它们不影响任何既有逻辑（纯新增字段），
+         * 而且 mapSong 是 30 处调用点共用的映射器，一次补齐就处处可用。
+         *
+         * al.id / a.id 缺失时留 0，让上层用 falsy 判断「取不到简介」，
+         * 而不是拿 undefined 去拼请求（那会打出 .../album/undefined 这种脏请求）。
+         */
+        albumId: typeof al.id === 'number' ? al.id : 0,
+        artistIds: ar.map((a) => a.id).filter((x) => typeof x === 'number'),
         duration: Math.round(dt / 1000),
         cover: cover(al.picUrl || '', 500),
         format: maxBr >= 999000 ? 'Hi-Res' : maxBr >= 320000 ? 'MP3' : 'AAC',
@@ -547,6 +560,58 @@
       if (!ids || !ids.length) return [];
       const r = await this.call('song_detail', { ids: ids.join(',') });
       return this.mapSongs(r.songs);
+    },
+
+    /**
+     * 专辑详情（1.4.1）。目前只为「歌曲详情」面板取简介与发行信息。
+     *
+     * 为什么单独一条命令、而不是塞进 song_detail：`v3/song/detail` 返回的
+     * al 对象只有 id/name/picUrl，**没有** description/briefDesc/publishTime/company
+     * （本机实测确认，见 CHANGELOG 1.4.1 的取证段）。简介必须另打 `v1/album/<id>`。
+     * 混进 song_detail 会让「只要歌名列表」的路径（歌单、搜索结果、队列）
+     * 平白多打一遍专辑接口 —— 那是几十上百次多余请求。
+     *
+     * 未登录可读（实测），所以不需要登录态。
+     */
+    async albumDetail(id) {
+      const raw = String(id == null ? '' : id).trim();
+      /* 与后端同一强度：id 会拼进上游 URL 路径，只接受纯数字（防路径穿越） */
+      if (!/^\d+$/.test(raw)) throw new Error('专辑 id 不合法');
+      const r = await this.call('album_detail', { id: raw });
+      const a = (r && r.album) || {};
+      return {
+        id: a.id || Number(raw),
+        title: a.name || '',
+        cover: cover(a.picUrl || '', 640),
+        /* 上游给的是毫秒时间戳；0/undefined 表示没有，交给上层决定不显示 */
+        publishTime: typeof a.publishTime === 'number' ? a.publishTime : 0,
+        company: a.company || '',
+        description: (a.description || '').trim(),
+        artists: (a.artists || []).map((x) => ({ id: x.id, name: x.name })).filter((x) => x.name),
+      };
+    },
+
+    /**
+     * 歌手详情（1.4.1）。只为「歌曲详情」面板取艺人简介。
+     *
+     * 上游有 briefDesc（短简介）与 introduction（分段简介数组），实测 briefDesc
+     * 就够用（704 字的中文简介），所以不取 introduction —— 后者体积大且排版
+     * 是「段落数组」，塞进手机上的详情面板反而难读。
+     * 未登录可读（实测）。
+     */
+    async artistDetail(id) {
+      const raw = String(id == null ? '' : id).trim();
+      if (!/^\d+$/.test(raw)) throw new Error('歌手 id 不合法');
+      const r = await this.call('artist_detail', { id: raw });
+      const a = (r && r.artist) || {};
+      return {
+        id: a.id || Number(raw),
+        name: a.name || '',
+        cover: cover(a.picUrl || a.avatar || a.cover || '', 300),
+        briefDesc: (a.briefDesc || '').trim(),
+        albumSize: a.albumSize || 0,
+        musicSize: a.musicSize || 0,
+      };
     },
 
     /** 取播放地址；取不到就抛错（会员/版权限制时明确告知，不做绕过） */
