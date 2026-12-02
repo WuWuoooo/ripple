@@ -429,7 +429,23 @@ jobs:
           # 先收工作区根上的便携包（bundle job 用 $GITHUB_WORKSPACE 生成）
           cp -v dist/Ripple-*.tar.gz dist/Ripple-*.zip release/ 2>/dev/null || true
           # 再递归捞 bundle 目录里的真正安装包（deb / AppImage / nsis）
-          find dist -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' \) \
+          #
+          # ⚠️ 1.4.1 修的：这里必须排除 bundle/appimage/tools/。
+          #
+          # Tauri 打 AppImage 时会自己下载 linuxdeploy 与它的插件，放在
+          #   bundle/appimage/tools/linuxdeploy-<sha>-x86_64.AppImage
+          #   bundle/appimage/tools/linuxdeploy-plugin-appimage.AppImage
+          # 而下面那条 find 是按扩展名递归匹配的，tools/ 里的这两个**构建工具**
+          # 也被当成产物收进 release/，最后随 `files: release/*` 一起挂上了公开 Release。
+          # 实测后果：v1.4.1 的 Release 出现 8 个资产，多出 19MB + 16MB 两个工具，
+          # 用户会以为那是能装的东西（1.4.0 及之前没漏，是当时 Tauri 没把这些
+          # 落到这个路径；写法一直是脆的，只是这次环境变了才暴露）。
+          #
+          # 只排 tools/ 而不是逐个点名文件：工具名带可变 sha、还会新增插件，
+          # 按目录排除才是稳定的判据。
+          find dist -type f \
+            -not -path '*/bundle/appimage/tools/*' \
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' \) \
             -exec cp -v {} release/ \; 2>/dev/null || true
           echo "=== release/ ==="
           ls -lh release/ || true

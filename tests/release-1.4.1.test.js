@@ -895,3 +895,39 @@ test('窗口按钮的垂直位置必须由运行时实测决定，不能只靠 C
     + '只按首页量会再次错开'
   );
 });
+
+test('Release 收拢安装包时必须排除 Tauri 的构建工具目录', () => {
+  const yml = read('.github', 'workflows', 'desktop-build.yml');
+
+  /*
+   * 用户要求跑三端 Release，结果 v1.4.1 的 Release 上多了 2 个资产：
+   *   linuxdeploy-07333c6-x86_64.AppImage（19MB）
+   *   linuxdeploy-plugin-appimage.AppImage（16MB）
+   * 这是 Tauri 打 AppImage 时自己下载的**构建工具**，不是可安装的产物。
+   *
+   * 根因：release job 里用
+   *   find dist -type f \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' \)
+   * 递归按扩展名捞安装包，而 Tauri 把这两个工具放在
+   *   bundle/appimage/tools/
+   * 于是它们被当成产物收进 release/，再随 `files: release/*` 挂上公开 Release。
+   *
+   * 为什么 1.4.0 没漏：那版 Tauri 没把工具落到这个路径 —— 写法一直是脆的，
+   * 只是这次环境变了才暴露。所以修法必须是「按目录排除」，
+   * 而不是点名某两个文件（工具名带可变 sha，还会新增插件）。
+   */
+  assert.match(
+    yml,
+    /-not -path '\*\/bundle\/appimage\/tools\/\*'/,
+    '收拢安装包的 find 必须排除 bundle/appimage/tools/ —— 否则 Tauri 自带的 '
+    + 'linuxdeploy 工具会被当成产物挂到公开 Release 上'
+  );
+
+  /* 排除条件必须与那条 find 是同一条（写在其它地方等于没生效） */
+  const iFind = yml.indexOf('find dist -type f');
+  assert.ok(iFind > 0, '找不到收拢安装包的 find');
+  const seg = yml.slice(iFind, yml.indexOf('echo "=== release/ ==="', iFind));
+  assert.match(seg, /-not -path/, '排除条件必须写在同一条 find 里');
+  assert.match(seg, /-name '\*\.deb'/, '仍要收 deb');
+  assert.match(seg, /-name '\*\.AppImage'/, '仍要收 AppImage');
+});
+
