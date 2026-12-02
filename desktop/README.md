@@ -54,7 +54,7 @@ cd desktop/src-tauri && cargo tauri dev
 ```
 app/js/netease.js
       ↓  window.RippleNative.netease(cmd, json, cbId)
-desktop/bridge.js          ← 这 377 行就是全部适配成本
+desktop/bridge.js          ← 这 756 行就是全部适配成本
       ↓  __TAURI__.core.invoke('netease', {...})
 desktop/src-tauri/src/main.rs
       ↓
@@ -91,8 +91,14 @@ N.netease(cmd, paramsJson, cbId)   // 立刻返回
 | `RippleNative.login(mode,id)` | 内嵌登录页 | 不需要（登录走扫码，见下） |
 
 前端所有原生调用点都写成 `if (window.RippleNative && typeof N.xxx === 'function')`，
-所以某个方法不给时会自动降级 —— 这也是桌面端能只实现最重要的 `netease` 一条、
-其余留空的前提。
+所以某个方法不给时会自动降级。
+
+桥现在一共暴露 **22 个键**：`netease` / `notify` / 日志四件套（`log` `logFlush`
+`logPath` `logDump`）/ `jsError` / `systemDark` / `canDrawOverlay` /
+`requestOverlayPermission` / 歌词窗六件套 / `openExternal` / `captureAudio` /
+`platform` / `setLang` / `safeMode`，外加 `login`、`loginClose` 两个**显式留空**的键
+—— 三端都改走扫码后，那条内嵌登录页链路已经没人用了（见 `bridge.js:310` 那段注释）。
+换言之：早期「只实现 `netease` 一条、其余靠降级」的说法已经不成立，现在能实现的都实现了。
 
 ---
 
@@ -181,10 +187,10 @@ Windows 安装包首次运行应该先弹一个语言选择。
 `netease-cookie`：
 
 ```bash
-# Linux
-echo 'MUSIC_U=你的cookie' > ~/.config/ripple/netease-cookie
+# Linux（目录名是 Tauri 的 identifier，不是 "ripple"）
+echo 'MUSIC_U=你的cookie' > ~/.config/com.ripple.app.desktop/netease-cookie
 # Windows (PowerShell)
-'MUSIC_U=你的cookie' | Out-File "$env:APPDATA\ripple\netease-cookie" -Encoding utf8
+'MUSIC_U=你的cookie' | Out-File "$env:APPDATA\com.ripple.app.desktop\netease-cookie" -Encoding utf8
 ```
 
 cookie 从浏览器登录 music.163.com 后，开发者工具 → Application → Cookies 里取。

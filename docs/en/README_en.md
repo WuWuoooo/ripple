@@ -8,7 +8,7 @@
 <p align="center">
   <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>browser / PWA</b>
   <br>
-  <b>APK 0.5 MB</b> · <b>no Gradle</b> · <b>no AndroidX</b> · <b>MIT</b>
+  <b>APK 0.85 MB</b> · <b>no Gradle</b> · <b>no AndroidX</b> · <b>MIT</b>
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 **Ripple is a third-party NetEase Cloud Music client.** Log in with your own account;
 the interface is a hand-drawn liquid-glass design.
 
-All three platforms share one frontend: **Android app (0.5 MB) · browser / PWA ·
+All three platforms share one frontend: **Android app (0.85 MB) · browser / PWA ·
 desktop (Windows / Linux)**.
 
 > Online content goes through NetEase's **real weapi protocol** (double AES-128-CBC plus
@@ -35,7 +35,7 @@ desktop (Windows / Linux)**.
 
 | | |
 |---|---|
-| **0.5 MB, zero native libraries** | Pure Java + WebView; there is no `.so` in the APK, so one package covers every CPU architecture |
+| **0.85 MB, zero native libraries** | Pure Java + WebView; there is no `.so` in the APK, so one package covers every CPU architecture (310 KB of the 0.85 MB is the audio-fingerprint wasm used by song identification — see the credits below) |
 | **Zero-dependency build** | No Gradle, no AndroidX, no npm, no frontend build chain. Clone it, change it, package it |
 | **Lyrics that follow the music** | All four lyric surfaces (status-bar overlay / expanded view / collapsed three lines / desktop mini window) colour in real time by **the current line's** progress |
 | **A status-bar lyric you can lock** | When locked it **does not intercept touch at all**, so it never gets in the way of using the phone |
@@ -289,19 +289,23 @@ app/                    ← the web app, and the APK's assets/www (shared by all
 │   ├── lrc.js          ← LRC parsing and bilingual merging
 │   ├── lyricfill.js    ← karaoke fill maths (pure functions, unit-tested)
 │   ├── netease.js      ← NetEase client (native / proxy channels)
+│   ├── recognize.js    ← song identification (capture → fingerprint → submit)
+│   ├── i18n.js         ← i18n framework (dictionaries live in lang/)
+│   ├── lang/en.js      ← English dictionary
 │   ├── qrcode.js       ← QR codes (for QR login)
 │   ├── perf.js         ← automatic quality reduction on low-end devices
 │   ├── store.js        ← state, local library, IndexedDB
 │   ├── player.js       ← playback engine
 │   └── app.js          ← UI and behaviour
+├── vendor/             ← third-party audio-fingerprint engine (source and licence in file headers)
 └── sw.js               ← Service Worker
 
-android/                ← Java shell (11 classes; see CONTRIBUTING_en.md)
+android/                ← Java shell (17 classes; see CONTRIBUTING_en.md)
 desktop/                ← desktop client (Tauri); see desktop/README_en.md
 ├── bridge.js           ← reproduces the RippleNative bridge, so the frontend needs no change
 ├── lyric.html          ← standalone always-on-top lyric window
 ├── build-frontend.sh   ← app/ + bridge.js + lyric.html → dist/ (pure bash, no npm)
-└── src-tauri/          ← Rust: weapi crypto + 23 NetEase commands + Tauri entry
+└── src-tauri/          ← Rust: weapi crypto + 25 NetEase commands + Tauri entry
 server.js               ← local server for browser mode (static + /ncm proxy)
 server-security.js      ← its security checks (Host / same-origin / token / upstream path), unit-testable
 version.json            ← the single source of truth for the version number

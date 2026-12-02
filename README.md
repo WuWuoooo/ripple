@@ -8,7 +8,7 @@
 <p align="center">
   <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>浏览器 / PWA</b>
   <br>
-  <b>APK 0.5 MB</b> · <b>无 Gradle</b> · <b>无 AndroidX</b> · <b>MIT</b>
+  <b>APK 0.85 MB</b> · <b>无 Gradle</b> · <b>无 AndroidX</b> · <b>MIT</b>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **Ripple（涟漪）是一个第三方网易云音乐客户端**，支持登录自己的账号，界面是自绘的液态玻璃风格。
 
-三端共用同一个前端：**Android App（0.5 MB）· 浏览器 / PWA · 桌面端（Windows / Linux）**。
+三端共用同一个前端：**Android App（0.85 MB）· 浏览器 / PWA · 桌面端（Windows / Linux）**。
 
 > 在线内容走网易云**真实 weapi 协议**（AES-128-CBC 双层 + textbook RSA），
 > 不是抓公开接口凑合 —— 所以搜索、歌单、每日推荐、我喜欢的表现和官方一致。
@@ -32,7 +32,7 @@
 
 | | |
 |---|---|
-| **0.5 MB，没有 native 库** | 纯 Java + WebView，APK 里没有 `.so`，所有 CPU 架构共用一个包。装完不占空间，不需要分 ABI |
+| **0.85 MB，没有 native 库** | 纯 Java + WebView，APK 里没有 `.so`，所有 CPU 架构共用一个包，不需要分 ABI。体积的大头是前端与识曲指纹（310 KB 的 wasm，见下方鸣谢），不是原生代码 |
 | **零依赖构建** | 不依赖 Gradle、没有 AndroidX、没有 npm、没有前端构建链。源码 clone 下来就能改、就能打包 |
 | **歌词跟着声音走** | 四个歌词表面（状态栏浮层 / 展开整篇 / 收起三行 / 桌面小窗）都按**当前这一句**的进度实时染色 |
 | **状态栏歌词能锁定** | 锁定态**完全不拦触摸**，盖在任何 App 上都不影响你正常用手机 |
@@ -253,11 +253,15 @@ app/                    ← 网页版，同时是 APK 里的 assets/www（三端
 │   ├── lrc.js          ← LRC 解析与双语合并
 │   ├── lyricfill.js    ← 卡拉OK染色换算（纯函数，可单测）
 │   ├── netease.js      ← 网易云客户端（native / proxy 双通道）
+│   ├── recognize.js    ← 听歌识曲（采集 → 指纹 → 提交）
+│   ├── i18n.js         ← 多语言框架（词典在 lang/）
+│   ├── lang/en.js      ← 英文词典
 │   ├── qrcode.js       ← 二维码（扫码登录）
 │   ├── perf.js         ← 低端机自动降画质
 │   ├── store.js        ← 状态、本地曲库、IndexedDB
 │   ├── player.js       ← 播放引擎
 │   └── app.js          ← 界面与业务
+├── vendor/             ← 第三方音频指纹引擎（来源与许可见文件头）
 └── sw.js               ← Service Worker
 
 android/                ← Java 外壳（17 个类，见 CONTRIBUTING.md 的「代码结构」）
@@ -265,7 +269,7 @@ desktop/                ← 桌面端（Tauri），见 desktop/README.md
 ├── bridge.js           ← 把 RippleNative 桥照原样造出来，前端零改动
 ├── lyric.html          ← 独立置顶歌词小窗
 ├── build-frontend.sh   ← app/ + bridge.js + lyric.html → dist/（纯 bash，无 npm）
-└── src-tauri/          ← Rust：weapi 加密 + 23 条网易云命令 + Tauri 入口
+└── src-tauri/          ← Rust：weapi 加密 + 25 条网易云命令 + Tauri 入口
 server.js               ← 浏览器模式的本地服务（静态 + /ncm 代理）
 server-security.js      ← 上面那个服务的安全判定（Host / 同源 / 令牌 / 上游路径），可直接单测
 version.json            ← 版本号唯一来源

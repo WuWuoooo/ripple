@@ -41,10 +41,8 @@ docs/本机操作手册.md
 *.swp
 .cxx/
 
-# 内部产物：审查报告、四份专项明细、用户上传的日志
-.review/
+# 内部产物：用户上传的日志
 docs/user-logs/
-docs/代码审查报告.md
 
 # 本地脚本 / 一次性工具
 tools/

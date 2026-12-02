@@ -56,7 +56,7 @@ to Tauri's Rust commands:
 ```
 app/js/netease.js
       |  window.RippleNative.netease(cmd, json, cbId)
-desktop/bridge.js          <- these 377 lines are the entire adaptation cost
+desktop/bridge.js          <- these 756 lines are the entire adaptation cost
       |  __TAURI__.core.invoke('netease', {...})
 desktop/src-tauri/src/main.rs
       |
@@ -94,8 +94,16 @@ on that pending table plus a timeout. Switching to Promises would mean touching
 
 Every native call site in the frontend is guarded with
 `if (window.RippleNative && typeof N.xxx === 'function')`, so a missing method
-degrades automatically — which is exactly what lets desktop implement only the
-essential `netease` and leave the rest empty.
+degrades automatically.
+
+The bridge now exposes **22 keys**: `netease` / `notify` / the four logging ones
+(`log`, `logFlush`, `logPath`, `logDump`) / `jsError` / `systemDark` /
+`canDrawOverlay` / `requestOverlayPermission` / the six lyric-window ones /
+`openExternal` / `captureAudio` / `platform` / `setLang` / `safeMode`, plus `login` and
+`loginClose`, which are **deliberately left empty** — once all three targets moved to
+QR login that embedded login page was no longer used anywhere (see the comment at
+`bridge.js:310`). In other words: the old "implement only `netease` and let the rest
+degrade" framing no longer holds; everything that can be implemented now is.
 
 ---
 
@@ -165,10 +173,10 @@ Android.
 `netease-cookie` in the config directory:
 
 ```bash
-# Linux
-echo 'MUSIC_U=your-cookie' > ~/.config/ripple/netease-cookie
+# Linux (the directory is the Tauri identifier, not "ripple")
+echo 'MUSIC_U=your-cookie' > ~/.config/com.ripple.app.desktop/netease-cookie
 # Windows (PowerShell)
-'MUSIC_U=your-cookie' | Out-File "$env:APPDATA\ripple\netease-cookie" -Encoding utf8
+'MUSIC_U=your-cookie' | Out-File "$env:APPDATA\com.ripple.app.desktop\netease-cookie" -Encoding utf8
 ```
 
 Get the cookie after logging into music.163.com in a browser:

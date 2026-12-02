@@ -1,6 +1,6 @@
 # Ripple maintainer handbook
 
-> Last verified: **2026-11-29**, against version **1.4.0 / versionCode 140**, branch `main` (check `git log -1`).
+> Last verified: **2026-12-02**, against version **1.4.1 / versionCode 141**, branch `main` (check `git log -1`).
 > If the version no longer matches, **the code wins** — this document only provides leads.
 >
 > This document only records **what you cannot learn by reading the code**: why things are designed
@@ -34,16 +34,16 @@
 
 | Target | Host | Code | Artifact |
 |---|---|---|---|
-| Android | Hand-written Java shell + WebView (no Kotlin, no AndroidX) | `android/` (17 classes, 10,682 lines) | `Ripple-x.y.z.apk`, ~0.67 MB, no `.so`, one package for every ABI |
+| Android | Hand-written Java shell + WebView (no Kotlin, no AndroidX) | `android/` (17 classes, 10,713 lines) | `Ripple-x.y.z.apk`, ~0.85 MB (310 KB of that is the identification fingerprint wasm), no `.so`, one package for every ABI |
 | Browser / PWA | `node server.js` static hosting + `/ncm` proxy | `server.js` + `server-security.js` | None — just open the page |
-| Desktop | Tauri 2 (Windows / Linux) | `desktop/` (Rust 4,610 lines + bridge JS) | `.deb` / `.AppImage` / `.tar.gz` / setup.exe / `.zip` |
+| Desktop | Tauri 2 (Windows / Linux) | `desktop/` (Rust 4,784 lines + bridge JS) | `.deb` / `.AppImage` / `.tar.gz` / setup.exe / `.zip` |
 
-- Shared frontend: `app/` (JS 15,858 lines / CSS 3,703 lines / `index.html` 994 lines), used by all three targets **without a single line changed**.
+- Shared frontend: `app/` (JS 16,336 lines / CSS 3,887 lines / `index.html` 994 lines), used by all three targets **without a single line changed**.
 - Online content goes through NetEase's **real weapi protocol** (double AES-128-CBC + textbook RSA), not scraped public endpoints.
-- All three targets expose **23** identically-named commands; command names and upstream paths must match exactly, enforced by a script (see §4.1).
+- All three targets expose **25** identically-named commands (measured by `node scripts/check-manifest-consistency.js`: 25 each in server.js / Java / Rust); command names and upstream paths must match exactly, enforced by a script (see §4.1).
 - The version number has **exactly one source**: `version.json` at the repo root, synced to 8 copies (see §4.2).
-- Current test scale: Node unit/integration **307** (`bash tests/run.sh`, ~33 s), Rust unit **38** (`cargo test --lib`).
-- Git tracks **131** files; build artifacts, local logs and the machine-specific handbook are not committed (review reports *are*, after redaction).
+- Current test scale: Node unit/integration **327** (`bash tests/run.sh`, ~33 s; 8 are skipped when jsdom/Chrome are absent), Rust unit **38** (`cargo test --lib`).
+- Git tracks **162** files; build artifacts, local logs and the machine-specific handbook are not committed (review reports *are*, after redaction).
 
 **Things this project deliberately does not do** (read before "improving" it):
 
@@ -173,26 +173,26 @@ B-1 blocker.
 | File | Lines | Responsibility / notes |
 |---|---|---|
 | `index.html` | 994 | Script order matters: version → perf → log → lrc → lyricfill → netease → store → player → qrcode → i18n → lang/en → app. Add a new language with one line, per the comment |
-| `js/app.js` | ~9,900 | UI and business logic, **one large file**. UI events, routing, settings page, sheets all live here |
-| `js/store.js` | ~1,100 | State, local library, IndexedDB, settings migrations (v2…v6, every layer has tests) |
-| `js/player.js` | ~1,050 | Playback engine: **three audio elements cross-fading**, WebAudio equaliser, resume |
-| `js/netease.js` | ~880 | NetEase client: native / proxy dual channel + pending callback table + timeouts |
-| `js/i18n.js` | ~840 | i18n: `walk()` traversal + SKIP_SEL pruning + MutationObserver. Read §8.4 before touching |
-| `js/lang/en.js` | ~810 | English dictionary (a missing entry **silently falls back to Chinese**; tests watch this) |
+| `js/app.js` | 10,519 | UI and business logic, **one large file**. UI events, routing, settings page, sheets all live here |
+| `js/store.js` | 1,047 | State, local library, IndexedDB, settings migrations (v2…v6, every layer has tests) |
+| `js/player.js` | 1,012 | Playback engine: **three audio elements cross-fading**, WebAudio equaliser, resume |
+| `js/netease.js` | 1,035 | NetEase client: native / proxy dual channel + pending callback table + timeouts |
+| `js/i18n.js` | 818 | i18n: `walk()` traversal + SKIP_SEL pruning + MutationObserver. Read §8.4 before touching |
+| `js/lang/en.js` | 873 | English dictionary (a missing entry **silently falls back to Chinese**; tests watch this) |
 | `js/qrcode.js` | 536 | QR code for scan login (self-drawn, no dependency) |
-| `js/lyricfill.js` | ~270 | Karaoke fill maths, **pure functions**, unit-testable (which is why it is its own file) |
-| `js/recognize.js` | ~640 | Song identification business layer (1.4.0): capture → fingerprint → submit. Read §8.7 first |
-| `vendor/afp.js` | 1,512 | NetEase audio fingerprint engine (1.4.0), vendored from third party — **source and licence in the file header** |
-| `vendor/afp-wasm.js` | 8 | Inlines the 231 KB `afp.wasm` as base64 and turns it into a blob URL at runtime (§8.7) |
-| `js/perf.js` | ~240 | Auto quality reduction on low-end devices (`ripple:perf` event → drop `filter: blur`) |
+| `js/lyricfill.js` | 260 | Karaoke fill maths, **pure functions**, unit-testable (which is why it is its own file) |
+| `js/recognize.js` | 643 | Song identification business layer (1.4.0): capture → fingerprint → submit. Read §8.7 first |
+| `vendor/afp.js` | 2,304 | NetEase audio fingerprint engine (1.4.0), vendored from third party — **source and licence in the file header** |
+| `vendor/afp-wasm.js` | 33 | Inlines the 231 KB `afp.wasm` as base64 and turns it into a blob URL at runtime (§8.7) |
+| `js/perf.js` | 235 | Auto quality reduction on low-end devices (`ripple:perf` event → drop `filter: blur`) |
 | `js/log.js` | 130 | Logging (localStorage in the browser, forwarded to LogBridge natively) |
 | `js/lrc.js` | 97 | LRC parsing + bilingual merge |
 | `js/version.js` | 4 | **Generated at build time, do not edit** |
 | `sw.js` | — | Service Worker; the desktop target must **not** have it (`build-frontend.sh` deletes it) |
-| `css/base.css` | ~2,350 | Design tokens (`--safe-*`, theme colours, karaoke colours), player page, toast |
-| `css/layouts.css` | ~330 | Page skeleton, dock, tabbar |
-| `css/components.css` | 230 | Buttons, cards, switches |
-| `css/responsive.css` | ~800 | Breakpoints and safe-area handling (`.topbar` consumes `--safe-t` here) |
+| `css/base.css` | 2,340 | Design tokens (`--safe-*`, theme colours, karaoke colours), player page, toast |
+| `css/layouts.css` | 334 | Page skeleton, dock, tabbar |
+| `css/components.css` | 414 | Buttons, cards, switches |
+| `css/responsive.css` | 799 | Breakpoints and safe-area handling (`.topbar` consumes `--safe-t` here) |
 
 **The CSS variables `--safe-t` / `--safe-b` / `--safe-l` / `--safe-r` mean "the height / width taken
 by system chrome"** (status bar / gesture bar / notch). On phones they hold real values (the APK
@@ -200,21 +200,21 @@ overwrites them from insets), in browsers they come from `env()`, and **on deskt
 is exactly where 1.3.9 had to add 18 px (`:root[data-plat="desktop"]`). See §8.3; do not put that
 compensation into shared CSS.
 
-### 3.2 `android/` — the Java shell (17 classes, 10,682 lines)
+### 3.2 `android/` — the Java shell (17 classes, 10,713 lines)
 
 | Class | Lines | Responsibility |
 |---|---|---|
-| `MainActivity.java` | ~1,800 | Shell: WebView, back key, permissions, theme, startup |
-| `LyricOverlay.java` | ~2,700 | Status-bar lyric overlay (`TYPE_APPLICATION_OVERLAY`) + 1.3.8 native control strip |
-| `PlaybackService.java` | 907 | Foreground service + MediaSession + notification; `foregroundServiceType=mediaPlayback` |
-| `HttpBridge.java` | ~780 | Native bridge for the page (`@JavascriptInterface`): netease / logging / overlay / updates |
-| `CrashLog.java` | ~760 | Crash and startup-trajectory forensics (`Ripple-crash-*`, quota in private dir and Downloads) |
-| `NeteaseClient.java` | ~1,070 | The real NetEase client (cookies / 22-command dispatch) |
-| `UpdateChecker.java` | ~530 | Check for updates / download APK / launch the system installer (via the versionCode marker in the Release body) |
+| `MainActivity.java` | 2,025 | Shell: WebView, back key, permissions, theme, startup |
+| `LyricOverlay.java` | 2,820 | Status-bar lyric overlay (`TYPE_APPLICATION_OVERLAY`) + 1.3.8 native control strip |
+| `PlaybackService.java` | 925 | Foreground service + MediaSession + notification; `foregroundServiceType=mediaPlayback` |
+| `HttpBridge.java` | 788 | Native bridge for the page (`@JavascriptInterface`): netease / logging / overlay / updates |
+| `CrashLog.java` | 837 | Crash and startup-trajectory forensics (`Ripple-crash-*`, quota in private dir and Downloads) |
+| `NeteaseClient.java` | 892 | The real NetEase client (cookies / 25-command dispatch) |
+| `UpdateChecker.java` | 572 | Check for updates / download APK / launch the system installer (via the versionCode marker in the Release body) |
 | `FillTextView.java` | 439 | Overlay drawing view (**draws itself**, not a TextView, to per-character colouring) |
 | `GlyphButton.java` | 245 | Self-drawn icon buttons (control strip) |
 | `LogBridge.java` | 213 | Runtime log (`Ripple-log.txt`) |
-| `PublicFile.java` | ~180 | MediaStore writes into Downloads (shared by logs and crashes; 1.3.9 fixed "log shattered into dozens of copies") |
+| `PublicFile.java` | 175 | MediaStore writes into Downloads (shared by logs and crashes; 1.3.9 fixed "log shattered into dozens of copies") |
 | `ApkProvider.java` | 175 | Minimal ContentProvider handing the APK to the system installer |
 | `HueBar.java` | 167 | Hue bar (custom colour picking in the style page) |
 | `Weapi.java` | 161 | weapi crypto (**must stay protocol-identical** to the Rust and Node implementations) |
@@ -237,15 +237,16 @@ FOREGROUND_SERVICE_MEDIA_PLAYBACK / REQUEST_INSTALL_PACKAGES / RECORD_AUDIO / MO
 | `bridge.js` | Recreates `RippleNative` verbatim (all desktop adaptation cost lives here). Also draws the window buttons `#tauri-winbtns`, sets `data-plat="desktop"`, reports lyric-window errors |
 | `lyric.html` | Page for the always-on-top lyric window (**not in `app/`**, desktop-only) |
 | `build-frontend.sh` | `app/` + `bridge.js` + `lyric.html` → `dist/`; also syncs versions in `tauri.conf.json` / `Cargo.toml` / `Cargo.lock`. Pure bash + python, no npm |
-| `src-tauri/src/main.rs` | Window management, 15 Tauri commands, logging, single-instance lock, lyric window |
-| `src-tauri/src/netease.rs` | `Client` (clonable) + `CookieJar` + 22-command dispatch + 15 unit tests |
+| `src-tauri/src/main.rs` | Window management, 16 Tauri commands, logging, single-instance lock, lyric window |
+| `src-tauri/src/netease.rs` | `Client` (clonable) + `CookieJar` + 24-command dispatch + 15 unit tests |
 | `src-tauri/src/weapi.rs` | AES/RSA crypto + 10 unit tests |
 | `src-tauri/src/i18n.rs` | Bilingual native error strings + 3 unit tests |
+| `src-tauri/src/audio_capture.rs` | 814 lines. Audio capture for song identification (Linux loopback / Windows fallback) + 10 unit tests |
 | `src-tauri/src/lib.rs` | Library entry point, for tests |
 | `src-tauri/tauri.conf.json` | Window 1180×760 (min 700×480), `decorations:false`, identifier `com.ripple.app.desktop`, bundles deb / appimage / nsis |
 
-**Tauri commands** (15): `netease` · `open_external` · `notify` · `log_write` · `log_path` ·
-`log_flush` · `safe_mode` · `set_lang` · `lyric_overlay_show` · `lyric_overlay_text` ·
+**Tauri commands** (16): `netease` · `audio_capture` · `open_external` · `notify` · `log_write` ·
+`log_path` · `log_flush` · `safe_mode` · `set_lang` · `lyric_overlay_show` · `lyric_overlay_text` ·
 `lyric_overlay_progress` · `lyric_overlay_timing` · `lyric_overlay_hide` · `lyric_overlay_sync` ·
 `lyric_save_pos`.
 
@@ -269,10 +270,10 @@ same-named directory in `%LOCALAPPDATA%`.
 
 | File | Lines | Responsibility |
 |---|---|---|
-| `server.js` | ~1,720 | Static hosting for `app/` (no-cache for code + ETag) + `POST /ncm/<cmd>` proxy + `/ripple-token.js` short-lived token |
-| `server-security.js` | ~300 | Security predicates as pure functions: Host allow-list / same-origin / token validity / upstream path validation. Split out so they **can be unit-tested** |
-| `scripts/check-manifest-consistency.js` | ~1,200 | Cross-target manifest consistency + version copies + build-chain predicates (the core CI guardrail) |
-| `scripts/version-facts.js` | 338 | The **single version parser** (locates the `[package]` section rather than "the first `version =`") |
+| `server.js` | 1,753 | Static hosting for `app/` (no-cache for code + ETag) + `POST /ncm/<cmd>` proxy + `/ripple-token.js` short-lived token |
+| `server-security.js` | 307 | Security predicates as pure functions: Host allow-list / same-origin / token validity / upstream path validation. Split out so they **can be unit-tested** |
+| `scripts/check-manifest-consistency.js` | 1,371 | Cross-target manifest consistency + version copies + build-chain predicates (the core CI guardrail) |
+| `scripts/version-facts.js` | 385 | The **single version parser** (locates the `[package]` section rather than "the first `version =`") |
 | `scripts/release-notes.js` | 394 | Generates the Release body from CHANGELOG (4 hard-failure branches + tests + meta-tests) |
 
 Server notes:
@@ -458,7 +459,7 @@ pgrep -f 'debug/ripp[l]e'
 ### 6.1 How to run them
 
 ```bash
-bash tests/run.sh                             # node --test, 307 cases, ~33 s, no npm install needed
+bash tests/run.sh                             # node --test, 327 cases, ~33 s, no npm install needed
 node scripts/check-manifest-consistency.js
 cd desktop/src-tauri && cargo test --lib      # 38 cases (needs a recent toolchain, see §5.4)
 cargo fmt --all -- --check
@@ -476,7 +477,7 @@ versions try to `import` a directory.
 | File | Cases | What it guards |
 |---|---|---|
 | `server-http.test.js` | 19 | Server HTTP end to end (token / same-origin / rate limit / 413 / offline page) |
-| `server-security.test.js` | 27 | Security pure functions (Host / same-origin / token / upstream path traversal) |
+| `server-security.test.js` | 31 | Security pure functions (Host / same-origin / token / upstream path traversal) |
 | `store-migrate.test.js` | 34 | Settings migrations v2…v6 (the defence against **user settings being silently altered**) |
 | `i18n.test.js` | 30 | Dictionary completeness + pruning rules + copy assets |
 | `lrc.test.js` | 38 | LRC parsing / bilingual merge |
@@ -485,9 +486,10 @@ versions try to `import` a directory.
 | `heartmode.test.js` | 10 | Heart-mode response shape (it nests one extra `data` layer; get it wrong and the list is always empty) |
 | `lyric-collapse.test.js` | 10 | Collapsed lyric animation is strictly reversible with the expanded state (1.3.8) |
 | `lyric-karaoke-align.test.js` | 3 | Karaoke alignment + cover-size jitter (1.3.8, needs Chrome) |
-| `manifest-consistency.test.js` | 8 | Regressions of the manifest checker itself (including meta-tests) |
+| `manifest-consistency.test.js` | 9 | Regressions of the manifest checker itself (including meta-tests) |
 | `release-notes.test.js` | 14 | The Release body generator's 4 hard-failure branches + meta-tests |
 | `recognize.test.js` | 28 | Identification: capture, fingerprint, fallback chain, parameter validation |
+| `release-1.4.1.test.js` | 19 | 1.4.1 song details / comment pagination / Tauri alignment |
 | `statusbar-lyric.test.js` | 16 | Status-bar lyric display state machine (see §8.9) |
 
 **Cultural conventions (important)**:
@@ -716,7 +718,7 @@ guards it with `Promise.race` and an 800 ms timeout.
 
 ### 7.9 The 1.4.0 closing review: four lessons worth remembering
 
-> The full reports are `docs/code_review_record/代码审查_1.4.0.md` (30 items) and
+> The full reports are `docs/code_review_record/zh/代码审查_1.4.0.md` (30 items) and
 > `代码审查_1.4.0-2.md` (24 items re-checking the first round).
 > This section keeps only what **will be hit again**; it does not restate the items.
 
@@ -771,7 +773,7 @@ Use `process_group(0)` + `killpg` to collect the whole subtree (zero dependencie
 #### ④ All tests green ≠ the user can walk the path
 
 1.4.0's problem was not "a few tests missing" but that **the tests and the user's path did not overlap**:
-`recognize.js` was 513 lines with five failure branches and a whole fallback chain, and had zero
+`recognize.js` was 643 lines with five failure branches and a whole fallback chain, and had zero
 coverage; meanwhile the only check that could have caught B-1 was bypassed by one stale exemption.
 
 Two kinds of guardrail were added afterwards:
@@ -793,14 +795,17 @@ It now fails explicitly with `kind='no-data'`.
 
 > Ordered by "how much it misleads or wastes other people's time".
 
-1. **Stale comments in `main.rs`** (`:382`, `:445`): they still say "results are delivered to all
-   webviews", while 1.3.9 changed delivery to the caller only (§7.2). The code wins.
+1. **One comment in `main.rs` still describes the old behaviour** (`:382`): it says "delivered to all
+   webviews", while since 1.3.9 delivery goes to the caller only (§7.2; the three-step history comment at
+   `:445` is the accurate one). Comment-only, no behavioural impact — fix it to "delivered to the webview
+   that issued the command" when touching that area.
 2. ~~Stale numbers in the README~~ **fixed** (1.4.0 second review, N-22/N-24): the "12 classes" claim is
    now 17, `desktop/README.md`'s "8,200-line frontend" is now ~21,000, and "shipped as of 1.3.4" is now
-   1.4.0. **Still wrong**: `desktop/README.md` says `bridge.js` is "these 377 lines" — it is ~520 now.
-3. **Wrong cookie path in docs**: `README.md` / `desktop/README.md` say
-   `~/.config/ripple/netease-cookie`, but the real path is
-   `~/.config/com.ripple.app.desktop/netease-cookie` (Tauri's `app_config_dir` uses the identifier).
+   1.4.0; `desktop/README.md` now says `bridge.js` is 756 lines (it said 377).
+3. ~~Wrong cookie path in docs~~ **fixed** (1.4.1): `desktop/README.md` / `README_en.md` said
+   `~/.config/ripple/netease-cookie`; the real path (measured on this machine) is
+   `~/.config/com.ripple.app.desktop/netease-cookie` — Tauri's `app_config_dir` uses the identifier,
+   not the product name. Both READMEs corrected.
 4. **The desktop "reset position" button has no explicit reset parameter**: it relies on the dual
    condition "sbX / sbY received negatives + there is currently no valid position", so the semantics are
    still distinguished by placeholder values. Fixing it properly needs an explicit reset field in the
@@ -816,12 +821,12 @@ It now fails explicitly with `kind='no-data'`.
    is a valid config, but NSIS cannot run on the dev box and there is no Windows to click it on).
 9. **The single-instance lock is unix-only** (`.ripple-instance` + `kill(pid, 0)`); Windows has no such
    protection.
-10. **Monolithic files**: `app/js/app.js` 10,106 lines, `app/css/base.css` 2,340 lines, `main.rs` 1,868.
+10. **Monolithic files**: `app/js/app.js` 10,519 lines, `app/css/base.css` 2,340 lines, `main.rs` 2,014.
     Splitting them needs integration tests first, otherwise the risk outweighs the benefit. (Measured
     during the 1.4.0 retro: mechanically moving one 104-line section into its own file dropped
-    `RippleApp`'s members from 24 to **0** and left the page half-dead, while all 256 tests stayed
-    **green** — removing the guardrails is far more dangerous than removing the code.)
-11. **No coverage measurement**: 307 + 38 tests, but no line-coverage metric; it is held up by the culture
+    `RippleApp`'s members from 24 to **0** and left the page half-dead, while all 256 tests of that
+    time stayed **green** — removing the guardrails is far more dangerous than removing the code.)
+11. **No coverage measurement**: 327 + 38 tests, but no line-coverage metric; it is held up by the culture
     of "every fix ships with a case that would go red".
 12. **Windows desktop loopback is unverified on hardware** (1.4.0): `audio_capture.rs` explicitly returns
     `Unsupported` on Windows and the frontend's `listen()` falls back to the web-layer microphone by kind
@@ -903,10 +908,13 @@ It now fails explicitly with `kind='no-data'`.
 
 **Day 5 · Build judgement**
 
-9. Read the historical review reports in `docs/code_review_record/` (**committed, 13 files**):
-   `代码审查_1.3.8.md` (53 items) + `Ripple_1.3.8_Linux实测锐评.md` (9 items), plus the two 1.4.0 rounds
-   (30 + 24 items). Reading their "not a problem / already fixed" annotations teaches you this project's
-   taste in judgement.
+9. Read the historical review reports in `docs/code_review_record/zh/` (Chinese originals) and
+   `docs/code_review_record/en/` (English translations, one to one) — **both committed**:
+   12 formal reports (`代码审查_1.0.0` … `1.4.0-2`) + `Ripple_1.3.8_Linux实测锐评.md` (9 items),
+   plus two raw per-module report directories (8 files for 1.3.0, 3 drafts for 1.3.3).
+   Start with `代码审查_1.3.8.md` (53 items) and the two 1.4.0 rounds (30 + 24 items).
+   Reading their "not a problem / already fixed" annotations teaches you this project's taste in
+   judgement.
    ⚠️ These are **historical snapshots**; line numbers and conclusions are valid only for the version they
    describe — **the code wins**. That directory has its own `README.md` with the full explanation.
 10. Read the "Basis" note at the top of every entry after 1.3.0 in `CHANGELOG.md` — that is the
@@ -923,7 +931,7 @@ It now fails explicitly with `kind='no-data'`.
 | Method-by-method table for the desktop bridge | `desktop/README.md` |
 | Security model (token / Host / privacy) | `SECURITY.md` |
 | What changed and why, per version | `CHANGELOG.md` (Chinese) / `docs/en/CHANGELOG_en.md` |
-| Historical third-party review reports | `docs/code_review_record/` (committed; historical snapshots, code wins) |
-| Every predicate for version / manifests / build chain | `scripts/check-manifest-consistency.js` (~1,200 lines, more comments than code, worth reading) |
+| Historical third-party review reports | `docs/code_review_record/zh/` (originals) / `en/` (translations); committed, historical snapshots, code wins |
+| Every predicate for version / manifests / build chain | `scripts/check-manifest-consistency.js` (1,371 lines, more comments than code, worth reading) |
 | What CI actually checks | `.github/workflows/build.yml` / `desktop-build.yml` (heavily commented) |
 | Local troubleshooting (release / build / rendering) | §5.5 / §6 / §7 of this document |

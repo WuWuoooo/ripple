@@ -61,6 +61,27 @@ also calls the same script, so the version numbers of the two build paths will n
 | `android/app/src/main/java/com/ripple/app/RippleApp.java` | `version=$VN($VC)` in the startup log | `version.json` |
 | `app/js/version.js` | `{ code: $VC, name: '$VN' }` (displayed in the "About" dialog) | `version.json` |
 | `app/sw.js` | First line `const CACHE = 'ripple-$VC';` (note: **no `v` prefix**) | `versionCode` in `version.json` |
+| `desktop/src-tauri/tauri.conf.json` | the `version` in the Tauri config | `version.json` |
+| `desktop/src-tauri/Cargo.toml` | `version` inside the `[package]` section (**not** the first `version =` in the file — see below) | `version.json` |
+| `desktop/src-tauri/Cargo.lock` | `version` of the `[[package]]` block for `ripple-desktop` | `version.json` |
+
+That is **8 copies** in total. This list must agree in three places, and
+`node scripts/check-manifest-consistency.js` compares them one by one in its `[G]` section:
+
+1. this table (the documentation side),
+2. the `SYNC_TARGETS` array in `android/sync-version.sh` (the write side: which files are actually written),
+3. `COPIES` in `scripts/version-facts.js` (the check side: which files are actually parsed).
+
+When you add a copy, change all three. Changing only one turns `[G]` red — that is the machine
+guard against the class of drift found in 1.3.5 H-5 (the checker looked at 4 copies while the
+sync script wrote 8, and nobody noticed the list had drifted).
+
+> **The `Cargo.toml` trap (1.3.5 B-1)**: `version` is a legal key in *any* TOML table, so "the first
+> `^version =` in the file" is not necessarily `[package].version`. Add one table with a `version`
+> key before `[package]` and the naive sync writes to the wrong table while `[package].version` stays
+> old — the desktop installer then carries a stale version and all three checks **report green at
+> the same time**, because the check and the write share the same wrong predicate. Parsing now goes
+> through `scripts/version-facts.js`, which slices the `[package]` section first.
 
 These replacements all include assertions: if the anchor cannot be found or does not match after replacement, the script reports an error and exits directly; it will not silently produce a package with an inconsistent version number. CI also verifies again and fails directly on mismatch.
 
