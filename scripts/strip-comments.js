@@ -198,20 +198,101 @@ function tokenize(src) {
   return toks;
 }
 
-/** 剥离 JS 注释：丢掉 comment token，其余原样拼回（换行由 space token 保留） */
-function stripJs(src) {
+/*
+ * 剥离 JS 注释：丢掉 comment token，其余原样拼回。
+ *
+ * ## 行号对齐 vs 空行（1.4.2 复盘）
+ *
+ * 第一版**保留注释里原有的换行**（`'\n'.repeat(nl)`），目的是让「产物的第 N 行
+ * == 源码的第 N 行」，这样崩溃堆栈里的行号能直接对着源码看。实测这个效果是
+ * 真的：app.js 源码 10598 行、产物 10598 行，逐个 throw 语句的行号完全对上。
+ *
+ * 但代价是产物里出现大量纯空行 —— 一段 20 行的文档注释被替换成 20 个空行，
+ * 用户打开安装包里的 app.js 会看到「第 1~5 行全空、第 6 行才是代码」这种观感。
+ * 用户实测提了这个问题，是对的：那不是「代码风格」，是剥离的副产物泄漏到产物里。
+ *
+ * 而它换来的体积收益几乎为零：**gzip 对连续换行的压缩率极高**，
+ * 全部删掉空行，整个 APK 只小 3050 字节（-0.48%），连续空行压成一个只小 912 字节。
+ *
+ * 所以默认改成 **collapse**（连续空行压成一个）：观感干净、段落分隔还在、
+ * 行号不再严格对齐（调试时看函数名而不是行号）。
+ * 需要严格行号对齐时传 'keep-lines'（例如专门排查某一个崩溃堆栈）。
+ *
+ * @param {string} src
+ * @param {'collapse'|'keep-lines'|'strip-blank'} [blankMode='collapse']
+ */
+function stripJs(src, blankMode) {
+  const mode = blankMode || 'collapse';
   const toks = tokenize(src);
   let out = '';
   for (const t of toks) {
     if (t.type === 'comment') {
-      // 块注释里原有的换行保留，行号不会整体错位
       const nl = (t.raw.match(/\n/g) || []).length;
-      out += '\n'.repeat(nl);
+      if (mode === 'keep-lines') out += '\n'.repeat(nl);
+      else if (nl > 0) out += '\n';
       continue;
     }
     out += t.raw;
   }
-  return out;
+  /*
+   * ⚠️ 空行处理**不能按文本行做**，必须避开字符串与模板字符串。
+   *
+   * 这一条我在加 collapse 的时候差点漏掉：模板字符串里全是 HTML 模板，
+   * 里面本来就带着成片的空行（`<div>\n\n\n<div>`）。按行压空行会把它们
+   * 一起压掉 —— 那些空行是**字符串内容的一部分**，改了就是改行为
+   * （innerHTML 里多一个少一个空白节点、pre 语义、可选空白处理都会变）。
+   *
+   * 所以这里不碰文本，而是**按 token 重建**：只有 space token 里的换行才允许压缩，
+   * string / regex token 内部一个字节都不动。strip-blank 同理，但要更小心 ——
+   * 它会连字符串内部的空行一起删，所以只在前瞻确认「这段空白在代码区」时才动。
+   */
+  if (mode === 'keep-lines') return out;
+  /*
+   * 按 token 重建，但**跨相邻 space token 合并**。
+   *
+   * tokenize 把每个空白字符各立成一个 space token（`\n\n\n\n` 是 4 个），
+   * 所以只按单个 token 数换行会得到「每个都是 1 个换行」→ 什么都不压。
+   * 必须把连续的 space token 攒起来一起处理，处理完再落盘。
+   *
+   * 而 string / regex token 直接原样输出，这样模板字符串里的空行一定不会被碰。
+   */
+  const toks2 = tokenize(out);
+  const res2 = [];
+  let pending = '';        // 攒着的连续空白
+  /*
+   * 处理一段连续空白。
+   *
+   * ⚠️ 不能只留换行 —— 这段 pending 里除了换行还有**缩进**
+   * （`\n    const x` 是 space('\n') + space(' ') + space(' ') + space(' ')）。
+   * 我第一版只输出换行，产物里所有缩进全没了，代码挤成一坨没法读。
+   * 正确做法：换行按模式压缩，但**最后一个换行之后的缩进必须原样保留**。
+   */
+  const flush = () => {
+    if (!pending) return;
+    const nl = (pending.match(/\n/g) || []).length;
+    if (nl === 0) { res2.push(pending); pending = ''; return; }
+    // 取最后一个换行之后的字符 = 这一行开头的缩进
+    const tail = pending.slice(pending.lastIndexOf('\n') + 1);
+    if (mode === 'strip-blank') res2.push('\n' + tail);
+    else res2.push('\n'.repeat(Math.min(nl, 2)) + tail);   // collapse：最多 2 个换行
+    pending = '';
+  };
+  for (const t of toks2) {
+    if (t.type === 'space') { pending += t.raw; continue; }
+    flush();
+    res2.push(t.raw);
+  }
+  flush();
+  let res = res2.join('');
+  /*
+   * 收尾：文件开头/结尾的空行对观感影响最大（用户打开安装包里的 app.js，
+   * 第一屏全是空行）。注释剥离后开头常常堆出一串空行，这里统一去掉。
+   * 只动首尾，不动中间 —— 中间的段落分隔是有意义的。
+   */
+  if (mode !== 'keep-lines') {
+    res = res.replace(/^(?:[ \t]*\n)+/, '').replace(/\n+$/, '\n');
+  }
+  return res;
 }
 
 function stripCss(src) {
@@ -318,14 +399,15 @@ function sameLiterals(a, b) {
   return null;
 }
 
-function walk(src, dst) {
+function walk(src, dst, opts) {
+  const blankMode = (opts && opts.blankMode) || 'collapse';
   let files = 0, before = 0, after = 0;
   for (const ent of fs.readdirSync(src, { withFileTypes: true })) {
     const s = path.join(src, ent.name);
     const d = path.join(dst, ent.name);
     if (ent.isDirectory()) {
       fs.mkdirSync(d, { recursive: true });
-      const r = walk(s, d);
+      const r = walk(s, d, opts);
       files += r.files; before += r.before; after += r.after;
       continue;
     }
@@ -343,7 +425,7 @@ function walk(src, dst) {
     if (JS_EXT.has(ext)) { fn = stripJs; }
     else if (CSS_EXT.has(ext)) { fn = stripCss; }
     else { fn = stripHtml; }
-    stripped = fn(text);
+    stripped = JS_EXT.has(ext) ? stripJs(text, blankMode) : fn(text);
 
     // ---- 三道护栏（只看 JS；CSS/HTML 有自己的轻量校验）----
     if (JS_EXT.has(ext)) {
@@ -351,7 +433,17 @@ function walk(src, dst) {
       if (perr) {
         throw new Error('[strip] ' + s + ' 剥离后语法错误：' + perr);
       }
-      if (!idempotent(stripped, fn)) {
+      /*
+       * 幂等检查必须用**和实际剥离完全相同**的调用口径。
+       *
+       * 我一开始写的是 `idempotent(stripped, fn)` —— fn 是裸的 stripJs，
+       * 走默认 collapse 模式；而实际剥离用的是 `stripJs(text, blankMode)`。
+       * 于是 --blank=keep-lines 时两边模式不同，二次剥离结果自然不一样，
+       * 护栏误报「不幂等」。这是「判据和被测实现口径不一致」的第二次踩坑
+       * （第一次是自检自写词法器），所以这次直接把带模式的闭包传进去。
+       */
+      const sameMode = (x) => stripJs(x, blankMode);
+      if (!idempotent(stripped, sameMode)) {
         throw new Error('[strip] ' + s + ' 剥离不幂等（第一次没剥干净，说明判断错位置）');
       }
       const lerr = sameLiterals(literalsOf(text), literalsOf(stripped));
@@ -425,15 +517,36 @@ function walk(src, dst) {
 }
 
 if (require.main === module) {
-  const [, , inDir, outDir] = process.argv;
+  /*
+   * 用法：node scripts/strip-comments.js <输入目录> <输出目录> [--blank=MODE]
+   *
+   * --blank=keep-lines   保留原行号（调试崩溃堆栈时用；产物里会出现大量空行）
+   * --blank=collapse     连续空行压成一个（默认；观感干净，段落分隔保留）
+   * --blank=strip-blank  空行全删（最省，但代码挤成一坨）
+   */
+  const argv = process.argv.slice(2);
+  let blankMode = 'collapse';
+  const pos = [];
+  for (const a of argv) {
+    const m = a.match(/^--blank=(keep-lines|collapse|strip-blank)$/);
+    if (m) { blankMode = m[1]; continue; }
+    if (a.startsWith('--')) {
+      console.error('不认识的参数：' + a
+        + '（可用 --blank=keep-lines|collapse|strip-blank）');
+      process.exit(2);
+    }
+    pos.push(a);
+  }
+  const [inDir, outDir] = pos;
   if (!inDir || !outDir) {
-    console.error('用法：node scripts/strip-comments.js <输入目录> <输出目录>');
+    console.error('用法：node scripts/strip-comments.js <输入目录> <输出目录> [--blank=MODE]');
     process.exit(2);
   }
   fs.rmSync(outDir, { recursive: true, force: true });
   fs.mkdirSync(outDir, { recursive: true });
-  const r = walk(inDir, outDir);
+  const r = walk(inDir, outDir, { blankMode });
   const pct = ((r.before - r.after) * 100 / r.before).toFixed(1);
-  console.log(`[strip] ${r.files} 个文件，${r.before} → ${r.after} 字节（-${r.before - r.after}，${pct}%）`);
+  console.log(`[strip] ${r.files} 个文件，${r.before} → ${r.after} 字节`
+    + `（-${r.before - r.after}，${pct}%），空行模式 ${blankMode}`);
 }
 module.exports = { stripJs, stripCss, stripHtml, tokenize };

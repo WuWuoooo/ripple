@@ -190,22 +190,42 @@ test('元测试：字符串护栏能抓住「URL 被静默改写」', () => {
    * 这个坑本身很说明问题：**变异要打在判据真正读取的那个位置上**，
    * 打在别的环节会得到「护栏失效」的假结论。
    */
+  // 注入口在 stripJs 的最终返回处（它现在返回 res 而不是 out）
   const src = fs.readFileSync(STRIP, 'utf8')
-    .replace(
-      'function stripCss(src) {',
-      "return out.replace(/https:\\/\\//g, 'http:');\n}\n\nfunction stripCss(src) {",
-    )
-    .replace(/^  return out;\n}$/m, '');
+    .replace("  let res = res2.join('');",
+      "  let res = res2.join('').replace(/https:\\/\\//g, 'http:');");
   const err = runMutatedStrip(src, "var u = 'https://a.b/c';\n");
   assert.ok(err && /字符串字面量被改动/.test(err),
     '把 https:// 改写掉（语法完全合法）时护栏没报错 —— 这类 bug 会静默发到用户手上');
 });
 
 test('元测试：幂等护栏能抓住「剥离不彻底」', () => {
+  /*
+   * 变异：让压缩阈值随**调用次数**变化（第 1 次留 2 个换行，之后留 1 个）。
+   *
+   * 这是唯一一个真正不幂等的构造：strip(strip(x)) !== strip(x) 由构造保证，
+   * 不依赖样本数据、也不依赖运气。
+   *
+   * 我在这里耗了六轮，试过 4 个**看起来对、其实幂等**的变体，全记下来：
+   *   ① `res.replace(/\n\n+/g,'\n')`：第一遍就压干净，第二遍不变
+   *   ② `res + ' '.repeat(res.length % 3)`：取模两轮恰好相同，偶然收敛
+   *   ③ `res + String.fromCharCode(10)`：第二次的「去尾部空行」会把它清掉再补回
+   *   ④ 在输出里插固定空行：第二遍 tokenize 后又按阈值压回原样
+   * 共同点：它们都在**同一套规则**上加扰动，而规则会把扰动吃掉。
+   * 另外第 5 次失败是我把替换锚点写成了不含行尾注释的短串 ——
+   * 真实那行末尾有 `// collapse：最多 2 个换行`，replace 因此静默不命中。
+   * 那次「变异没生效」也被我误读成「护栏失效」。
+   */
   const src = fs.readFileSync(STRIP, 'utf8')
-    .replace('function stripJs(src) {',
-      'function stripJs(src) { src = src.replace(/\\n\\n/g, "\\n");');
-  const err = runMutatedStrip(src, 'var a=1;\n\n\nvar b=2;\n');
+    .replace(
+      'function stripJs(src, blankMode) {',
+      'let __n = 0;\nfunction stripJs(src, blankMode) { __n++;',
+    )
+    .replace(
+      'Math.min(nl, 2)) + tail);',
+      'Math.min(nl, __n === 1 ? 2 : 1)) + tail);',
+    );
+  const err = runMutatedStrip(src, 'var a=1;\n\n\n\nvar b=2;\n');
   assert.ok(err && /不幂等/.test(err), '剥离不幂等时护栏没报错');
 });
 
