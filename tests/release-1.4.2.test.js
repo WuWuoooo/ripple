@@ -136,7 +136,7 @@ test('H-1 元测试：把「视口内」判据删掉 → 上面的断言必须�
   );
 });
 
-test('H-1：无头 Chrome 真实布局复现 —— 收起态必须选中首页顶栏按钮，且 top 落在窗口内', (t) => {
+test('H-1：无头 Chrome 真实布局复现 —— 收起态必须选中首页顶栏按钮，且 top 落在窗口内', async (t) => {
   const chrome = resolveChrome();
   if (!chrome) {
     t.skip('没有 Chrome / Chromium，这条真实布局复现本次未执行');
@@ -167,66 +167,56 @@ test('H-1：无头 Chrome 真实布局复现 —— 收起态必须选中首页�
     <div class="np"><div class="np-inner">
       <button class="tb-btn" id="npMore2"></button>
     </div></div>
-    <pre id="PROBE"></pre>
-    <script>
-      /*
-       * 与 bridge.js 逐字同构的三步判据。
-       * 不用 new Function 把源码字符串塞进页面 —— 那样会踩到结束标签
-       * 提前闭合（本文件第一次写就是这么坏的，探针直接没输出）。
-       * 判据的同构性由上面那条源码断言保证：源码里必须有这三行。
-       */
-      (function () {
-        const box = { offsetHeight: 36, style: {} };
-        const TB_BTN = 36;
-        const cands = [document.getElementById('npMore'),
-          document.querySelector('.topbar .tb-btn:last-of-type'),
-          document.querySelector('.topbar .tb-btn')];
-        let ref = null;
-        for (const el of cands) {
-          if (!el) continue;
-          if (el.offsetParent === null) continue;
-          const r = el.getBoundingClientRect();
-          if (r.width <= 0 || r.height <= 0) continue;
-          if (r.top < 0 || r.bottom > window.innerHeight) continue;
-          ref = r;
-          break;
-        }
-        const out = { winH: window.innerHeight, picked: ref ? {
-          top: Math.round(ref.top), bottom: Math.round(ref.bottom) } : null };
-        if (ref) {
-          const mid = ref.top + ref.height / 2;
-          const h = box.offsetHeight || TB_BTN;
-          box.style.top = Math.round(mid - h / 2) + 'px';
-          out.boxTop = box.style.top;
-        }
-        document.getElementById('PROBE').textContent = JSON.stringify(out);
-      })();
-    </script>
   </body></html>`;
 
-  const tmp = path.join(require('node:os').tmpdir(), 'ripple-h1-' + process.pid + '.html');
-  fs.writeFileSync(tmp, html);
-  const out = spawnChrome(chrome, tmp, 1180, 760);
-  fs.unlinkSync(tmp);
-
-  const m = out.match(/<pre id="PROBE">([\s\S]*?)<\/pre>/);
-  assert.ok(m, '探针没有输出 —— 页面脚本没跑起来。原始输出：' + out.slice(0, 400));
-  const got = JSON.parse(m[1].trim());
+  /*
+   * 判据在页面里手工求值（不用 new Function 塞源码字符串：那样会踩到
+   * 结束标签提前闭合）。与 bridge.js 的同构性由上面那条源码断言保证。
+   */
+  const probeExpr = `(() => {
+    const box = { offsetHeight: 36, style: {} };
+    const TB_BTN = 36;
+    const cands = [document.getElementById('npMore'),
+      document.querySelector('.topbar .tb-btn:last-of-type'),
+      document.querySelector('.topbar .tb-btn')];
+    let ref = null;
+    for (const el of cands) {
+      if (!el) continue;
+      if (el.offsetParent === null) continue;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) continue;
+      if (r.top < 0 || r.bottom > window.innerHeight) continue;
+      ref = r;
+      break;
+    }
+    const out = { winH: window.innerHeight,
+      picked: ref ? { top: Math.round(ref.top), bottom: Math.round(ref.bottom) } : null };
+    if (ref) {
+      const mid = ref.top + ref.height / 2;
+      const h = box.offsetHeight || TB_TN;
+      out.boxTop = Math.round(mid - h / 2);
+    }
+    return out;
+  })()`.replace('TB_TN', 'TB_BTN');
 
   /*
-   * 断言 1：基准必须是**首页顶栏**那颗，不能是视口下方的 #npMore。
-   * 收起态下 #npMore 在 .np 里、被 translateY 移出视口，offsetParent 为 null
-   * 且 bottom > innerHeight，两道判据都该拦住它。
+   * 为什么走 HTTP + CDP 而不是 file:// 加 --dump-dom：
+   *   CI 上的 chromium 常见是 snap 包，受 confinement 限制读不到 /tmp 下的
+   *   file:// 页面 —— 实测线上那次就是这么红的（探针一行输出都没有）。
+   *   静态服务器 + DevTools 协议取返回值与仓库既有的
+   *   tests/lyric-karaoke-align.test.js 是同一套做法，跨环境稳定。
    */
+  const got = await runInHeadlessChrome(chrome, html, probeExpr, 1180, 760);
+
+  /* 断言 1：基准必须是首页顶栏那颗，不能是视口下方的 #npMore */
   assert.ok(got.picked, '收起态下必须能选出一个可见基准（首页顶栏按钮）');
   assert.ok(
     got.picked.bottom <= got.winH,
     `选中的基准必须完整落在视口内：bottom=${got.picked.bottom} winH=${got.winH}`
   );
-  /* 断言 2：算出的 boxTop 必须真的在窗口内，否则按钮看不见（H-1 的用户症状） */
-  const boxTop = parseInt(got.boxTop, 10);
+  /* 断言 2：算出的 boxTop 必须让按钮留在窗口里（否则用户点不到 = H-1） */
   assert.ok(
-    boxTop >= 0 && boxTop + 36 <= got.winH,
+    got.boxTop >= 0 && got.boxTop + 36 <= got.winH,
     `窗口按钮容器必须落在窗口内：boxTop=${got.boxTop} 窗口高=${got.winH}。`
     + '落在外面就是 H-1 —— decorations:false 下用户点不到关闭按钮'
   );
@@ -613,17 +603,89 @@ function resolveChrome() {
   return '';
 }
 
-/** 用无头 Chrome 打一张 DOM，返回 --dump-dom 的输出 */
-function spawnChrome(chrome, file, w, h) {
-  const { execFileSync } = require('node:child_process');
-  const args = [
-    '--headless=new', '--disable-gpu', '--no-sandbox', '--hide-scrollbars',
-    '--window-size=' + w + ',' + h,
-    '--virtual-time-budget=2500',
-    '--dump-dom',
-    'file://' + file,
-  ];
-  return execFileSync(chrome, args, { encoding: 'utf8', timeout: 30000, stdio: ['ignore', 'pipe', 'ignore'] });
+/**
+ * 起静态服务器 + 无头 Chrome，在页面里求值一个表达式并返回结果。
+ *
+ * 与 tests/lyric-karaoke-align.test.js 同一套做法（HTTP + CDP）：
+ *   · 不走 file:// —— CI 上 chromium 常是 snap 包，读不到 /tmp 下的页面；
+ *   · --dump-dom 依赖页面已执行完且能输出，失败时只有一句空字符串，
+ *     排障时看不出是「参数不支持」还是「脚本没跑」；
+ *   · CDP 的 Runtime.evaluate 直接把结构化结果拿回来，出错也带 exception。
+ */
+async function runInHeadlessChrome(chromePath, html, expr, w, h) {
+  const os = require('node:os');
+  const http = require('node:http');
+  const { spawn } = require('node:child_process');
+
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ripple-h1-'));
+  fs.writeFileSync(path.join(dir, 'probe.html'), html);
+
+  const srv = http.createServer((req, res) => {
+    const p = path.join(dir, 'probe.html');
+    if (!fs.existsSync(p)) { res.writeHead(404); return res.end('nf'); }
+    res.writeHead(200, { 'Content-Type': 'text/html;charset=utf-8' });
+    res.end(fs.readFileSync(p));
+  });
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const port = srv.address().port;
+
+  const chrome = spawn(chromePath, [
+    '--headless=new', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
+    '--remote-debugging-port=0', '--window-size=' + w + ',' + h,
+    '--user-data-dir=' + path.join(dir, 'profile'), 'about:blank',
+  ], { stdio: ['ignore', 'pipe', 'pipe'] });
+
+  const cleanup = () => {
+    try { chrome.kill('SIGKILL'); } catch (e) {}
+    try { srv.close(); } catch (e) {}
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) {}
+  };
+
+  try {
+    /* 等 DevTools 端口就绪 */
+    let buf = '';
+    const wsUrl = await new Promise((resolve, reject) => {
+      chrome.stderr.on('data', (d) => {
+        buf += d.toString();
+        const m = buf.match(/DevTools listening on (ws:\/\/\S+)/);
+        if (m) resolve(m[1]);
+      });
+      setTimeout(() => reject(new Error('Chrome 没起来：' + buf.slice(0, 400))), 25000);
+    });
+    const hostPort = wsUrl.match(/ws:\/\/([^/]+)\//)[1];
+    const list = await (await fetch('http://' + hostPort + '/json/list')).json();
+    const target = list.find((x) => x.type === 'page');
+    const ws = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((r) => ws.addEventListener('open', r));
+
+    let id = 0;
+    const pending = new Map();
+    ws.addEventListener('message', (ev) => {
+      const msg = JSON.parse(ev.data);
+      if (msg.id && pending.has(msg.id)) { pending.get(msg.id)(msg); pending.delete(msg.id); }
+    });
+    const send = (method, params) => new Promise((res) => {
+      const i = ++id;
+      pending.set(i, res);
+      ws.send(JSON.stringify({ id: i, method, params }));
+    });
+
+    await send('Page.enable', {});
+    await send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/probe.html' });
+    /* 等 load 事件（带超时兜底，避免 CI 上偶发不触发就干等） */
+    await new Promise((r) => setTimeout(r, 600));
+
+    const res = await send('Runtime.evaluate', {
+      expression: expr, returnByValue: true, awaitPromise: true,
+    });
+    if (res.result && res.result.exceptionDetails) {
+      throw new Error('页面里求值抛异常：'
+        + JSON.stringify(res.result.exceptionDetails).slice(0, 500));
+    }
+    return res.result.result.value;
+  } finally {
+    cleanup();
+  }
 }
 
 /* ===========================================================================
@@ -665,7 +727,7 @@ test('M-5：当前版本 CHANGELOG 里的测试数字必须与仓库实际一致
 
   /*
    * 断言 1：JS 总数必须被正确写出来。
-   * 形如「JS 测试 327 → **354** 条」，取最后一个数字（新值）。
+   * 形如「JS 测试 327 → **356** 条」，取最后一个数字（新值）。
    */
   const jsClaim = sec.match(/JS 测试\s*\d+\s*→\s*\*{0,2}(\d+)/);
   assert.ok(jsClaim, '当前版本小节里必须写「JS 测试 A → B 条」');
@@ -676,15 +738,14 @@ test('M-5：当前版本 CHANGELOG 里的测试数字必须与仓库实际一致
     + '数字必须跟着代码走。这条断言就是 M-5「数字漂移连续三版复发」的机器防线'
   );
 
-  /* 断言 2：Rust 单测数同样要对，且全仓只能有一种说法 */
-  const rustClaim = sec.match(/Rust 单测\s*\*{0,2}(\d+)|Rust 单测\s*\d+\s*条/);
+  /* 断言 2：Rust 单测数同样要对 */
+  const rustClaim = sec.match(/Rust 单测\s*\*{0,2}(\d+)/);
   if (rustClaim) {
-    const claimed = Number(sec.match(/Rust 单测\s*\*{0,2}(\d+)/)[1]);
-    assert.equal(claimed, rustTotal,
-      `CHANGELOG 写的 Rust 单测数是 ${claimed}，实际 ${rustTotal} 条`);
+    assert.equal(Number(rustClaim[1]), rustTotal,
+      `CHANGELOG 写的 Rust 单测数是 ${rustClaim[1]}，实际 ${rustTotal} 条`);
   }
   /* 同一小节里不许出现两个互相矛盾的 Rust 数字（1.4.1 就是 35 与 38 打架） */
-  const rustNums = [...sec.matchAll(/Rust 单测\s*\*{0,2}(\d+)(?:\s*条)?/g)].map((m) => m[1]);
+  const rustNums = [...sec.matchAll(/Rust 单测\s*\*{0,2}(\d+)/g)].map((m) => m[1]);
   const uniq = [...new Set(rustNums)];
   assert.ok(uniq.length <= 1,
     `当前版本小节里 Rust 单测数出现了 ${uniq.join(' / ')} 几个不同说法，必须统一`);
