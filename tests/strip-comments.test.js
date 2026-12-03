@@ -1,0 +1,218 @@
+/*
+ * 构建期注释剥离器（scripts/strip-comments.js）的回归测试。
+ *
+ * 为什么这个脚本值得一整套测试：
+ *   它捏的是**要发到用户手机上的代码**。剥错一个字符的后果不是 CI 变红，
+ *   而是用户装上去白屏 —— 而白屏用户在 README 里只会说「打不开」。
+ *   我在开发它的时候就已经踩到 4 个真 bug：
+ *     ① `(v / 1000)` 的除号被当正则开头，一路吞掉整段代码
+ *     ② 正则里的 `\/\/`（转义斜杠）被当行注释，正则从中间断掉
+ *     ③ `fetch('https://x')` 里的 `('` 粘成一个 token，URL 被切成 `https:`
+ *     ④ 块注释 `/* … *\/` 被当正则字面量，注释一个都没删掉（体积只降 17.9%）
+ *   ①②③ 都会让产物语法错误（好在有护栏），④ 是静默的、只表现为「怎么没变小」。
+ *
+ * 这四条现在每一条都有用例钉住。
+ */
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const vm = require('node:vm');
+const { execFileSync } = require('node:child_process');
+
+const ROOT = path.join(__dirname, '..');
+const STRIP = path.join(ROOT, 'scripts', 'strip-comments.js');
+const { stripJs, stripCss, stripHtml } = require(STRIP);
+
+/** 剥离结果必须仍是可解析的 JS（① 可解析性） */
+function parses(code) {
+  try {
+    new vm.Script(code);
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+/* ---------------------------------------------- ④ 块注释必须真的被删 */
+
+test('块注释被删除（不是被当成正则字面量留着）', () => {
+  const out = stripJs('/* hello */ var a = 1;');
+  assert.equal(out.includes('hello'), false,
+    '块注释没删掉 —— 这在实测里表现为「体积只降 17.9% 而不是 36.6%」，'
+    + '因为 `/*` 在允许正则的位置会被误判成正则字面量');
+  assert.equal(parses(out), true);
+});
+
+test('行注释被删除，换行保留（行号不整体错位）', () => {
+  const out = stripJs('var a = 1; // hello\nvar b = 2;');
+  assert.equal(out.includes('hello'), false);
+  assert.equal(out.split('\n').length, 2, '行注释的换行被一起吃掉了，行号会整体错位');
+});
+
+/* ------------------------------------------- ① 除号 vs 正则的消歧 */
+
+test('除号不被当正则开头：(v / 1000) 必须原样保留', () => {
+  const src = 'var k = (v / 1000).toFixed(1);';
+  assert.equal(stripJs(src), src,
+    '除号被当成了正则开头 —— 会一路吞到下一个斜杠，整段代码变成字符串');
+});
+
+test('除号后跟注释：除号保留、注释删除', () => {
+  const out = stripJs('var k = v / 2; // half');
+  assert.ok(out.includes('v / 2'), '除号被当成了正则或注释起点');
+  assert.equal(out.includes('half'), false);
+});
+
+/* ---------------------------------------- ② 正则里的转义斜杠 */
+
+test('正则里的 \\/\\/ 不被当行注释（^(https?:)? origin 判断）', () => {
+  const src = 'if (/^(https?:)?\\/\\//i.test(s)) x();';
+  const out = stripJs(src);
+  assert.equal(out, src,
+    '正则里的 \\/\\/ 被当成行注释，正则从中间断掉 → 剥离后报 "Invalid regular expression: missing /"');
+  assert.equal(parses(out), true, '剥离后语法必须有效');
+});
+
+test('正则后跟行注释：正则完整、注释删掉', () => {
+  const out = stripJs('var r = /ab+/g; // tail');
+  assert.ok(out.includes('/ab+/g'), '正则字面量被破坏');
+  assert.equal(out.includes('tail'), false);
+});
+
+/* ---------------------------------- ③ 字符串里的 // 不能被当注释 */
+
+test('字符串里的 https:// 完整保留（最常见的截断点）', () => {
+  const src = "fetch('https://api.github.com/x', {})";
+  const out = stripJs(src);
+  assert.ok(out.includes('https://api.github.com/x'),
+    'URL 被切成 https: —— 语法仍然合法，所以只靠语法检查抓不到，'
+    + '必须靠「字面量逐条比对」那道护栏');
+  assert.equal(out, src);
+});
+
+test('模板字符串里的 // 同样保留', () => {
+  const src = 'var u = `https://a.b/c`;';
+  assert.equal(stripJs(src), src);
+});
+
+/* -------------------------------------------------- CSS / HTML */
+
+test('CSS 块注释删除，字符串里的 /* 保留', () => {
+  const css = "body{color:red} /* note(含{花括号}) */ a{content:'/*x*/'}";
+  const out = stripCss(css);
+  assert.equal(out.includes('note'), false, 'CSS 注释没删');
+  assert.ok(out.includes("'/*x*/'"), 'CSS 字符串里的 /* 被误删');
+});
+
+test('HTML 注释删除，<script> 与 <style> 内部一个字节都不动', () => {
+  const html = [
+    '<!DOCTYPE html><html><head>',
+    '<script>var a = 1; // 行注释必须保留</script>',
+    '<style>a{color:red}/* 保留 */</style>',
+    '</head><body><!-- 删掉我 --><p>x</p></body></html>',
+  ].join('');
+  const out = stripHtml(html);
+  assert.equal(out.includes('删掉我'), false, 'HTML 注释没删');
+  assert.ok(out.includes('// 行注释必须保留'),
+    '内联 <script> 里的内容被改动了 —— 实测这个错会让 window.Player 整个消失，'
+    + '页面看着能开但播放全废，而且不抛任何异常');
+  assert.ok(out.includes('/* 保留 */'), '内联 <style> 里的内容被改动了');
+});
+
+/* ------------------------------------------------ 真仓库端到端 */
+
+test('对真 app/ 跑一遍：产物可解析、体积确实变小', () => {
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'strip-e2e-'));
+  try {
+    const r = execFileSync('node', [STRIP, path.join(ROOT, 'app'), outDir], {
+      encoding: 'utf8',
+    });
+    const m = r.match(/(\d+) → (\d+)/);
+    assert.ok(m, '脚本没有输出体积对比，输出是：' + r.slice(0, 200));
+    const before = +m[1];
+    const after = +m[2];
+    assert.ok(after < before * 0.75,
+      `只降了 ${((before - after) * 100 / before).toFixed(1)}%，`
+      + '预期 ≥25% —— 降幅过小通常意味着注释没被删干净（例如被当成正则字面量）');
+
+    // 每个剥离后的 JS 都必须仍可解析（这是 ① 护栏在做的事，这里独立复核一次）
+    const jsDir = path.join(outDir, 'js');
+    for (const f of fs.readdirSync(jsDir)) {
+      if (!f.endsWith('.js')) continue;
+      const code = fs.readFileSync(path.join(jsDir, f), 'utf8');
+      assert.equal(parses(code), true, `${f} 剥离后语法错误`);
+    }
+  } finally {
+    fs.rmSync(outDir, { recursive: true, force: true });
+  }
+});
+
+/*
+ * ---------------------------------------------------------------
+ * 三道护栏的「元测试」：证明它们真的会红
+ *
+ * 只测「正常输入不报错」是不够的 —— 一个恒返回 null 的护栏也是绿的。
+ * 这里直接造三种「语法合法但语义错了」的变异剥离器，确认对应护栏能抓到。
+ * 这几条不跑真仓库（太慢），改用一份最小 fixture。
+ * ---------------------------------------------------------------
+ */
+function runMutatedStrip(mutateSrc, fixture) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'strip-mut-'));
+  const inDir = path.join(dir, 'in');
+  fs.mkdirSync(path.join(inDir, 'js'), { recursive: true });
+  fs.writeFileSync(path.join(inDir, 'js', 'a.js'), fixture);
+  const script = path.join(dir, 'mut.js');
+  fs.writeFileSync(script, mutateSrc);
+  try {
+    execFileSync('node', [script, inDir, path.join(dir, 'out')], {
+      encoding: 'utf8',
+      stdio: 'pipe',
+    });
+    return null;              // 没抛 = 没拦住
+  } catch (e) {
+    return (e.stderr || '') + (e.stdout || '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('元测试：字符串护栏能抓住「URL 被静默改写」', () => {
+  /*
+   * 变异位置必须在「拼回之后」。
+   *
+   * 我先在 stripJs 开头改 src（src.replace(/http:\/\//g,'http:')），结果没用 ——
+   * 因为 tokenize 是拿改过的 src 扫的，token.raw 里存的就是改过的内容，
+   * 自检再扫一遍原文 vs 产物，两边都被改了，自然一样。
+   * 这个坑本身很说明问题：**变异要打在判据真正读取的那个位置上**，
+   * 打在别的环节会得到「护栏失效」的假结论。
+   */
+  const src = fs.readFileSync(STRIP, 'utf8')
+    .replace(
+      'function stripCss(src) {',
+      "return out.replace(/https:\\/\\//g, 'http:');\n}\n\nfunction stripCss(src) {",
+    )
+    .replace(/^  return out;\n}$/m, '');
+  const err = runMutatedStrip(src, "var u = 'https://a.b/c';\n");
+  assert.ok(err && /字符串字面量被改动/.test(err),
+    '把 https:// 改写掉（语法完全合法）时护栏没报错 —— 这类 bug 会静默发到用户手上');
+});
+
+test('元测试：幂等护栏能抓住「剥离不彻底」', () => {
+  const src = fs.readFileSync(STRIP, 'utf8')
+    .replace('function stripJs(src) {',
+      'function stripJs(src) { src = src.replace(/\\n\\n/g, "\\n");');
+  const err = runMutatedStrip(src, 'var a=1;\n\n\nvar b=2;\n');
+  assert.ok(err && /不幂等/.test(err), '剥离不幂等时护栏没报错');
+});
+
+test('元测试：可解析护栏能抓住「正则被截断」', () => {
+  // 禁掉正则分支 → \/\/ 会被当行注释 → 产物语法错误
+  const src = fs.readFileSync(STRIP, 'utf8')
+    .replace("if (c === '/' && !isCommentStart) {", 'if (false) {');
+  const err = runMutatedStrip(src, 'if (/^(https?:)?\\/\\//i.test(s)) x();\n');
+  assert.ok(err, '正则分支被禁用后产物有语法错误，但护栏没红');
+});

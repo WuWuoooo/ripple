@@ -24,7 +24,21 @@ mkdir -p "$DIST"
 
 # 1. 复制整个前端（不含 sw.js —— 桌面端不注册 Service Worker，
 #    带上它反而会让 Tauri 的 custom-protocol 加载路径多一层缓存）
-cp -r "$APP"/* "$DIST"/
+#
+# 用 scripts/strip-comments.js 而不是直接 cp：注释在源码里是知识库
+# （"为什么这么写""踩过什么坑"），不能为了体积从 app/ 里删掉，
+# 但打进安装包的那份没有必要带着 —— 与 android/build-apk.sh 同一个处理，
+# 三端产物因此也保持一致。
+STRIP_JS="$ROOT/scripts/strip-comments.js"
+if [ ! -f "$STRIP_JS" ]; then
+  echo "[desktop] ❌ 找不到 $STRIP_JS（构建期注释剥离脚本）" >&2
+  exit 1
+fi
+if ! command -v node >/dev/null 2>&1; then
+  echo "[desktop] ❌ 需要 node 来跑构建期注释剥离" >&2
+  exit 1
+fi
+node "$STRIP_JS" "$APP" "$DIST"
 rm -f "$DIST/sw.js"
 
 # 2. 把适配层复制进去
