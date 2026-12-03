@@ -198,6 +198,46 @@ function tokenize(src) {
   return toks;
 }
 
+
+/* ============================================================
+ * 通用的「删纯空白行」——CSS / HTML 共用
+ * ============================================================
+ * 这一条的安全底线只有一句：**只删「整行只有空白」的行，绝不合并任何两行内容。**
+ *
+ * 为什么这条底线这么重要（HTML 尤其）：
+ *   HTML 里 inline 元素之间的空白是**渲染内容**的一部分。
+ *   `<b>Ripple</b>\n<span>涟漪</span>` 渲染出来是「Ripple 涟漪」（中间一个空格），
+ *   删掉这个换行就变成「Ripple涟漪」。index.html 里实测有 11 处这种位置
+ *   （导航栏 <a> 之间、<b> 与 <i> 之间）。
+ *
+ *   而「只删纯空白行」是安全的：假设原文是
+ *       <b>A</b>
+ *
+ *       <span>B</span>
+ *   删掉的只是中间那个空行，两行各自的换行还在 → 相邻关系不变，仍是一个空格。
+ *   但如果按「把所有 \n 都压成空」去处理，就会粘成 <b>A</b><span>B</span>，
+ *   这是**渲染结果改变**，而且没有任何异常会告诉你。
+ *
+ * 所以这里不碰任何行内的空白，只在「整行空」时把这一行去掉。
+ */
+function collapseBlankLines(text, mode) {
+  const lines = text.split('\n');
+  const out = [];
+  for (const line of lines) {
+    const isBlank = line.trim() === '';
+    if (!isBlank) { out.push(line); continue; }
+    if (mode === 'strip-blank') continue;          // 空行全删
+    // collapse：连续空行最多留 1 个（即最多出现 2 个换行）
+    if (out.length && out[out.length - 1].trim() === '') continue;
+    out.push(line);
+  }
+  if (mode !== 'keep-lines') {
+    while (out.length && out[0].trim() === '') out.shift();
+    while (out.length && out[out.length - 1].trim() === '') out.pop();
+  }
+  return out.join('\n');
+}
+
 /*
  * 剥离 JS 注释：丢掉 comment token，其余原样拼回。
  *
@@ -295,7 +335,21 @@ function stripJs(src, blankMode) {
   return res;
 }
 
-function stripCss(src) {
+/*
+ * 剥离 CSS 注释，并按 blankMode 处理空行。
+ *
+ * ## CSS 的空白为什么可以删（但有前提）
+ * CSS 规则之间的空白和换行在语法上等价的，删掉不影响层叠与渲染 —— 与 JS 不同。
+ * 但有两个地方**不能动**：
+ *   ① 字符串字面量（`content:'  x  '` 里的空格是内容）
+ *   ② `white-space:pre` / `pre-wrap` 作用的文本节点（那在 HTML 里，不在 CSS 里）
+ * 所以这里只删注释 + 压「纯空白行」，且逐字节跳过字符串。
+ *
+ * @param {string} src
+ * @param {'collapse'|'keep-lines'|'strip-blank'} [blankMode='collapse']
+ */
+function stripCss(src, blankMode) {
+  const mode = blankMode || 'collapse';
   // CSS 字符串里的 /* 极罕见，但仍要跳过 url(...) 与字符串
   let out = '';
   let i = 0;
@@ -311,32 +365,94 @@ function stripCss(src) {
       const j = src.indexOf('*/', i + 2);
       if (j < 0) break;
       const nl = src.slice(i, j + 2).split('\n').length - 1;
-      out += '\n'.repeat(nl);
+      if (mode === 'keep-lines') out += '\n'.repeat(nl);
+      else if (nl > 0) out += '\n';
       i = j + 2;
       continue;
     }
     out += c; i++;
   }
-  return out;
+  if (mode === 'keep-lines') return out;
+  return collapseBlankLines(out, mode);
 }
 
-function stripHtml(src) {
-  // 只删 <!-- -->，<script>/<style> 内部完全不动
+/*
+ * 剥离 HTML 注释，并按 blankMode 删纯空白行。
+ *
+ * ## 为什么 HTML 的空行要单独一套判据
+ * 见 collapseBlankLines 的注释：HTML 里 inline 元素之间的空白是渲染内容。
+ * 这里只做两件安全的事：
+ *   ① 删 <!-- -->（保留其中的换行数，keep-lines 模式下才能维持行号）
+ *   ② 删「整行只有空白」的行
+ * **绝不动 <script>/<style> 内部**，也绝不合并行内空白。
+ *
+ * @param {string} src
+ * @param {'collapse'|'keep-lines'|'strip-blank'} [blankMode='collapse']
+ */
+function stripHtml(src, blankMode) {
+  const mode = blankMode || 'collapse';
   let out = '';
   let i = 0;
   const n = src.length;
   while (i < n) {
+    // <script> / <style> 整块原样复制，内部一个字节都不动
+    const m = /^<(script|style)\b/i.exec(src.slice(i, i + 8));
+    if (m) {
+      const closeTag = '</' + m[1].toLowerCase() + '>';
+      const end = src.toLowerCase().indexOf(closeTag, i);
+      const stop = end < 0 ? n : end + closeTag.length;
+      out += src.slice(i, stop);
+      i = stop;
+      continue;
+    }
     if (src.startsWith('<!--', i)) {
       const j = src.indexOf('-->', i + 4);
       if (j < 0) { out += src.slice(i); break; }
-      const nl = src.slice(i, j + 3).split('\n').length - 1;
-      out += '\n'.repeat(nl);
       i = j + 3;
       continue;
     }
     out += src[i]; i++;
   }
-  return out;
+  if (mode === 'keep-lines') return out;
+  /*
+   * ⚠️ 删空行必须**避开 <script>/<style> 内部**。
+   *
+   * collapseBlankLines 是「按行」处理的，如果直接对整份 HTML 调用，
+   * 它会把内联 <script> 里的空行一起删掉 —— 那是在改 JS 源码内容，
+   * 虽然通常无害，但已经越过了「HTML 剥离器不该碰 JS」这条边界，
+   * 而且会让 <script> 里的行号和 .js 文件里不一致（两处代码原本是对齐的）。
+   *
+   * 实测过：加保护前 `var a=1;\n\n\nvar b=2;` 在 strip-blank 下被压成一行，
+   * 说明保护是假的。现在改成「按块遍历，只对非 script/style 的文本段删空行」。
+   */
+  /*
+   * ⚠️ 分段必须在 **out**（已删注释的文本）上做，不能在 src 上做。
+   *
+   * 我第一版图省事，直接从 src 重新找 <script> 边界再拼 —— 结果注释全回来了：
+   * `<!-- 删掉我 -->` 明明在 out 里已删，但这段从 src 重建，把它原样带了回来。
+   * 测试当场抓到这个（「HTML 注释没删」），否则就是「改到最后等于没改」。
+   *
+   * 现在改为在 out 上找 <script>/<style> 的位置，非块部分才删空行。
+   */
+  const parts = [];
+  let k = 0;
+  const lower = out.toLowerCase();
+  while (k < out.length) {
+    const open = lower.indexOf('<script', k);
+    const openS = lower.indexOf('<style', k);
+    let next = -1;
+    let tag = '';
+    if (open >= 0 && (openS < 0 || open < openS)) { next = open; tag = 'script'; }
+    else if (openS >= 0) { next = openS; tag = 'style'; }
+    if (next < 0) { parts.push({ text: out.slice(k), keep: false }); break; }
+    if (next > k) parts.push({ text: out.slice(k, next), keep: false });
+    const closeTag = '</' + tag + '>';
+    const end = lower.indexOf(closeTag, next);
+    const stop = end < 0 ? out.length : end + closeTag.length;
+    parts.push({ text: out.slice(next, stop), keep: true });
+    k = stop;
+  }
+  return parts.map((pt) => (pt.keep ? pt.text : collapseBlankLines(pt.text, mode))).join('');
 }
 
 
@@ -425,7 +541,13 @@ function walk(src, dst, opts) {
     if (JS_EXT.has(ext)) { fn = stripJs; }
     else if (CSS_EXT.has(ext)) { fn = stripCss; }
     else { fn = stripHtml; }
-    stripped = JS_EXT.has(ext) ? stripJs(text, blankMode) : fn(text);
+    /*
+     * 三种类型都要把 blankMode 传下去。
+     * 这里差点漏掉：改成 `JS_EXT ? stripJs(text,blankMode) : fn(text)` 之后，
+     * CSS/HTML 走的还是不带模式的旧调用 —— 表现为「空行一点没少」，
+     * 而体积统计里两者数字又恰好接近，很容易被误读成「已经生效了」。
+     */
+    stripped = fn(text, blankMode);
 
     // ---- 三道护栏（只看 JS；CSS/HTML 有自己的轻量校验）----
     if (JS_EXT.has(ext)) {

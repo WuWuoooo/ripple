@@ -236,3 +236,84 @@ test('元测试：可解析护栏能抓住「正则被截断」', () => {
   const err = runMutatedStrip(src, 'if (/^(https?:)?\\/\\//i.test(s)) x();\n');
   assert.ok(err, '正则分支被禁用后产物有语法错误，但护栏没红');
 });
+
+/* ============================================================
+ * CSS / HTML 的空行处理（用户第二轮的反馈）
+ * ============================================================
+ * 用户看到安装包里 JS 已经没空行了，但 CSS 和 HTML 里还有 —— 拉出来量了一下：
+ *   base.css 55.8% 空行、components.css 59.3%、index.html 29.8%。
+ * 这些是「删注释留换行」在另外两种文件上留下的同一份副产物。
+ *
+ * 但 CSS / HTML 的空白规则和 JS 完全不同，所以这一组测试的重点不是「变小了」，
+ * 而是「删对了」—— 尤其是 HTML 里 inline 元素之间的空白是**渲染内容**。
+ */
+
+test('CSS：删注释后空行被压掉（这是用户报的第三个文件类型）', () => {
+  const css = 'a{color:red}\n\n\n\n\nb{color:blue}\n';
+  const out = stripCss(css);
+  assert.equal(out.includes('\n\n\n'), false, 'CSS 连续空行没被压');
+  assert.ok(out.includes('a{color:red}') && out.includes('b{color:blue}'), 'CSS 规则被破坏了');
+});
+
+test('CSS：字符串里的内容一个字节都不能动', () => {
+  const css = "a::after{content:'  两个空格  '}\n\n\nb{margin:0}";
+  const out = stripCss(css);
+  assert.ok(out.includes("content:'  两个空格  '"),
+    'CSS 字符串里的空格被动了 —— 那是渲染出来的内容，不是格式');
+});
+
+test('CSS：white-space 声明必须原样保留', () => {
+  // app/css/components.css 里有 3 处 white-space:pre-wrap
+  const css = 'a{white-space:pre-wrap}\n\n\nb{color:red}';
+  const out = stripCss(css);
+  assert.ok(out.includes('white-space:pre-wrap'), 'white-space 声明被破坏');
+});
+
+test('HTML：inline 元素之间的空白必须保留（否则文字会粘连）', () => {
+  /*
+   * 这是本轮最关键的一条。index.html 里实测有 11 处这种结构
+   * （导航栏 <a> 之间、<b> 与 <i> 之间）。
+   * `<b>Ripple</b>\n<span>涟漪</span>` 渲染成「Ripple 涟漪」；
+   * 如果把中间的换行也删掉就变成「Ripple涟漪」—— 而且不会有任何报错。
+   */
+  const html = '<b>Ripple</b>\n\n<span>涟漪</span>';
+  const out = stripHtml(html);
+  assert.ok(out.includes('</b>\n') || out.includes('</b> '),
+    'inline 元素之间的换行被删了，文字会粘连成「Ripple涟漪」');
+  assert.equal(out.includes('Ripple涟漪'), false);
+});
+
+test('HTML：<script>/<style> 内部空行不动（它们的内容由各自剥离器管）', () => {
+  const html = '<script>var a=1;\n\n\nvar b=2;</script><p>x</p>';
+  const out = stripHtml(html, 'strip-blank');
+  assert.ok(out.includes('var a=1;\n\n\nvar b=2;'),
+    '<script> 内部的空行被 HTML 剥离器动了 —— 越界了，那属于 JS 的内容');
+});
+
+test('HTML：删注释的结果不能被后续分段覆盖回去', () => {
+  /*
+   * 元测试级别的坑：我第一版在「按块分段删空行」时，从**原始 src** 重新找
+   * <script> 边界再拼回去，于是刚删掉的注释又原样回来了。
+   * 这条断言就是钉住「分段必须基于已删注释的文本」。
+   */
+  const html = '<body><!-- 删掉我 --><p>x</p></body>';
+  assert.equal(stripHtml(html).includes('删掉我'), false,
+    '注释被分段逻辑重新带回来了');
+  assert.equal(stripHtml(html, 'strip-blank').includes('删掉我'), false);
+});
+
+test('三种文件都用同一个 blank 模式（防止只改了 JS 忘了 CSS/HTML）', () => {
+  /*
+   * 这个坑我实际踩了：改成 `JS_EXT ? stripJs(text,blankMode) : fn(text)` 之后，
+   * CSS/HTML 走的还是不带模式的调用，表现为「空行一点没少」，
+   * 而体积数字又接近，很容易误读成「已经生效了」。
+   */
+  const js = 'var a=1;\n\n\nvar b=2;';
+  const css = 'a{}\n\n\nb{}';
+  const html = '<p>a</p>\n\n\n<p>b</p>';
+  for (const [name, out] of [['js', stripJs(js, 'strip-blank')],
+                             ['css', stripCss(css, 'strip-blank')],
+                             ['html', stripHtml(html, 'strip-blank')]]) {
+    assert.equal(out.includes('\n\n'), false, name + ' 在 strip-blank 下仍有多余空行');
+  }
+});

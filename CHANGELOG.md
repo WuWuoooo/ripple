@@ -196,11 +196,11 @@ Gradle / Java / 网页 / Service Worker 缓存名（`app/sw.js` 的 `CACHE`）�
 
 ### 测试与护栏
 
-- JS 测试 327 → **370** 条（新增 `tests/release-1.4.2.test.js` 27 条、
-  `tests/strip-comments.test.js` 14 条、`recognize.test.js` +2 条；另在
+- JS 测试 327 → **377** 条（新增 `tests/release-1.4.2.test.js` 27 条、
+  `tests/strip-comments.test.js` 21 条、`recognize.test.js` +2 条；另在
   `release-1.4.1.test.js` 里扩了 id 校验断言但不加用例数，
   `i18n.test.js` 补抽取逻辑后仍是 30 条）
-  - 本机带 jsdom 实测：`tests=370 skipped=0 fail=0`
+  - 本机带 jsdom 实测：`tests=377 skipped=0 fail=0`
 - **9 组变异验证，全部真的变红**（不是摆设）：
   恢复 `Math.max` 钳位 / 删掉「视口内」判据 / 删掉歌名 `data-i18n-skip` /
   删掉闭包版 `setBusy(false)` / 删掉「技术信息」词条 / 删掉 macOS 分支 /

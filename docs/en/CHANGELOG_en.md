@@ -218,12 +218,12 @@ The single source of truth for the version number is `version.json` in the root 
 
 ### Tests and guardrails
 
-- JS tests 327 → **370** (new `tests/release-1.4.2.test.js` with 27 cases,
-  `tests/strip-comments.test.js` with 14, `recognize.test.js` +2;
+- JS tests 327 → **377** (new `tests/release-1.4.2.test.js` with 27 cases,
+  `tests/strip-comments.test.js` with 21, `recognize.test.js` +2;
   id-validation assertions were extended in `release-1.4.1.test.js` without
   adding cases, and `i18n.test.js` is still at 30 after adding the
   template-literal extractor)
-  - Measured locally with jsdom: `tests=370 skipped=0 fail=0`
+  - Measured locally with jsdom: `tests=377 skipped=0 fail=0`
 - **9 mutation checks, all genuinely red** (not decorative): restore the `Math.max` clamp /
   delete the viewport test / delete the title's `data-i18n-skip` / delete the closure's
   `setBusy(false)` / delete the "技术信息" entry / delete the macOS branch / drop the jsdom
