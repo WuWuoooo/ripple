@@ -101,6 +101,21 @@
   function available() {
     if (!engineReady()) return false;
     /*
+     * 1.4.2（沿袭 1.4.0-2 审查 N-15）：光有「能听」还不够，还得「能交」。
+     *
+     * 上面三条判据只回答「能不能采到声音」，没管采完之后往哪儿送。
+     * 实测过的失败形态很具体：mode 为 'none'（在线功能没启用）时，
+     * 按钮照样显示、点了照样录 6 秒、最后还是抛「在线功能未启用」——
+     * 用户白等一轮，还以为是识别不准。
+     *
+     * 判据与 netease.js 的 audioMatch() 保持一致：native / proxy 两个通道
+     * 才有提交链路，其余一律判定为不可用。这里再抄一遍是刻意的 ——
+     * available() 在 UI 层决定「显不显示按钮」，必须能独立回答这个问题，
+     * 不能靠「先显示、等报错」。
+     */
+    const N = g.Netease;
+    if (!N || (N.mode !== 'native' && N.mode !== 'proxy')) return false;
+    /*
      * 桌面端（1.4.0 起）：只要桥提供了 captureAudio，就用 Rust 采集。
      *
      * 桌面两款 WebView 的网页层都做不到可靠采集（Linux 的 WebKitGTK 实测

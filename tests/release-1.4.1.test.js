@@ -269,6 +269,81 @@ test('album_detail / artist_detail 三端都有实现且路径一致', () => {
     assert.match(src, /album_detail/, `${name} 必须有 album_detail 命令`);
     assert.match(src, /artist_detail/, `${name} 必须有 artist_detail 命令`);
   }
+
+  /*
+   * ===== id 校验的回归守护（1.4.2 审查 M-6）=====
+   *
+   * 上面那些断言只查「命令名存在、路径形状对」，**不查 id 校验**。
+   * 审查员做过的变异测试：把 Java 里 `if (!aid.matches(...))` 改成
+   * `if (false)`，本文件 19/19 依旧全绿 —— 也就是说 id 校验被删掉，
+   * 测试根本不会红。
+   *
+   * 为什么这条重要：id 会被拼进上游 URL 路径（`v1/album/<id>`），
+   * 不校验就能靠 URL 归一化跳出白名单（`1../../logout` 这类，
+   * comments 当年就踩过）。三端各有一道，正是「不依赖单一防线」，
+   * 所以每一道都要有回归守护。
+   *
+   * 写法上刻意容纳等价表述：Rust 用 `is_ascii_digit()`，Java 用正则
+   * `matches("^\d+$")`，Node 用 `/^\d+$/` —— 断的是「这一端确实做了
+   * 纯数字判定」，不是某一种函数名，重构换成 `isDigitsOnly` 之类不会误报。
+   */
+  /*
+   * 判据用「源码里出现的字面片段」而不是正则套正则：
+   * 各端的写法是固定的（三端都是同一批人维护、同一套注释），
+   * 用字面片段最不容易因为转义层数写错而假绿。
+   */
+  /*
+   * 判据必须**落在该命令的处理块内**，不能只做「整个文件里有没有这个串」——
+   * 变异测试实测：Java 里 comments 等三处都有同样的 `matches("^\d+$")`，
+   * 只把 album_detail 那处改成 `if (false)`，整文件搜索依旧命中，
+   * 断言假绿。所以先切出命令块（从命令名到下一个 case/arm 起点），
+   * 再在块内找校验。
+   */
+  /*
+   * 窗口必须**在下一条 case 之前截断**。
+   *
+   * 变异测试实测：只给固定 400 字符长度时，server.js 的 album_detail 块
+   * （约 150 字符）会把后面的 artist_detail 块一起圈进来 —— 改坏前者的校验，
+   * 窗口里仍有后者的 `\d+`，断言假绿。所以窗口上界取「下一个 case/arm 起点」。
+   */
+  const guardWindow = (src, marker, size) => {
+    const i = src.indexOf(marker);
+    if (i < 0) return '';
+    const rest = src.slice(i + marker.length, i + marker.length + size);
+    const cut = rest.search(/\bcase\s+['"]|\n\s*"[a-z_]+"\s*=>/);
+    return rest.slice(0, cut < 0 ? rest.length : cut);
+  };
+  /*
+   * 三端写法不同：JS 是 /^\d+$/（源码里就是 `^\\d+$`），Java 在字符串里是
+   * `"^\\\\d+$"`（源码层两个反斜杠），Rust 用 is_ascii_digit()。
+   * 所以判据只要求「块内出现 \d+ 或 is_ascii_digit」，不锁死反斜杠层数 ——
+   * 锁死层数正是刚才第一次写错、变成假红的那个坑。
+   */
+  const DIGIT_RE = /\\d\+|is_ascii_digit/;
+  const idGuardChecks = {
+    'server.js': [
+      [DIGIT_RE.test(guardWindow(sources['server.js'], "case 'album_detail'", 400)), 'album_detail 块内'],
+      [DIGIT_RE.test(guardWindow(sources['server.js'], "case 'artist_detail'", 400)), 'artist_detail 块内'],
+    ],
+    'NeteaseClient.java': [
+      [DIGIT_RE.test(guardWindow(sources['NeteaseClient.java'], 'case "album_detail"', 400)), 'album_detail 块内'],
+      [DIGIT_RE.test(guardWindow(sources['NeteaseClient.java'], 'case "artist_detail"', 400)), 'artist_detail 块内'],
+    ],
+    'netease.rs': [
+      [DIGIT_RE.test(guardWindow(sources['netease.rs'], '"album_detail" =>', 400)), 'album_detail 块内'],
+      [DIGIT_RE.test(guardWindow(sources['netease.rs'], '"artist_detail" =>', 400)), 'artist_detail 块内'],
+    ],
+  };
+  for (const [name, checks] of Object.entries(idGuardChecks)) {
+    for (const [ok, label] of checks) {
+      assert.ok(
+        ok,
+        `${name} 的 ${label} 必须做 id 纯数字校验 —— `
+        + 'id 会拼进上游 URL 路径，不校验就有路径穿越风险。'
+        + '删掉校验后本文件其余用例仍会全绿，所以这里必须单独守一条'
+      );
+    }
+  }
 });
 
 test('歌曲详情面板：必须真的调用两条新命令，且长文本要能滚动', () => {

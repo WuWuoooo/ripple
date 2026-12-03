@@ -517,6 +517,8 @@
   const TB_BTN = 36;
   const TB_GAP = 6;
   const TB_EDGE = 12;   // 距窗口右边缘
+  /** 顶栏按钮对齐用的低频轮询句柄（1.4.2 审查 M-2：要在 beforeunload 里清掉） */
+  let alignTimer = 0;
 
   function injectTitlebar() {
     if (document.getElementById('tauri-winbtns')) return;
@@ -707,8 +709,20 @@
       /*
        * 取「当前真正可见的那套顶栏里的右侧圆按钮」作为基准。
        * 优先级：#npMore（播放页打开时它才是可见的那个）→ .topbar .tb-btn。
-       * 用 offsetParent 判断可见性：播放页收起时 .np 是 visibility:hidden，
-       * 其内部元素的 offsetParent 为 null，正好可以用来排除。
+       *
+       * 三道判据缺一不可（1.4.2 审查 H-1，上一版就栽在最后一道上）：
+       *   ① `offsetParent === null` —— 排除被 `visibility:hidden` / `display:none`
+       *      隐藏的元素（收起态 `.np` 就是 visibility:hidden）。
+       *   ② 有尺寸 —— 元素被压扁时不要拿它当基准。
+       *   ③ **必须完整落在视口内** —— 这一道是 H-1 的真因。
+       *      `visibility:hidden` 和 `transform` 都**不**影响
+       *      `getBoundingClientRect()`：收起态的 `.np` 靠
+       *      `translateY(calc(100% + 40px))` 被移到视口下方，
+       *      rect 仍然有宽高（34×34）、`bottom > 0` 也成立。
+       *      上一版只判了「有尺寸 + bottom>0」，于是把视口下方那个
+       *      rect.top≈721 的按钮当成基准，算出 top=720px ——
+       *      而窗口可视高度只有 673px，三颗窗口按钮（decorations:false
+       *      下唯一的关闭入口）直接被顶出屏幕，用户点不到。
        */
       const cands = [document.getElementById('npMore'),
         document.querySelector('.topbar .tb-btn:last-of-type'),
@@ -716,14 +730,24 @@
       let ref = null;
       for (const el of cands) {
         if (!el) continue;
+        if (el.offsetParent === null) continue;
         const r = el.getBoundingClientRect();
-        /* 有尺寸、且在视口内，才算「真的可见」 */
-        if (r.width > 0 && r.height > 0 && r.bottom > 0) { ref = r; break; }
+        if (r.width <= 0 || r.height <= 0) continue;
+        /* top 也要判：元素可能被 transform 顶到视口**上方**（负坐标） */
+        if (r.top < 0 || r.bottom > window.innerHeight) continue;
+        ref = r;
+        break;
       }
       if (!ref) return;
       const mid = ref.top + ref.height / 2;       // 目标中线（视口坐标）
       const h = box.offsetHeight || TB_BTN;        // 容器实际高度
-      box.style.top = Math.max(0, Math.round(mid - h / 2)) + 'px';
+      /*
+       * 不钳位（1.4.2 审查 M-2）：以前写 `Math.max(0, …)`，在基准选错、
+       * mid 为负时会静默把按钮钉在贴顶位置，看起来「只是没对齐」，
+       * 排障时看不到「基准选错」这个真因。基准判据修好之后这里不该再出现
+       * 负数；真出现了就是 bug，应该让它在测试里暴露，而不是被钳位掩盖。
+       */
+      box.style.top = Math.round(mid - h / 2) + 'px';
     };
     /* rAF 再嵌套一层：等样式/布局都落地，避免量到过渡中的值 */
     const scheduleAlign = () => requestAnimationFrame(() => requestAnimationFrame(alignTitlebar));
@@ -736,9 +760,22 @@
      */
     g.addEventListener('resize', scheduleAlign);
     document.addEventListener('visibilitychange', scheduleAlign);
-    /* 轻量轮询：顶栏在页面间切换时会重建，事件式监听抓不全；
-       800ms 一次、只做一次 getBoundingClientRect + 一次赋值，开销可忽略 */
-    setInterval(scheduleAlign, 800);
+    /*
+     * 轻量轮询：顶栏在页面间切换时会重建，事件式监听抓不全；
+     * 800ms 一次、只做一次 getBoundingClientRect + 一次赋值，开销可忽略。
+     *
+     * 两道保护（1.4.2 审查 M-2）：
+     *   ① 标签页不可见时 rAF 根本不执行，`scheduleAlign` 会持续入队空转 ——
+     *      先判 visibilityState，不可见就直接跳过。
+     *   ② 句柄存模块级变量，beforeunload 时清掉，别留一个永远跑的定时器。
+     */
+    alignTimer = setInterval(() => {
+      if (document.visibilityState !== 'visible') return;
+      scheduleAlign();
+    }, 800);
+    g.addEventListener('beforeunload', () => {
+      if (alignTimer) { clearInterval(alignTimer); alignTimer = 0; }
+    });
   }
 
   if (document.readyState === 'loading') {

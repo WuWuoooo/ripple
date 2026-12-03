@@ -2,7 +2,7 @@
 
 This is the English translation of the Chinese archive in `../zh/` — the two trees map one to one.
 It contains Ripple's historical external code review reports from 1.0.0 to 1.4.1:
-12 formal reports, two raw per-module report directories, and one Linux hands-on review.
+13 formal reports, two raw per-module report directories, and one Linux hands-on review.
 
 ## First, Clarify What These Files Are
 

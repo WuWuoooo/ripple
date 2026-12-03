@@ -1083,6 +1083,22 @@ fn ensure_lyric_window(app: &tauri::AppHandle, st: &LyricState) -> Result<bool, 
     let prefer_opaque = true;
     #[cfg(target_os = "linux")]
     let prefer_opaque = !linux_has_compositor();
+    /*
+     * 1.4.2 审查 L-3：这里原来只声明了 windows / linux 两份，
+     * macOS 或任何第三个平台上 `prefer_opaque` 是**未定义变量** ——
+     * 编译直接报 `cannot find value prefer_opaque in this scope`。
+     * 当前 CI 不构建 macOS 所以发版不受影响，但 README 写了
+     * 「matrix 补一行 macos-latest 即可」的恢复路径，一旦照做就会红。
+     *
+     * macOS 没有 Windows 那条 DWM 合成关闭 ClearType 的问题
+     * （它是系统级合成，不存在「没有合成器」的降级形态），
+     * 所以默认 false —— 与「有合成器的 Linux」同一档。
+     */
+    #[cfg(target_os = "macos")]
+    let prefer_opaque = false;
+    /* 兜住将来任何新平台：宁可先走透明（有合成器时的常态），也不要编译不过 */
+    #[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+    let prefer_opaque = false;
 
     /*
      * 把探测结果写进日志。

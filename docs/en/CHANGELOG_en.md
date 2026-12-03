@@ -6,6 +6,233 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.4.2 — Nineteenth Version
+
+- Fixed the desktop window buttons (minimise/maximise/close) being pushed off-screen when the player page is collapsed, which made them unclickable
+- Fixed song title, artist, album and description being treated as UI copy and translated in English UI ("深" became "Dark")
+- Fixed "技术信息" (Technical details) and "知道了" (Got it) in the song-details panel having no English entries and showing Chinese in English UI
+- Fixed the identify-song button still showing when online features are disabled, recording for 6 seconds before failing
+- Added English copy for 30 UI strings that had never been translated (QR sign-in / playback settings / status-bar lyric settings / about page / update installer)
+- Fixed the test skip waiver being a global switch that could pass all 8 skipped tests at once (including 3 meta-tests)
+- Fixed the album release date still using a Chinese format in English UI
+
+---
+
+## 1.4.2 details (technical record)
+
+> **Basis**: `docs/code_review_record/zh/代码审查_1.4.1.md` (**by Hy4 Flash**, 15 items:
+> 2 high / 8 medium / 5 low, plus 2 unconfirmed), all reviewed and addressed.
+> The report also corrected one of my own measurement claims from the previous round —
+> that the titlebar alignment "measured the same centre line, perfectly overlapping"
+> had only covered the player page in its **expanded** state. See ① for the full post-mortem.
+>
+> **The thread running through this release is not "15 more bugs fixed" but that three
+> of our own safety nets had holes** — the report's section 7 puts it well: the remaining
+> problems are not "was the feature written" but ① does a claimed fix cover the default
+> state, ② did a new data container get added to the remote-data pruning list, and
+> ③ is the net itself bypassable by its own waiver. This release is shaped by those three.
+>
+> **One directional note first**: the report's M-3 named only two missing entries
+> ("技术信息" / "知道了"). I applied its suggested fix to the i18n extractor (also scan
+> HTML text nodes inside template literals) and it immediately surfaced **30** strings
+> that had never been sampled — not 2, but 30. The root cause of M-3 is deeper than the
+> report stated: not "two entries were forgotten" but "an entire class of writing was
+> never in scope". See ③.
+
+### ① Desktop window buttons pushed off-screen (H-1 + M-2)
+
+- Symptom: after the desktop app starts (player page collapsed by default), the three
+  window buttons at the top right are **invisible and unclickable**. `tauri.conf.json`
+  sets `"decorations": false`, so those three are the only way to close the window —
+  users had to use the taskbar menu or Alt+F4. Not a cosmetic issue; a functional failure.
+- Root cause: `alignTitlebar()` used the wrong visibility test. It only checked
+  "has size + `bottom > 0`", and neither `visibility:hidden` nor `transform` affect
+  `getBoundingClientRect()`. The collapsed `.np` is moved below the viewport by
+  `translateY(calc(100% + 40px))`; its rect still has width and height (34×34) and
+  `bottom > 0` still holds — so it was chosen as the reference, producing `top=720px`
+  while the visible window height was 673px.
+- **Why I missed this last round**: the 1.4.1 changelog said "measured both centre lines
+  at 162.5px, perfectly overlapping". That measurement was taken with the player page
+  **open**, where `#npMore` really is in the viewport. The default collapsed state was
+  never measured. This is the only "fixed" claim in 1.4.1 that measurement disproved.
+- Fix: three tests, all required — `offsetParent === null` (exclude hidden), has size,
+  and **fully inside the viewport** (`r.top >= 0 && r.bottom <= innerHeight`).
+  The third is the actual H-1 cause.
+- Also M-2: removed the `Math.max(0, …)` clamp. It silently turns "wrong reference"
+  into "glued to the top", so the real cause is invisible while debugging. Added a
+  `visibilityState` gate to the 800ms poll (rAF never runs on a hidden tab, so the poll
+  kept queueing work for nothing) and a `clearInterval` on `beforeunload` — the handle
+  is a module-level variable; previously that timer ran forever.
+- **Verified** with a real headless-Chrome layout reproduction (recreating the collapsed
+  `.np` CSS and `.topbar` structure), asserting the chosen reference is fully inside the
+  viewport and that the computed boxTop keeps the buttons in the window. Mutation test:
+  delete the viewport test → the case goes red.
+
+### ② Song-details remote data translated (H-2, third recurrence of an old bug)
+
+- Symptom: in English UI, opening song details turns the title "深" into "Dark",
+  the artist "下载" into "Downloads", the album "全部" into "All", and the description
+  "无损" into "Lossless".
+- Same root cause for the **third** time: 1.3.8 B-1 fixed the player-page title,
+  1.4.0 B-2 fixed the toast title, and the 1.4.1 details panel again fed remote data to
+  the i18n observer. `i18n.js` promises in its header that "we never translate what the
+  user is listening to" — broken three times.
+- The root cause is not "someone forgot a selector" but that **manually maintaining
+  SKIP_SEL is inherently unsustainable**: every new container holding remote data is
+  another chance to forget.
+- Fix: added `data-i18n-skip` to the four remote fields (title / artist / album name /
+  album sub-line), and routed the description body through a new
+  `setMaybeRemoteText(el, text, isRemote)` — attach the attribute before writing upstream
+  text, **remove** it before writing local UI copy. The order matters: the observer reads
+  the state at write time.
+- **I followed the side effect the report called out**: blindly adding skip to
+  `[data-body]` would leave local placeholders like "本地文件没有在线简介。" in Chinese
+  even in English UI. So it switches by source rather than being hard-coded in the
+  template — and those 6 local strings must keep their English entries.
+- **Verified** with jsdom reproducing both write paths from the report (innerHTML first
+  paint + async textContent), asserting the attribute per field; plus a meta-test that
+  `data-i18n-skip` is actually present in SKIP_SEL (attaching the attribute when the list
+  doesn't know it is as good as not attaching it).
+
+### ③ i18n coverage test had a blind spot (M-3, measured at 30 strings)
+
+- The report said two entries were missing and pointed at the extractor: `tests/i18n.test.js`
+  only recognised **quoted string literals**, but those two strings live in HTML inside
+  template literals (`<summary>技术信息</summary>`), which neither loop matched — so
+  "hard-coded Chinese inside template literals" had **never been in scope at all**.
+- I applied the suggested fix (slice out backtick literals → replace `${…}` with a
+  placeholder → then look for `>text<`), and it surfaced **30** entries at once:
+  the QR sign-in dialog, the playback settings panel (share / copy link / volume and
+  quality), status-bar lyric settings (colour / appearance / position / lock / reset
+  position / use this colour), four paragraphs on the about page, the update installer
+  (download complete / install / later), common buttons (cancel / OK / copy), the file
+  location line, and more. All of these had **always** fallen back to Chinese in English
+  UI; no test could see it.
+- All English entries added. "加载更多" (the search page button) was the one genuinely
+  bare text node; wrapped it in `esc(TT(...))`.
+- **A trap worth recording**: my first extractor scanned the whole source for `>…<`,
+  which also matched comparison expressions like
+  `good.length > 1 ? '歌手简介' : …`. It has to be scoped to template literals — and
+  `${…}` must be stripped first, because angle brackets inside expressions break the
+  boundaries.
+
+### ④ The test net's own waiver hole (M-4)
+
+- The report's M-4 was blunt and correct: 1.4.0 introduced a "any skip is red" gate
+  (N-8), but the waiver was `RIPPLE_ALLOW_SKIP=1` — a **global boolean**. Turning it on
+  passed all 8 skipped tests, including the 3 **meta-tests** that jsdom's absence causes.
+  And `build.yml`'s comment claimed "this is a conditional waiver … the 8 jsdom ones
+  still fail", directly contradicting the implementation. Measured: without the switch
+  exit 1, with it exit 0, all 8 passing.
+- Fix: replaced with a **numeric threshold**, `RIPPLE_MAX_SKIP` (default 0). CI only sets
+  `RIPPLE_MAX_SKIP=2` when chromium can't be installed — enough for the two real-browser
+  cases (karaoke / cover), physically impossible to also pass jsdom's 8.
+- Also split the two environment dependencies into **separate reports**: count the jsdom
+  section's skips by lines starting with `﹣`, and report "i18n section N: missing jsdom"
+  vs "the rest is mostly missing Chrome". Previously you had to count through a
+  327-line log yourself.
+- **Verified** in three configurations — no jsdom (8 skips) exit 1; `RIPPLE_MAX_SKIP=2`
+  still exit 1 (exactly the case the old switch passed); `RIPPLE_MAX_SKIP=99` exit 0.
+
+### ⑤ Identify-song state split (M-1, carried over from N-4)
+
+- Symptom: on Android, tap identify → rotate the screen or recreate the Activity while
+  the permission dialog is up → the native side calls `__rippleMicLost()` to reset →
+  the button looks clickable → **tapping it does nothing**.
+- Root cause: `busy` is a closure local inside the `bindIdentify()` IIFE, while
+  `window.__rippleMicLost` is defined in global scope. It could only clear the DOM
+  class/disabled flag, never `busy`. Result: "visually idle, logically busy", and
+  `runIdentify` returns immediately at `if (busy) return`.
+- Fix: moved the definition into the closure so it can call `setBusy(false)` (resetting
+  DOM and busy together). Kept a DOM-only global fallback — `bindIdentify` returns early
+  when `!R.available()`, in which case the closure version is never defined, and the
+  native side may still call in.
+- **Verified**: assert the closure version calls `setBusy(false)`; mutation test deleting
+  that line → red.
+
+### ⑥ Identify button that always fails (N-15, reported in 1.4.0-2, never fixed)
+
+- Symptom: with online features disabled (`mode === 'none'`) the identify button still
+  shows. The user records for 6 seconds and only then gets "online features not enabled" —
+  wasted a round trip and probably blamed the recognition.
+- Root cause: `available()` only answers "can we capture audio" (engine / mic API /
+  desktop exclusion) and never asks "where does the captured audio get submitted".
+  `audioMatch()` has a hard check on mode; the two disagree.
+- Fix: `available()` now also requires mode to be `native` or `proxy`, deliberately
+  matching `audioMatch()`. The UI layer deciding "should this button appear" must answer
+  that question independently instead of "show it, then let it fail".
+- **Verified**: three new cases (unavailable with none / available with proxy / available
+  with the full desktop bridge); mutation test removing the check → red.
+
+### ⑦ Guard gap on three-target id validation (M-6)
+
+- The report's mutation test is worth recording: changing the Java
+  `if (!aid.matches("^\d+$"))` to `if (false)` left all 19 cases in
+  `release-1.4.1.test.js` **green**.
+- Why it matters: the `album_detail` / `artist_detail` ids are concatenated into upstream
+  URL paths (`v1/album/<id>`); without validation, URL normalisation can escape the
+  allowlist (comments hit `1../../logout` in an earlier round). Each target has its own
+  check precisely so we don't rely on a single line of defence — so each one needs a guard.
+- Fix: added three-target assertions to the "all three have implementations and the paths
+  match" case. **I hit two traps of my own here**:
+  ① the first version used `.includes()` over the whole file — Java has the same
+  `matches("^\d+$")` in three places, so breaking just the album_detail one still matched
+  the file-wide search (false green);
+  ② the second version used a fixed 400-character window, but server.js's album_detail
+  block is only ~150 characters, so the window spilled into artist_detail's check — again
+  false green. The final test truncates the window at the next `case` and only requires
+  `\d+` or `is_ascii_digit` inside the block, without pinning backslash counts (pinning
+  them was the first mistake).
+- **Verified**: mutated **each target separately** — Java / server.js / netease.rs each
+  broken once, and all three went red.
+
+### ⑧ The rest (L-1 / L-2 / L-3 / M-7)
+
+- **L-1 `hsl2rgb` dead code**: two definitions in one IIFE; the first (W3C standard form)
+  was shadowed into dead code. Deleted it, but kept the one advantage it had —
+  **hue normalisation**.
+- I re-checked the report's correction of the user-relayed "hsl2rgb colour shift" claim and
+  agree: the original example `h=-30` is **equivalent** in both versions; the real shift is
+  at `-120` (the k/f form leaves a negative modulo for negative hue). All four call sites
+  currently pass non-negative hue (`hashHue` always returns 0..359), so **there is no bug
+  today**, but normalisation is one line and the mine should be defused.
+- Verified: after normalisation the two forms agree value-for-value across `-720..720`;
+  a reverse anchor confirms `-120` really does shift without normalisation (so the fix
+  isn't decorative).
+- **L-2 date locale**: the album release date used a bare `toLocaleDateString()`, following
+  the host locale. A Chinese-system WebView defaults to zh-CN, so English UI showed
+  `2020/5/17` next to labels already translated to English. Now selects the locale from
+  `I18n.lang`. The date string contains only digits and slashes, so the i18n observer
+  can't reformat it — it has to be right at the source.
+- **L-3 macOS compile**: `prefer_opaque` was only declared for windows / linux, so on
+  macOS it was an **undefined variable** and `cargo build` failed with
+  `cannot find value`. CI doesn't build macOS so releases are unaffected, but the README
+  documents "just add a macos-latest line to the matrix" as the recovery path — following
+  that would go red. Added a macos branch (default false, same tier as "Linux with a
+  compositor") plus a `#[cfg(not(any(...)))]` catch-all for future platforms.
+- **M-7 pin jsdom**: CI ran `npm install jsdom` without a version, pulling the latest major
+  every time. jsdom has changed the defaults for `runScripts` / `resources` — a breaking
+  change would flip the 8 callback-layer cases wholesale, with a root cause unrelated to
+  Ripple. Pinned to `jsdom@26.1.0` (verified locally), with a note that upgrades need a
+  local test run first.
+
+### Tests and guardrails
+
+- JS tests 327 → **356** (new `tests/release-1.4.2.test.js` with 27 cases,
+  `recognize.test.js` +2; id-validation assertions were extended in
+  `release-1.4.1.test.js` without adding cases, and `i18n.test.js` is still at 30
+  after adding the template-literal extractor)
+  - Measured locally with jsdom: `tests=356 skipped=0 fail=0`
+- **9 mutation checks, all genuinely red** (not decorative): restore the `Math.max` clamp /
+  delete the viewport test / delete the title's `data-i18n-skip` / delete the closure's
+  `setBusy(false)` / delete the "技术信息" entry / delete the macOS branch / drop the jsdom
+  version pin / delete `available()`'s submission check / add back the second `hsl2rgb`
+- Plus one mutation per target for id validation (Java / server.js / netease.rs) — all red
+- `node scripts/check-manifest-consistency.js` green
+- `node scripts/version-facts.js --assert` green (8 copies consistent)
+
+---
+
 ## 1.4.1 — Eighteenth Version
 
 - Added song details on all three targets: album and artist descriptions are now shown, instead of only artist and duration
@@ -245,7 +472,7 @@ The single source of truth for the version number is `version.json` in the root 
 
 ### Tests and guards
 
-- JS tests 308 → 324 (new `tests/release-1.4.1.test.js` with 16 tests)
+- JS tests 307 → 327 (new `tests/release-1.4.1.test.js` with 19 tests)
 - Every new guard was **mutation-verified** (setting `prefer_opaque` back to false, removing the
   `isConnected` check, restoring the hard-coded 6px shadow, reverting `.cmt-hd` to a `--bg` solid
   fill, removing the first-screen footer concat, inserting a backtick into the `bridge.js` template

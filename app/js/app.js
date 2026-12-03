@@ -707,21 +707,6 @@
     const hi = Math.max(lumA, lumB), lo = Math.min(lumA, lumB);
     return (hi + 0.05) / (lo + 0.05);
   }
-  /* HSL（h 0-360, s/l 0-100）→ [r,g,b] 0-255 */
-  function hsl2rgb(h, s, l) {
-    h = ((h % 360) + 360) % 360; s /= 100; l /= 100;
-    const c = (1 - Math.abs(2 * l - 1)) * s;
-    const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-    const m = l - c / 2;
-    let r = 0, g = 0, b = 0;
-    if (h < 60) { r = c; g = x; }
-    else if (h < 120) { r = x; g = c; }
-    else if (h < 180) { g = c; b = x; }
-    else if (h < 240) { g = x; b = c; }
-    else if (h < 300) { r = x; b = c; }
-    else { r = c; b = x; }
-    return [Math.round((r + m) * 255), Math.round((g + m) * 255), Math.round((b + m) * 255)];
-  }
   /** 给定主色，返回对比度更高的那个墨色（深色墨还是白色墨） */
   function inkForAccent(h, s, l) {
     const bg = hsl2rgb(h, s, l);
@@ -829,7 +814,22 @@
     img.src = src;
   }
 
+  /*
+   * HSL（h 0-360, s/l 0-100）→ [r,g,b] 0-255。
+   *
+   * 1.4.2 审查 L-1：这个函数原先在同一个 IIFE 里有**两份定义**，前一份
+   * （W3C 标准式）被后一份覆盖成死代码。删掉死代码时把前一份里唯一的
+   * 优点补回来 —— hue 归一化。
+   *
+   * 为什么必须归一化：k/f 简化式里 k(n) = (n + h/30) % 12，当 h 为负
+   * （如 -120）时取模结果仍为负，色相整个错位（实测 h=-120 时
+   * 正确应是 [44,44,186]，不归一化会得到 [186,44,186]，偏成洋红）。
+   * 当前四个调用点的 hue 都非负（hashHue 恒返回 0..359、cssColorToRgb
+   * 的正则只匹配非负数），所以**当前无 bug**；但这是颗埋着的雷，
+   * 归一化只有一行，没有不补的理由。
+   */
   function hsl2rgb(h, s, l) {
+    h = ((h % 360) + 360) % 360;
     s /= 100; l /= 100;
     const k = (n) => (n + h / 30) % 12;
     const a = s * Math.min(l, 1 - l);
@@ -5244,7 +5244,7 @@
      */
     const skeleton = (key) => `<div class="td-sec" data-sec="${key}" hidden>
         <div class="td-h" data-h></div>
-        <p class="td-p" data-body></p>
+        <p class="td-p" data-body data-i18n-skip></p>
         <p class="td-muted" data-err hidden></p>
       </div>`;
 
@@ -5265,12 +5265,12 @@
       <div class="td-head">
         ${t.cover ? `<img class="td-cover" src="${esc(t.cover)}" alt="">` : ''}
         <div class="td-meta">
-          <b class="td-title">${esc(t.title)}</b>
-          <span class="td-sub">${esc(t.artist || '未知艺人')}</span>
+          <b class="td-title" data-i18n-skip>${esc(t.title)}</b>
+          <span class="td-sub" data-i18n-skip>${esc(t.artist || '未知艺人')}</span>
           <span class="td-muted">${esc(meta)}</span>
         </div>
       </div>
-      ${t.album || online ? `<div class="td-album">${t.album && t.album !== t.title ? `<b>${esc(t.album)}</b>` : ''}<span data-album-sub></span></div>` : ''}
+      ${t.album || online ? `<div class="td-album">${t.album && t.album !== t.title ? `<b data-i18n-skip>${esc(t.album)}</b>` : ''}<span data-album-sub data-i18n-skip></span></div>` : ''}
       ${skeleton('album')}
       ${skeleton('artist')}
       <details class="td-raw">
@@ -5293,8 +5293,9 @@
           const sec = $('[data-sec="album"]', wrap);
           if (sec) {
             sec.hidden = false;
-            $('[data-h]', sec).textContent = '简介';
-            $('[data-body]', sec).textContent = '本地文件没有在线简介。';
+            /* 这两句都是本 App 的界面文案，不是上游数据 → 必须允许翻译 */
+            setMaybeRemoteText($('[data-h]', sec), '简介', false);
+            setMaybeRemoteText($('[data-body]', sec), '本地文件没有在线简介。', false);
             const ar = $('[data-sec="artist"]', wrap);
             if (ar) ar.remove();
           }
@@ -5346,14 +5347,43 @@
     }
   }
 
+  /**
+   * 往详情面板的某个文字容器里写内容，并按「内容来源」决定要不要让 i18n 翻译。
+   *
+   * 为什么需要这个函数（1.4.2 审查 H-2 的修法核心）：
+   *   `.td-p[data-body]` / `[data-h]` 里装的东西有两种性质完全相反的来源 ——
+   *     · **上游远程文本**：歌名、歌手名、专辑简介、歌手简介 ——
+   *       绝对不能被翻译（英文界面下把「深」翻成 "Dark" 是 1.3.8 B-1 /
+   *       1.4.0 B-2 之后第三次复发的老毛病）；
+   *     · **本 App 自己的界面文案**：「本地文件没有在线简介。」这类占位 ——
+   *       必须翻译，否则英文界面会蹦出中文。
+   *   同一个 DOM 节点两种内容轮着写，靠模板上写死 `data-i18n-skip` 是做不到的。
+   *   所以：写远程文本前挂 skip 属性，写本地文案前**先摘掉**再写
+   *   （顺序不能反 —— 观察器看的是写入那一瞬间的状态）。
+   *
+   * @param {Element} el    目标元素
+   * @param {string} text   内容
+   * @param {boolean} isRemote true = 上游数据，禁止翻译
+   */
+  function setMaybeRemoteText(el, text, isRemote) {
+    if (!el) return;
+    if (isRemote) {
+      el.setAttribute('data-i18n-skip', '');
+      el.textContent = text;
+    } else {
+      el.removeAttribute('data-i18n-skip');
+      el.textContent = text;   // 观察器随后会把它翻成当前语言
+    }
+  }
+
   /** 填专辑简介（showTrackDetail 的异步一半） */
   async function fillAlbum(wrap, t) {
     const sec = $('[data-sec="album"]', wrap);
     if (!sec) return;
     if (!Netease.ready) {
       sec.hidden = false;
-      $('[data-h]', sec).textContent = '专辑简介';
-      $('[data-body]', sec).textContent = '离线状态下无法获取简介。';
+      setMaybeRemoteText($('[data-h]', sec), '专辑简介', false);
+      setMaybeRemoteText($('[data-body]', sec), '离线状态下无法获取简介。', false);
       return;
     }
     /* 老曲目对象可能没有 albumId（升级前存进队列的），先补一次 */
@@ -5362,8 +5392,8 @@
     if (!t.albumId) {
       /* 有专辑名却没有 id（上游没给）—— 说清楚，不留空白 */
       sec.hidden = false;
-      $('[data-h]', sec).textContent = '专辑简介';
-      $('[data-body]', sec).textContent = '这首曲目没有带上专辑信息，取不到简介。';
+      setMaybeRemoteText($('[data-h]', sec), '专辑简介', false);
+      setMaybeRemoteText($('[data-body]', sec), '这首曲目没有带上专辑信息，取不到简介。', false);
       return;
     }
     try {
@@ -5378,22 +5408,39 @@
          * 否则「心动一半」会在一屏里出现两次。这时这行就只剩日期与公司，
          * 所以补一个「专辑」前缀，让它单独看也说得通。
          */
-        if (!t.album || t.album === t.title) bits.push('专辑');
-        if (a.publishTime) bits.push(new Date(a.publishTime).toLocaleDateString());
+        /* 前缀是本 App 的界面文案，整行却要 skip（后面还有公司名），
+           所以在这里显式翻译，而不是靠观察器 */
+        if (!t.album || t.album === t.title) bits.push(TT('专辑'));
+        /*
+         * 日期按界面语言显式选 locale（1.4.2 审查 L-2）：
+         * 无参 toLocaleDateString() 跟随**宿主系统** locale，中文系统的
+         * WebView 默认 zh-CN —— 英文界面下这一格会显示 `2020/5/17`，
+         * 与旁边已经翻成英文的「Album / 网易云 · 在线」明显不搭。
+         * 日期串里只有数字和斜杠，i18n 观察器没法把它转成另一种格式，
+         * 只能从源头给对 locale。
+         */
+        if (a.publishTime) {
+          const loc = (window.I18n && window.I18n.lang === 'en') ? 'en-US' : 'zh-CN';
+          bits.push(new Date(a.publishTime).toLocaleDateString(loc));
+        }
         if (a.company) bits.push(a.company);
         sub.textContent = bits.join(' · ');
       }
       sec.hidden = false;
-      $('[data-h]', sec).textContent = '专辑简介';
+      /*
+       * 标题「专辑简介」是本 App 的界面文案 → 要翻；
+       * 正文 a.description 是上游数据 → 禁止翻译（H-2）。
+       */
+      setMaybeRemoteText($('[data-h]', sec), '专辑简介', false);
       if (a.description) {
-        $('[data-body]', sec).textContent = a.description;
+        setMaybeRemoteText($('[data-body]', sec), a.description, true);
       } else {
-        $('[data-body]', sec).textContent = '这张专辑没有提供简介。';
+        setMaybeRemoteText($('[data-body]', sec), '这张专辑没有提供简介。', false);
       }
     } catch (e) {
       if (!wrap.isConnected) return;
       sec.hidden = false;
-      $('[data-h]', sec).textContent = '专辑简介';
+      setMaybeRemoteText($('[data-h]', sec), '专辑简介', false);
       const err = $('[data-err]', sec);
       if (err) {
         err.hidden = false;
@@ -5408,8 +5455,8 @@
     if (!sec) return;
     if (!Netease.ready) {
       sec.hidden = false;
-      $('[data-h]', sec).textContent = '歌手简介';
-      $('[data-body]', sec).textContent = '离线状态下无法获取简介。';
+      setMaybeRemoteText($('[data-h]', sec), '歌手简介', false);
+      setMaybeRemoteText($('[data-body]', sec), '离线状态下无法获取简介。', false);
       return;
     }
     /* 同上：老曲目对象可能没有 artistIds，先补一次 */
@@ -5418,8 +5465,8 @@
     const ids = (t.artistIds || []).slice(0, 3);   // 合唱最多取前三位，避免刷屏
     if (!ids.length) {
       sec.hidden = false;
-      $('[data-h]', sec).textContent = '歌手简介';
-      $('[data-body]', sec).textContent = '这首曲目没有带上歌手信息，取不到简介。';
+      setMaybeRemoteText($('[data-h]', sec), '歌手简介', false);
+      setMaybeRemoteText($('[data-body]', sec), '这首曲目没有带上歌手信息，取不到简介。', false);
       return;
     }
     try {
@@ -5428,8 +5475,8 @@
       const good = list.filter((x) => x && x.briefDesc);
       sec.hidden = false;
       if (!good.length) {
-        $('[data-h]', sec).textContent = '歌手简介';
-        $('[data-body]', sec).textContent = '这位歌手没有提供简介。';
+        setMaybeRemoteText($('[data-h]', sec), '歌手简介', false);
+        setMaybeRemoteText($('[data-body]', sec), '这位歌手没有提供简介。', false);
         return;
       }
       /*
@@ -5439,7 +5486,13 @@
        */
       const h = $('[data-h]', sec);
       const body = $('[data-body]', sec);
-      h.textContent = good.length > 1 ? '歌手简介' : good[0].name;
+      setMaybeRemoteText(h, good.length > 1 ? '歌手简介' : good[0].name, good.length <= 1);
+      /*
+       * 正文整段是上游数据 → 先给容器挂上 skip 属性，再往里写。
+       * 属性挂在容器上而不是每个子节点上：inSkip() 会向上遍历祖先，
+       * 一处覆盖整棵子树（<strong> 里的歌手名、<br>、每个 briefDesc）。
+       */
+      body.setAttribute('data-i18n-skip', '');
       body.textContent = '';
       good.forEach((ar, i) => {
         if (i > 0) body.appendChild(document.createElement('br'));
@@ -5453,7 +5506,7 @@
     } catch (e) {
       if (!wrap.isConnected) return;
       sec.hidden = false;
-      $('[data-h]', sec).textContent = '歌手简介';
+      setMaybeRemoteText($('[data-h]', sec), '歌手简介', false);
       const err = $('[data-err]', sec);
       if (err) {
         err.hidden = false;
@@ -6150,6 +6203,23 @@
           b.classList.toggle('loading', on);
           b.disabled = on;
         }
+      };
+      /*
+       * 原生侧「权限回调回来时挂起的 PermissionRequest 已经没了」时调这个，
+       * 让 UI 回到可点状态（见下方全局兜底定义的注释）。
+       *
+       * **必须定义在闭包里**（1.4.2 审查 M-1）：`busy` 是这里面的局部变量，
+       * 上一版把这个函数放在全局作用域，只能清 DOM 的 class/disabled，
+       * 碰不到 `busy` —— 结果是「按钮看着能点、点了没反应」：
+       * 视觉 idle、逻辑仍 busy，`runIdentify` 一进来就被 `if (busy) return` 吞掉。
+       * 把定义搬进来就能直接调 setBusy(false)，两边状态一起复位。
+       */
+      window.__rippleMicLost = function () {
+        try {
+          setBusy(false);          // 视觉态 + busy 一起复位（这条是 M-1 的关键）
+        } catch (e) {}
+        toast('需要麦克风权限才能识曲', '权限已授予，请再点一次识曲', 'warn');
+        if (window.Log) Log.add('IDENTIFY', 'native mic request lost → UI + busy reset');
       };
 
       const runIdentify = async () => {
@@ -7708,7 +7778,7 @@
         ? `<div class="search-done">${esc(TT('已经到底了 · 共 {n} 首', { n: total }))}</div>` : '';
     }
     return `<button class="search-more" id="searchMore" type="button">
-      加载更多<span>${sess.loaded} / ${total}</span></button>`;
+      ${esc(TT('加载更多'))}<span>${sess.loaded} / ${total}</span></button>`;
   }
 
   /** 把一批新单曲追加到现有列表（不重建已有节点，滚动位置不变） */
@@ -9266,6 +9336,14 @@
    * 这里只做两件事：把识别按钮的转圈态复位、给一句可读的提示。
    * **不 reload 页面**（那会丢掉正在播放的歌和所有界面状态）。
    */
+  /*
+   * 兜底定义（DOM-only）。正常路径下会被 bindIdentify 闭包里那份**覆盖** ——
+   * 闭包版能同时复位 `busy`，是真正要用的那个（1.4.2 审查 M-1）。
+   *
+   * 为什么还要留这一份：`bindIdentify()` 在 `!R.available()` 或找不到按钮时
+   * 会提前 return，那时闭包版根本没被定义；原生侧照样可能调过来，
+   * 没有兜底就会抛 TypeError。那种情况下本就不存在 busy 状态，只清 DOM 无害。
+   */
   window.__rippleMicLost = function () {
     try {
       /* 两颗按钮都要复位（侧栏那颗 + 顶栏那颗，见 bindIdentify 的注释） */
@@ -9278,7 +9356,7 @@
       }
     } catch (e) {}
     toast('需要麦克风权限才能识曲', '权限已授予，请再点一次识曲', 'warn');
-    if (window.Log) Log.add('IDENTIFY', 'native mic request lost → UI reset');
+    if (window.Log) Log.add('IDENTIFY', 'native mic request lost → UI reset (fallback)');
   };
 
   /* 原生申请权限后会回调这里，让设置页立刻显示真实状态 */

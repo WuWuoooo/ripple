@@ -130,6 +130,16 @@ function load(opt) {
   win.setTimeout = setTimeout;
   win.clearTimeout = clearTimeout;
 
+  /*
+   * 提交链路的桩（1.4.2 / 沿袭 N-15）。
+   *
+   * `available()` 现在除了「能听」还要判「能交」——mode 必须是 native 或
+   * proxy，否则按钮不该显示（以前会显示出来、点完转 6 秒再报「在线功能未启用」）。
+   * 测试默认给 native（这是桌面端 / APK 的常态），需要验证「不可用」的用例
+   * 传 `neteaseMode: 'none'` 显式覆盖。
+   */
+  win.Netease = { mode: o.neteaseMode === undefined ? 'native' : o.neteaseMode };
+
   /* 指纹引擎：createBuffer 返回一个「已就绪」的假 Module，并记录输入 */
   win.RippleAFP = {
     createBuffer: () => ({
@@ -235,6 +245,26 @@ test('available：桌面桥齐全时返回 true（这是 B-1 的前提：按钮�
   const { win } = load({ native: { captureAudio: () => Promise.resolve({ ok: true, pcm: fakePcm(), silent: false }) } });
   assert.equal(win.Recognize.available(), true);
   assert.equal(win.Recognize.desktopCaptureReady(), true);
+});
+
+/*
+ * N-15（1.4.0-2 报出、1.4.2 修）：光能听不够，还得能交。
+ *
+ * 以前 available() 只判「引擎 + 麦克风 + 桌面端排除」三件事，不判提交链路。
+ * mode 为 'none'（在线功能没启用）时按钮照样显示，用户点下去录满 6 秒，
+ * 最后一步才抛「在线功能未启用」—— 白等一轮还以为是识别不准。
+ */
+test('available：在线功能未启用（mode=none）时返回 false，不给点了必失败的按钮', () => {
+  const { win } = load({
+    neteaseMode: 'none',
+    native: { captureAudio: () => Promise.resolve({ ok: true, pcm: fakePcm(), silent: false }) },
+  });
+  assert.equal(win.Recognize.available(), false);
+});
+
+test('available：proxy 通道（网页版 / 桌面端走 server.js）也算可用', () => {
+  const { win } = load({ neteaseMode: 'proxy', mic: true });
+  assert.equal(win.Recognize.available(), true);
 });
 
 test('available：没有指纹引擎时返回 false（引擎都没起来，按钮不该出现）', () => {

@@ -66,3 +66,5 @@ desktop/src-tauri/gen/
 # ---------- Rust 通用 ----------
 **/*.rs.bk
 Cargo.lock.orig
+Ripple-1.4.2-linux-aarch64.tar.gz
+Ripple_1.4.2_arm64.deb

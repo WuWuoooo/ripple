@@ -97,7 +97,11 @@ jobs:
       # 让人看见「本轮少跑了 8 条」而不是无声通过。
       - name: 安装 jsdom（N-8：让 i18n 回调层 8 条用例在 CI 上真跑）
         run: |
-          npm install --prefix "$RUNNER_TEMP/jsdom" --no-save --no-audit --no-fund jsdom \
+          # 1.4.2 审查 M-7：jsdom 必须**钉版本**。以前不写版本号，CI 每次拉最新
+          # major，而 jsdom 改过 runScripts / resources 的默认行为 —— 一旦 breaking，
+          # 8 条回调层用例会整体变红或假绿，根因却和 Ripple 代码无关。
+          # 升级时请本机先跑 `RIPPLE_JSDOM=... bash tests/run.sh` 验证再改这里。
+          npm install --prefix "$RUNNER_TEMP/jsdom" --no-save --no-audit --no-fund jsdom@26.1.0 \
             && echo "RIPPLE_JSDOM=$RUNNER_TEMP/jsdom/node_modules/jsdom" >> "$GITHUB_ENV" \
             && node -e "const {JSDOM}=require(process.env.RIPPLE_JSDOM); new JSDOM('<p>x</p>'); console.log('jsdom OK')" \
             || echo "::warning::jsdom 装不上，i18n 回调层 8 条会被 skip（下面的 skip 闸会因此判红）"
@@ -119,13 +123,15 @@ jobs:
             # N-8 上线后 tests/run.sh 会把「skipped > 0」判为失败（这正是它的目的：
             # 挡住「关键断言在 CI 上根本没跑却报全绿」）。但浏览器装不上是**环境
             # 受限**，不是代码有问题 —— 让它硬失败会制造一个永久红点，反而训练
-            # 大家忽略 CI。所以这里显式开豁免，同时**保留上面那条 warning**：
+            # 大家忽略 CI。所以这里显式放宽，同时**保留上面那条 warning**：
             # 让「这轮少跑了两条」这件事在日志里留下痕迹，而不是无声无息。
             #
-            # 注意这是**条件豁免**，不是全局放宽：只要 chromium 装上了（正常情况），
-            # 这一行就不会执行，skip 闸照旧严格 —— 包括 jsdom 缺失导致的 i18n skip
-            # 依旧会判红（本仓库刻意不引 npm 依赖，那条必须让人看见）。
-            echo "RIPPLE_ALLOW_SKIP=1" >> "$GITHUB_ENV"
+            # 1.4.2 审查 M-4：这里原来是 `RIPPLE_ALLOW_SKIP=1` —— 一个**全局布尔
+            # 开关**，一开就把全部 8 条 skip 放行（含 jsdom 的 3 条元测试），
+            # 与下面这段注释自称的「条件豁免」直接矛盾，实测也确实全放过去了。
+            # 现在改成**数字上限**：只放行浏览器那 2 条，jsdom 那 8 条一旦缺失
+            # 仍然红（本仓库刻意不引 npm 依赖，那条必须让人看见）。
+            echo "RIPPLE_MAX_SKIP=2" >> "$GITHUB_ENV"
           else
             echo "CHROME_PATH=$CHROME_BIN" >> "$GITHUB_ENV"
             echo "已安装 Chrome：$CHROME_BIN"

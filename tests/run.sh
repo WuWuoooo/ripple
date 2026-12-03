@@ -9,7 +9,8 @@
 #
 # 跑法：
 #   bash tests/run.sh
-#   RIPPLE_ALLOW_SKIP=1 bash tests/run.sh     # 明知会 skip 时的显式豁免
+#   RIPPLE_MAX_SKIP=2 bash tests/run.sh       # 允许多少条 skip（默认 0）
+#   RIPPLE_JSDOM=<dir>/node_modules/jsdom bash tests/run.sh   # 补上 i18n 那 8 条
 #
 # ---------------------------------------------------------------------------
 # 为什么这个脚本不再用 `exec node --test`，而是「先捕获输出再断言」（N-8）
@@ -121,16 +122,52 @@ skipped="${skipped:-0}"
 echo ""
 echo "汇总：tests=$total skipped=$skipped"
 
+# ---------------------------------------------------------------------------
+# skip 闸（1.4.0 审查 N-8 立，1.4.2 审查 M-4 收紧）
+#
+# N-8 当时的毛病是「有 skip 就红」，方向对；但豁免写成了
+# `RIPPLE_ALLOW_SKIP=1` 这个**全局布尔开关** —— 一开就把全部 8 条放行，
+# 包括 jsdom 缺失导致的 3 条元测试。而 CI 注释自称是「条件豁免」：
+# 只有「chromium 装不上」这一种环境受限才开，jsdom 那 8 条必须照旧判红。
+# 实测（审查报告 M-4）：不加开关 exit 1，加开关 exit 0，8 条全过 ——
+# 与注释直接矛盾，等于给 N-8 的防线留了一个能一次全开的旁路。
+#
+# 现在的规矩：
+#   · 默认上限 0 —— 一条都不许 skip；
+#   · CI 在「chromium 装不上」时只放行 **2 条浏览器用例**（RIPPLE_MAX_SKIP=2），
+#     不可能顺带放过 jsdom 那 8 条；
+#   · 超阈值照样红，并把两类依赖分开提示，排障时不用自己数日志。
+# ---------------------------------------------------------------------------
+max_skip="${RIPPLE_MAX_SKIP:-0}"
+
 if [ "$skipped" -gt 0 ]; then
-  if [ "${RIPPLE_ALLOW_SKIP:-0}" = "1" ]; then
-    echo "⚠️  有 $skipped 条测试被 skip —— 已通过 RIPPLE_ALLOW_SKIP=1 显式豁免" >&2
-    echo "   注意：豁免只是让本次不红，被 skip 的断言**依旧没有执行**。" >&2
+  # 按文件段统计 skip，区分「缺 jsdom」与「缺 Chrome」两类环境问题。
+  # 解析不到就当作 0（这两个数字只用于提示，不参与放行判定）——
+  # 真正的判据是上面的总 skipped 与阈值，不会被这里的解析失败带偏。
+  # node --test 的 spec reporter 给每条被 skip 的用例打一行，行首是 `﹣`，
+  # 后面跟着用例名与 skip 原因。jsdom 那 8 条的 reason 统一含「jsdom 不可用」，
+  # 按这个串数最直接 —— 不依赖每个文件的汇总行（实测那种汇总行并不打印）。
+  jsdom_skip="$(awk '/^﹣ / && /jsdom/ { n++ } END { print n + 0 }' "$log")"
+  jsdom_skip="${jsdom_skip:-0}"
+
+  if [ "$skipped" -le "$max_skip" ]; then
+    echo ""
+    echo "⚠️  有 $skipped 条测试被 skip —— 未超过上限 $max_skip（RIPPLE_MAX_SKIP）" >&2
+    echo "   注意：放行只让本次不红，被 skip 的断言**依旧没有执行**。" >&2
+    if [ "$jsdom_skip" -gt 0 ]; then
+      echo "   其中 i18n 段 $jsdom_skip 条（缺 jsdom，请检查 RIPPLE_JSDOM）" >&2
+    fi
   else
-    echo "❌ 有 $skipped 条测试被跳过 —— CI 上不允许静默 skip（1.4.0 审查 N-8）" >&2
-    echo "   典型原因：缺 jsdom（tests/i18n.test.js 的 8 条回调层用例，含 3 条元测试）" >&2
-    echo "   或缺 Chrome（卡拉OK/封面两条真浏览器用例）。请补依赖；" >&2
-    echo "   确实需要豁免时显式跑：RIPPLE_ALLOW_SKIP=1 bash tests/run.sh" >&2
-    # 即便 node 自己全绿，只要有 skip 就红 —— 这正是本条要立的规矩
+    echo "" >&2
+    echo "❌ 有 $skipped 条测试被跳过，超过上限 $max_skip（1.4.0 审查 N-8 / 1.4.2 审查 M-4）" >&2
+    if [ "$jsdom_skip" -gt 0 ]; then
+      echo "   · i18n 段 $jsdom_skip 条：缺 jsdom，把它装到任意目录并用" >&2
+      echo "     RIPPLE_JSDOM=<dir>/node_modules/jsdom 指过去（这 $jsdom_skip 条含元测试，不能豁免）" >&2
+    fi
+    echo "   · 其余多为缺 Chrome：卡拉OK填充 / 封面取色两条真浏览器用例。" >&2
+    echo "   两类环境依赖必须分开看，所以不要用一个全局开关一起放行 ——" >&2
+    echo "   确需放宽时给**具体数字**：RIPPLE_MAX_SKIP=<允许条数> bash tests/run.sh" >&2
+    # 即便 node 自己全绿，skip 超过上限就红 —— 这正是本条要立的规矩
     exit 1
   fi
 fi

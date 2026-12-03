@@ -859,6 +859,12 @@
     "取歌手简介失败：": "Couldn't load the artist description: ",
     "专辑 id 不合法": "Invalid album id",
     "歌手 id 不合法": "Invalid artist id",
+    /* 1.4.2 审查 M-3：这两句写在 app.js 的**模板字符串**里
+       （`<summary>技术信息</summary>` / `<button>知道了</button>`），
+       而 i18n 覆盖率测试旧的抽取逻辑见 ${ 就整条跳过，于是它俩一直没被发现。
+       现在测试补了模板串内 `>中文<` 的抽取，词条也一并补上。 */
+    "技术信息": "Technical details",
+    "知道了": "Got it",
 
     /* ===== 1.4.1：评论分页（加载更多）=====
        用户报「评论区只显示部分评论，没有加载更多按钮」。
@@ -869,5 +875,65 @@
     "加载中…": "Loading…",
     "加载失败，点按钮重试": "Failed to load — tap to retry",
     "已经到底了 · 共 {n} 条": "That's all · {n} total",
+
+    /* ===== 1.4.2 审查 M-3 扩大战果：模板串里的 HTML 文案 =====
+       上面那条 M-3 只点出「技术信息」「知道了」两句，但把抽取范围补全之后
+       （i18n.test.js 现在会扫反引号模板串里 `>中文<` 的文本节点），
+       一次暴露出 30 条从没被扫描过的静态文案 —— 扫码登录、播放设置面板、
+       状态栏歌词设置、关于页、更新安装弹窗，全都是「模板里写死的中文」。
+       它们以前在英文界面下一直回落到中文，只是没被测试看见。
+       这一组是补齐，不是新增功能。 */
+
+    /* 扫码登录 */
+    "扫码登录": "Scan to sign in",
+    "用手机上的网易云 App 扫，扫完在手机上点确认。":
+      "Scan it with the NetEase Cloud app on your phone, then confirm there.",
+    "刷新二维码": "Refresh QR code",
+
+    /* 播放设置面板（「⋯」） */
+    "分享": "Share",
+    "分享这首歌": "Share this song",
+    "复制链接": "Copy link",
+    "音量与音质": "Volume and quality",
+
+    /* 评论区 */
+    "评论读取失败": "Couldn't load comments",
+    "加载更多": "Load more",
+
+    /* 状态栏歌词设置 */
+    "颜色": "Color",
+    "当前颜色": "Current color",
+    "外观": "Appearance",
+    "位置": "Position",
+    "恢复默认位置": "Reset position",
+    "回到状态栏下方居中": "Back to centered under the status bar",
+    "锁定": "Lock",
+    "使用这个颜色": "Use this color",
+
+    /* 通用弹窗按钮 */
+    "取消": "Cancel",
+    "确定": "OK",
+
+    /* 日志 / 文件 */
+    "文件位置：": "File location: ",
+    "复制": "Copy",
+
+    /* 更新安装 */
+    "下载完成": "Download complete",
+    "点击下面的按钮会打开系统安装界面，按提示完成即可；":
+      "Tap the button below to open the system installer and follow the prompts;",
+    "系统可能会先要求允许本应用「安装未知应用」。":
+      "Your system may first ask you to allow this app to install unknown apps.",
+    "稍后": "Later",
+    "去安装": "Install",
+
+    /* 关于页（多行段落） */
+    "一个会呼吸的手机音乐播放器。": "A breathing music player for your phone.",
+    "第三方客户端，不提供任何音乐资源，不绕过会员与版权限制。":
+      "A third-party client. It provides no music content and circumvents no membership or copyright restrictions.",
+    "在线内容版权归网易云音乐及权利人所有。":
+      "Online content is copyrighted by NetEase Cloud Music and its rights holders.",
+    "图标与示例音频为本项目原创，仅用于演示。":
+      "Icons and sample audio are original to this project and used for demonstration only.",
   });
 })(window);
