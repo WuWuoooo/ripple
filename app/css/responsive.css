@@ -797,3 +797,81 @@ html.lang-en .set-row .tx span,
 html.lang-en .opt-row .tx span,
 html.lang-en .empty p,
 html.lang-en .about-note{font-size:10.5px}
+
+/* ===========================================================================
+ * 8. 后台隐形期（html.bg-idle）—— 1.4.4
+ * ===========================================================================
+ *
+ * 场景：App 退到后台继续放歌。此时用户看不到任何画面，但页面里这些开销
+ * 一律照跑，而且全都是**合成器层面**的常驻成本：
+ *   · .ambient i 的 drift 26s infinite（三个元素一直在动 → 合成层一直在重算）
+ *   · .grain 的整屏 mix-blend-mode:overlay（每帧一次全屏混合）
+ *   · .np-bg 的 blur(44px)（整屏离屏重采样）
+ *   · 36 处 backdrop-filter（每个都是一次离屏重采样）
+ *
+ * ## 它与「WebView 置 INVISIBLE」的关系（重要，别重复踩）
+ *
+ * 1.4.4 原本还做了一层：在 onPause 里给 WebView 设 INVISIBLE，指望它
+ * 停掉合成器。**A/B 对照推翻了这条** —— 进后台时宿主窗口自己已经是
+ * mWindowVisibility=8（GONE），Chromium 早就停了合成，再设 INVISIBLE
+ * 只改了个 View 标志，后台 Graphics 从 19384 只降到 19272（-0.6%，噪声内）。
+ * 那层已经删掉，只剩下面这个纯 CSS 的兜底。
+ *
+ * 这一层仍然保留，是因为它管的是**另一件事**：网页自己主动把会持续
+ * 重算的样式停掉。哪怕系统还留着合成器，被暂停的动画与去掉的滤镜
+ * 也让它没东西可合成；而且它不依赖任何 ROM 行为，是确定性的。
+ *
+ * ## 为什么用独立的类，不复用 perf-low
+ *
+ * perf-low 是「这台机器弱」的**硬件结论**，写进了 localStorage；bg-idle 是
+ * 「此刻看不见」的**临时状态**，回前台必须原样恢复。混用会出现两种坏结果：
+ *   ① 后台一次就把用户的高画质永久降级；
+ *   ② 用户手动选了 low，回前台还得再判断一次该不该恢复。
+ *
+ * ## 为什么不禁用 animation 全局
+ *
+ * `animation:none!important` 会连带杀掉歌词换句的入场动画 —— 回前台时
+ * 如果恰好停在换句瞬间，那一句会直接跳出来。所以只关**无限循环**的装饰动画，
+ * 有限次的过渡动画留着（它们本来就会自己结束）。
+ */
+html.bg-idle .ambient i,
+html.bg-idle .grain,
+html.bg-idle .art .ripple,
+html.bg-idle .eq i,
+html.bg-idle .tb-btn.loading,
+html.bg-idle .rail-fold.loading{
+  animation-play-state:paused!important;
+}
+html.bg-idle .grain{display:none}
+html.bg-idle .ambient{filter:none;opacity:.24}
+/*
+ * 玻璃与播放页背景：后台不需要任何视觉效果。
+ * 用 background 实色兜底而不是 opacity:0 —— 万一用户回前台的瞬间
+ * 类还没摘掉，至少看到的是完整界面而不是一片透明。
+ */
+html.bg-idle .glass,
+html.bg-idle .tabbar,
+html.bg-idle .dock-inner,
+html.bg-idle .np-sheet,
+html.bg-idle .toast,
+html.bg-idle .acct,
+html.bg-idle .hero,
+html.bg-idle .np-top .cir,
+html.bg-idle .c-card .c-k,
+html.bg-idle .c-card .c-play,
+html.bg-idle .gcard .pl,
+html.bg-idle .cmt-hd,
+html.bg-idle .sheet-mask{
+  -webkit-backdrop-filter:none!important;
+  backdrop-filter:none!important;
+}
+html.bg-idle .np-bg{filter:none!important}
+/* 后台不需要提升任何合成层 */
+html.bg-idle .ambient,
+html.bg-idle .ambient i{will-change:auto!important}
+html.bg-idle .np,
+html.bg-idle .np.animating,
+html.bg-idle .np-sheet,
+html.bg-idle .np-sheet.animating,
+html.bg-idle .sheet-mask,
+html.bg-idle .sheet-mask.animating{will-change:auto!important}

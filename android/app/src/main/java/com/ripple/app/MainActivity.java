@@ -1732,6 +1732,20 @@ public class MainActivity extends Activity {
             if (o != null) o.setAppBackground(true);
         } catch (Throwable ignored) {
         }
+        /*
+         * 为什么这里**不**调 web.setVisibility(INVISIBLE)（1.4.4 实测结论）。
+         *
+         * 这条曾经做过，被 A/B 对照推翻了：改动确实生效（dumpsys 里 WebView 的
+         * View 标志从 VFEDHVC 变成 IFEDHVC），但后台 Graphics 从 19384 只降到
+         * 19272（-112 KB，0.6%），落在采样噪声里。
+         *
+         * 根因：进后台时宿主窗口自己已经是 mWindowVisibility=8（GONE），
+         * Chromium 早就停了合成器。再对 WebView 调 INVISIBLE，等于对一个
+         * 已经停下的合成器下命令 —— 系统本来就已经不画它了。
+         *
+         * 保留这段注释而不是彻底删掉，是因为「再加一次 INVISIBLE 应该能省」
+         * 是很容易再想一遍的直觉，这里把实测数字钉死，省下一次重复劳动。
+         */
         try {
             if (web != null) {
                 /*
@@ -1771,6 +1785,13 @@ public class MainActivity extends Activity {
         }
         try {
             if (web != null) {
+                /*
+                 * 回到前台：恢复计时器。
+                 *
+                 * 这里**没有**配套的 setVisibility(VISIBLE) —— 后台时我们根本
+                 * 没把它设成 INVISIBLE（理由见 onPause 里那段实测注释）。
+                 * 加一条对称的调用只会让人误以为「有一对开关」，实际是空操作。
+                 */
                 web.resumeTimers();
                 web.onResume();
             }

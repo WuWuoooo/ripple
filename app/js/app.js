@@ -239,7 +239,36 @@
      * 回前台再重建并立刻对齐一次时间轴。
      */
     startTicker();
+    /*
+     * 先按当前可见性对齐一次：visibilitychange 只在**变化**时触发，
+     * 而页面完全可能在隐藏状态下加载完成（从通知栏的播放控件拉起、
+     * 或冷启动后立刻被切走），那种情况下首帧就该是 bg-idle 态。
+     */
+    try {
+      document.documentElement.classList.toggle('bg-idle', document.hidden);
+    } catch (e) {}
     document.addEventListener('visibilitychange', () => {
+      /*
+       * 后台隐形期（1.4.4）：摘掉/挂上 html.bg-idle。
+       *
+       * 为什么要这个类：App 在后台放歌时用户看不到画面，但 .ambient 的
+       * drift 无限循环、.grain 的整屏 mix-blend-mode、.np-bg 的 blur(44px)、
+       * 36 处 backdrop-filter 全都还在占着合成器 —— 这些在后台没有任何
+       * 视觉产出，纯属白烧显存和 GPU。完整取证见
+       * docs/内部文档/项目内存占用测试.md。
+       *
+       * 注意它**不是**某个原生改动的配套（1.4.4 期间试过在 onPause 里给
+       * WebView 设 INVISIBLE，A/B 实测证明没用、已删除，详见
+       * responsive.css 里那段）。这条纯 CSS 的独立性正是它的价值：
+       * 不依赖任何 ROM 行为，也不需要原生侧配合。
+       *
+       * 为什么不去动 perf-low：perf-low 是「这台机器弱」的硬件结论（写进
+       * localStorage、影响用户的画质选择），bg-idle 是「此刻看不见」的临时
+       * 状态，回前台必须原样恢复。混用会让用户因为切了一次后台就被永久降级。
+       */
+      try {
+        document.documentElement.classList.toggle('bg-idle', document.hidden);
+      } catch (e) {}
       if (document.hidden) {
         clearInterval(App._tickTimer);
         App._tickTimer = null;

@@ -8,6 +8,157 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.4.4 — Twenty-first Version
+
+- While music plays in the background, decorative animations and full-screen filters are suspended: measured compositor frames in the background dropped from 298 to 62 (about -70%)
+- What gets suspended is what nobody can see but the browser keeps computing: the ambient blob loops, the full-screen grain blend, the player-page blur, and 36 backdrop filters
+- This only applies in the background and is fully restored on return; it is independent of the quality preset, so it never permanently downgrades a user
+- Added 17 regression tests, 3 of them meta-tests — 3 more exist specifically to pin down judgements that measurement refuted
+- Two of the three changes this round were **refuted by my own measurements and reverted**; both are documented with the data in the details below (more useful than the change itself)
+
+---
+
+## 1.4.4 details (technical record)
+
+> **No external review report this round.** The trigger was an on-device memory measurement:
+> `docs/内部文档/项目内存占用测试.md` (vivo V2425A, 1.4.2, playing in the background throughout).
+>
+> I implemented three changes from reasoning, then A/B-tested each one — **only one survived**.
+> What matters here is not *what changed* but **which two judgements were wrong, and why**.
+
+### ① Refuting the report's premise
+
+The report proposes calling `webView.destroy()` when the app goes to the background or enters a
+freeform window, with `onPause()` as a fallback.
+
+**Neither holds here**, because Ripple's player is the `<audio>` element inside the web page:
+
+| Check | Measured | Meaning |
+|---|---|---|
+| `.so` files inside the APK | 0 | no native decoding library |
+| `MediaPlayer`/`MediaCodec`/`AudioTrack` in `PlaybackService` | 0 | the service makes no sound; it only drives the notification and MediaSession |
+| Playback implementation | `new Audio()` ×3 in `player.js` | decoding runs in the web view's renderer process |
+
+**Destroying the WebView cuts the music**, so "keep playing while destroying the WebView" is not a
+premise that exists in this architecture. The report also mentions "the FFmpeg audio decoder
+releasing/rebuilding" — `vendor/afp.js` here is the **fingerprint engine for song identification** and
+never touches playback decoding; that observation was an artefact of the background EGL counter
+dropping to zero.
+
+Magnitude correction too: the report's "total Pss ≈ 147 MB" counted only the host process and missed
+the renderer (120~134 MB); the real figure is 227~249 MB.
+
+### ② The one change that survived: `html.bg-idle`
+
+The idea: while playing in the background the user sees nothing, yet all of this keeps running — and
+all of it is **compositor-level**:
+
+| Cost | Location |
+|---|---|
+| `.ambient i` with `drift 26s infinite` | `base.css` |
+| `.grain` full-screen `mix-blend-mode:overlay` | `base.css` |
+| `.np-bg` `blur(44px)` | `base.css` |
+| 36 `backdrop-filter`s | four CSS files |
+
+Implementation: toggle `bg-idle` on `<html>` from `document.hidden`; the CSS pauses the infinite
+decorative animations and removes those filters and `will-change` declarations.
+
+**Measured (headless Chrome + Tracing, 6-second window, compositor frames)**:
+
+| Condition | Run 1 | Run 2 | Run 3 |
+|---|---|---|---|
+| without `bg-idle` | 298 | 304 | 366 |
+| with `bg-idle` | 62 | 98 | 130 |
+
+About **-70%**, consistent across three alternating runs.
+
+Two deliberate decisions:
+
+- **Not reusing `perf-low`**: that is a hardware verdict ("this machine is weak", written to
+  localStorage, affects the user's quality choice); `bg-idle` is a temporary state ("invisible right
+  now"). Mixing them would permanently downgrade a user who switched apps once.
+- **Not a blanket `animation:none`**: it would also kill the lyric line-change entrance animation —
+  go to the background right as a line changes and that line pops in. Only the infinite decorative
+  animations are paused.
+
+### ③ First refutation: `webView.setVisibility(INVISIBLE)`
+
+The reasoning looked airtight: not drawing in the background → stop the compositor → save graphics
+memory.
+
+A/B test (same device, both playing in the background, repeated `dumpsys meminfo`):
+
+| Build | Graphics | GL mtrack |
+|---|---|---|
+| control (no INVISIBLE) | 19384 / 21188 / 19384 / 19384 | 11092 |
+| change (with INVISIBLE) | 18132 / 20308 / 18356 / 19272 | 9400~10580 |
+
+**A 112 KB difference (0.6%) — inside the noise.**
+
+And the change *did* take effect: in `dumpsys activity top` the WebView's view flags went from
+`VFEDHVC..` to `IFEDHVC..` (V→I). So it was not "the code didn't run" — **the premise was wrong**:
+
+> When the app goes to the background the host window is already `mWindowVisibility=8` (GONE) and
+> Chromium has already stopped its compositor. Setting INVISIBLE on the WebView afterwards is
+> commanding a machine that has already stopped.
+
+The layer was removed, but **the measured numbers were left in the code**, because "adding INVISIBLE
+again should save memory" is a very easy thought to have twice.
+
+### ④ Second refutation (the counter-intuitive one): "lazy decode" of the afp wasm
+
+Original design: `afp-wasm.js` `atob`s 308 KB of base64 into a 231 KB `Uint8Array` at the top of
+`index.html`, then builds a Blob + URL, all resident. The intuition was that decoding only when the
+user taps identify would save that ~540 KB.
+
+**Measurement says the opposite.** Real `<script src>` loading in headless Chrome (`file://`, matching
+the APK):
+
+| Page | JS heap |
+|---|---|
+| empty page | 427 KB |
+| "decode on load" build (1.4.3 as shipped) | 434 KB |
+| "lazy decode" build (my change) | **729 KB** |
+
+**Lazy decoding used 295 KB more.**
+
+A staged experiment located the cause: including the 308 KB base64 literal with **no decoding at all**
+already costs 728 KB; once `atob` runs, V8 can release the source literal and it drops back to 427 KB.
+
+> In other words: **for base64-inlined resources the "save memory" intuition is backwards.** The
+> literal itself is resident; only after decoding does the original literal become collectable.
+
+The layer was fully reverted (`git checkout HEAD -- app/vendor/afp-wasm.js app/js/recognize.js`).
+
+### ⑤ What this rework taught about method
+
+Two of the three changes came from reasoning, and both were wrong. The one that survived was also not
+settled by reasoning (its 70% came from Tracing, not from "obviously it will save").
+
+- **An A/B control is not optional.** Had I only looked at "Graphics went from 23764 down to 18132"
+  for the INVISIBLE change, I would have concluded "saved 5.6 MB" — but that drop happens anyway
+  when the app backgrounds; the control build also fell to 19384. **Any number without a control is noise.**
+- **Validate a change in a way that could refute it.** For `bg-idle` I measured compositor frames,
+  not memory, because CSS filter cost shows up as GPU time first and memory only as residue; much
+  better signal-to-noise.
+- **Leave the evidence in place for counter-intuitive conclusions.** The 434 vs 729 numbers live in
+  the test file header and the assertions, otherwise the next person will certainly think "this can
+  obviously be saved".
+
+### ⑥ Tests and guardrails
+
+- New `tests/bg-idle.test.js`: 17 tests (3 of them meta-tests)
+- 3 are **premise assertions**: no `.so` in the APK, `PlaybackService` does no decoding, the player
+  is three `<audio>` elements. If this project ever gains native playback, those turn red first
+- **3 assertions pin down refuted judgements**: INVISIBLE must not come back, lazy decoding must not
+  come back, and `onResume` must not carry a no-op symmetric call
+- 1 regression guardrail: the `if (!webPlaying)` guard in `onPause` must not disappear (it governs
+  timers, unrelated to graphics memory)
+- JS tests 377 → **394**
+- Rust unit tests: 38 (untouched this version)
+
+---
+
 ## 1.4.3 — Twentieth Version
 
 - All three packages get smaller: APK 0.86 → 0.62 MB (-28.2%), Linux tar.gz 3.46 → 2.55 MB (-26.3%), deb 2.85 → 2.47 MB (-13.1%)

@@ -30,6 +30,7 @@ dist/releases/
 *.idsig
 
 # 内部文档：本机操作手册（含本机路径 + 凭据提取方法）不进公开仓库。
+docs/内部文档/
 # 通用的维护者手册在 docs/维护者手册.md，那份**要入库** —— 它是接手者唯一的入口。
 # 审查报告（docs/code_review_record/）已脱敏后入库，见该目录的 README。
 docs/本机操作手册.md
@@ -66,5 +67,3 @@ desktop/src-tauri/gen/
 # ---------- Rust 通用 ----------
 **/*.rs.bk
 Cargo.lock.orig
-Ripple-1.4.2-linux-aarch64.tar.gz
-Ripple_1.4.2_arm64.deb
