@@ -8,7 +8,7 @@
 <p align="center">
   <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>browser / PWA</b>
   <br>
-  <b>APK 0.85 MB</b> · <b>no Gradle</b> · <b>no AndroidX</b> · <b>MIT</b>
+  <b>APK 0.62 MB</b> · <b>no Gradle</b> · <b>no AndroidX</b> · <b>MIT</b>
 </p>
 
 <p align="center">
@@ -24,7 +24,7 @@
 **Ripple is a third-party NetEase Cloud Music client.** Log in with your own account;
 the interface is a hand-drawn liquid-glass design.
 
-All three platforms share one frontend: **Android app (0.85 MB) · browser / PWA ·
+All three platforms share one frontend: **Android app (0.62 MB) · browser / PWA ·
 desktop (Windows / Linux)**.
 
 > Online content goes through NetEase's **real weapi protocol** (double AES-128-CBC plus
@@ -35,7 +35,7 @@ desktop (Windows / Linux)**.
 
 | | |
 |---|---|
-| **0.85 MB, zero native libraries** | Pure Java + WebView; there is no `.so` in the APK, so one package covers every CPU architecture (310 KB of the 0.85 MB is the audio-fingerprint wasm used by song identification — see the credits below) |
+| **0.62 MB, zero native libraries** | Pure Java + WebView; there is no `.so` in the APK, so one package covers every CPU architecture (310 KB of the 0.62 MB is the audio-fingerprint wasm used by song identification — see the credits below). The build strips source comments (`scripts/strip-comments.js`), so detailed comments never make the user's download bigger |
 | **Zero-dependency build** | No Gradle, no AndroidX, no npm, no frontend build chain. Clone it, change it, package it |
 | **Lyrics that follow the music** | All four lyric surfaces (status-bar overlay / expanded view / collapsed three lines / desktop mini window) colour in real time by **the current line's** progress |
 | **A status-bar lyric you can lock** | When locked it **does not intercept touch at all**, so it never gets in the way of using the phone |

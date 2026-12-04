@@ -8,7 +8,7 @@
 <p align="center">
   <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>浏览器 / PWA</b>
   <br>
-  <b>APK 0.85 MB</b> · <b>无 Gradle</b> · <b>无 AndroidX</b> · <b>MIT</b>
+  <b>APK 0.62 MB</b> · <b>无 Gradle</b> · <b>无 AndroidX</b> · <b>MIT</b>
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
 
 **Ripple（涟漪）是一个第三方网易云音乐客户端**，支持登录自己的账号，界面是自绘的液态玻璃风格。
 
-三端共用同一个前端：**Android App（0.85 MB）· 浏览器 / PWA · 桌面端（Windows / Linux）**。
+三端共用同一个前端：**Android App（0.62 MB）· 浏览器 / PWA · 桌面端（Windows / Linux）**。
 
 > 在线内容走网易云**真实 weapi 协议**（AES-128-CBC 双层 + textbook RSA），
 > 不是抓公开接口凑合 —— 所以搜索、歌单、每日推荐、我喜欢的表现和官方一致。
@@ -32,7 +32,7 @@
 
 | | |
 |---|---|
-| **0.85 MB，没有 native 库** | 纯 Java + WebView，APK 里没有 `.so`，所有 CPU 架构共用一个包，不需要分 ABI。体积的大头是前端与识曲指纹（310 KB 的 wasm，见下方鸣谢），不是原生代码 |
+| **0.62 MB，没有 native 库** | 纯 Java + WebView，APK 里没有 `.so`，所有 CPU 架构共用一个包，不需要分 ABI。体积的大头是前端与识曲指纹（310 KB 的 wasm，见下方鸣谢），不是原生代码。构建时会剥掉源码注释（`scripts/strip-comments.js`），所以注释写得再细也不会让用户的包变大 |
 | **零依赖构建** | 不依赖 Gradle、没有 AndroidX、没有 npm、没有前端构建链。源码 clone 下来就能改、就能打包 |
 | **歌词跟着声音走** | 四个歌词表面（状态栏浮层 / 展开整篇 / 收起三行 / 桌面小窗）都按**当前这一句**的进度实时染色 |
 | **状态栏歌词能锁定** | 锁定态**完全不拦触摸**，盖在任何 App 上都不影响你正常用手机 |

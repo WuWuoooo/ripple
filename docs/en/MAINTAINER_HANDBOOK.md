@@ -34,7 +34,7 @@
 
 | Target | Host | Code | Artifact |
 |---|---|---|---|
-| Android | Hand-written Java shell + WebView (no Kotlin, no AndroidX) | `android/` (17 classes, 10,713 lines) | `Ripple-x.y.z.apk`, ~0.85 MB (310 KB of that is the identification fingerprint wasm), no `.so`, one package for every ABI |
+| Android | Hand-written Java shell + WebView (no Kotlin, no AndroidX) | `android/` (17 classes, 10,713 lines) | `Ripple-x.y.z.apk`, ~0.62 MB (310 KB of that is the identification fingerprint wasm), no `.so`, one package for every ABI |
 | Browser / PWA | `node server.js` static hosting + `/ncm` proxy | `server.js` + `server-security.js` | None — just open the page |
 | Desktop | Tauri 2 (Windows / Linux) | `desktop/` (Rust 4,784 lines + bridge JS) | `.deb` / `.AppImage` / `.tar.gz` / setup.exe / `.zip` |
 

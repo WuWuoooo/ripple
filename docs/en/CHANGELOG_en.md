@@ -6,6 +6,144 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+---
+
+## 1.4.3 — Twentieth Version
+
+- All three packages get smaller: APK 0.86 → 0.62 MB (-28.2%), Linux tar.gz 3.46 → 2.55 MB (-26.3%), deb 2.85 → 2.47 MB (-13.1%)
+- The build now strips comments and redundant blank lines from the web sources; the sources themselves are untouched (the comments record *why* something is written that way and *what went wrong before* — they are the knowledge base)
+- Package size no longer grows with the comments: previously every explanatory paragraph also made the user's download bigger
+- Fixed the leftover blank-line problem in the shipped web assets (handled for JS, CSS and HTML)
+- Added self-checks to the stripper: the output must parse, stripping must be idempotent, and string/regex literals must be unchanged one by one — any failure fails the build
+- Added 21 regression tests for the stripper, covering escaped slashes inside regexes, URL strings, template literals, CSS strings and `white-space`, and inline-element spacing in HTML
+- Fixed the APK size figure in the README, which was stuck at 0.85 MB
+
+---
+
+## 1.4.3 details (technical record)
+
+> **No external review report this round.** Both changes came from user feedback on the shipped package:
+> ① "the app grew from 0.5 MB to 0.9 MB (+80%) — break down what is taking the space";
+> ② "why does the code inside the package have huge runs of blank lines".
+> The first led to build-time stripping, the second led to three rounds of rework on blank-line handling.
+> What is worth recording here is not *what was done* but **where my judgement was wrong the first time** — that part generalises.
+
+### ① Where the size actually went (measure before changing)
+
+Compared entry by entry from v1.1.0 to v1.4.2 (reading `compress_size` per entry with `zipfile`):
+
+| Source | Growth | Share |
+|---|---|---|
+| Song identification (new in 1.4.0) | 158,036 | 37.6% |
+| `app.js` main program | 97,266 | 23.1% |
+| Java shell (dex) | 40,423 | 9.6% |
+| Other JS | 38,371 | 9.1% |
+| Stylesheets | 37,069 | 8.8% |
+| i18n | 35,568 | 8.5% |
+| Network layer | 11,275 | 2.7% |
+| `index.html` | 6,929 | 1.6% |
+
+The compressible part is not "features" but **comments and icons**:
+
+- Of `app.js`'s 492,573 bytes, **119,734 are comments (33%)**
+- Comments are **35–45%** of the four CSS files (`base.css`: 37,636 of 91,561 bytes)
+- The three PNG icons add up to 183,324 bytes (`icon-512` alone is 127,356 — larger than the whole Java shell)
+- Conclusion: **more than half of the growth came from comments and icons**, not from features
+
+### ② Why strip at build time instead of deleting source comments
+
+Tried deleting them directly first — swapped `app/` for the comment-free version and ran the full suite:
+
+```
+pass 327   fail 29
+```
+
+**29 tests turned red.** Many tests locate source code via anchors inside comments (`bodyOf()` digs a function body out of a comment block; `i18n.test.js` uses comment boundaries for whole-block replacement). And the comments are a knowledge base: `recognize.js` records "three failed attempts (all empirically tested)", `store.js` records the migration history.
+
+So the stripping happens when copying into the build output: the sources stay untouched, only the copy that ships is slimmed down.
+
+### ③ The stripper has to prove it did not break anything
+
+`scripts/strip-comments.js` (zero dependencies) has three built-in guardrails; any failure exits non-zero:
+
+1. **Parsability** — compile once with `vm.Script` (same V8 parser as `node --check`)
+2. **Idempotence** — `strip(strip(x)) === strip(x)`, catches "first pass was not thorough"
+3. **Literal-by-literal comparison** — string and regex literals must be identical, catches `https://` being cut to `https:`
+
+These three caught **4 real bugs** during development:
+
+- The division sign in `(v / 1000)` was taken for the start of a regex, swallowing a whole block
+- `\/\/` inside a regex (escaped slashes) was taken for a line comment, breaking the regex mid-way
+- `('` in `fetch('https://x')` collapsed into a single token, cutting the URL to `https:` — this one **stays syntactically valid**, so a syntax check cannot catch it; only the literal comparison can
+- A block comment `/* … */` was taken for a regex literal, so no comment was removed at all (size only dropped 17.9%)
+
+### ④ Three rounds of rework on blank lines (the most expensive part)
+
+**Round one**: to keep crash-stack line numbers aligned with the sources, comments were replaced with **the same number of newlines**. Line numbers did line up (10598 lines in the source, 10598 in the output, every `throw` matched) — but the user opened the package and saw 41.3% blank lines.
+
+The key question: is that benefit worth it? Measured — **no**:
+
+- Removing all blank lines: the APK shrinks by only **3,050 bytes (-0.48%)**
+- Collapsing runs of blank lines into one: only **912 bytes**
+
+gzip compresses long runs of newlines extremely well. Trading 41.3% of the reading experience for 0.5% of size is clearly a bad deal. Default changed to `collapse` (runs of blank lines become one), with `--blank=keep-lines` kept for debugging scenarios that need exact line numbers.
+
+**Round two**: collapsing blank lines by text line hit the "template literal" trap — the templates are full of HTML, which naturally contains runs of blank lines, and collapsing them is **changing string content**. Rewritten to rebuild tokens, leaving `string` / `regex` tokens untouched byte for byte.
+
+That also surfaced a second bug: keeping only the newlines **swallowed the indentation** (a `space` token is "newline + indent"), squeezing the output code into an unreadable block. Fixed by keeping the indentation after the last newline.
+
+**Round three**: the user reported "CSS and HTML still have blank lines". Measured, it was worse: `base.css` 55.8%, `components.css` 59.3%, `index.html` 29.8%.
+
+But CSS / HTML whitespace rules differ from JS, so **they cannot be copied over**:
+
+- **Whitespace between inline elements in HTML is rendered content.** `<b>Ripple</b>\n<span>涟漪</span>` renders as "Ripple 涟漪"; removing the newline glues it into "Ripple涟漪", with no error anywhere. `index.html` has **11 such places**
+- **CSS strings and `white-space` declarations must not be touched** (`components.css` has 3 `pre-wrap`)
+
+So exactly one thing is done: **delete lines that contain only whitespace, never merge whitespace within a line**. That way the gap between `</b>` and `<span>` is a blank *line* rather than the only newline, and the newline survives the deletion.
+
+### ⑤ Three "false green" mutation tests (methodology lesson)
+
+To prove the guardrails really go red, I used mutation testing. **Five of the results were false** — the mutation itself had not been applied:
+
+- The replacement target had a trailing Chinese comment, so `replace` silently did not match
+- Escaping went wrong: after three layers (Python / JS / regex), what landed in the script under test was a **real newline** instead of `\n`
+- The self-check and the implementation **used two different tokenizers** (the self-check had its own quote scanner that took a quote inside a regex for the start of a string and swallowed dozens of lines → reported "literals 3182 → 750", while the stripper was actually correct)
+
+The last one is the most valuable: **a self-check with different semantics from the implementation is worse than no self-check** — it goes red in the wrong place and then gets ignored as noise. Now `tokenize()` is the single tokenizer, shared by both the stripper and its self-check.
+
+### ⑥ Four bad samples for the idempotence meta-test
+
+When constructing a "non-idempotent" mutation, I tried four samples that **looked right but were idempotent**:
+
+- `res.replace(/\n\n+/g,'\n')` — cleaned up in the first pass, unchanged in the second
+- `res + ' '.repeat(res.length % 3)` — the length modulo happened to match both rounds, converging by luck
+- `res + String.fromCharCode(10)` — the second pass's trailing-blank-line trim removes it and puts it back
+- Inserting a fixed blank line into the output — re-tokenized in the second pass and collapsed back to the threshold
+
+Common trait: they all perturb **the same rules**, and the rules absorb the perturbation. Genuine non-idempotence requires the **rules themselves** to differ between calls — finally achieved by making the collapse threshold depend on the call counter.
+
+### Tests and guardrails
+
+- JS tests 356 → **377** (new `tests/strip-comments.test.js` with 21 cases;
+  the rest are the 27 cases of `release-1.4.2.test.js` and `recognize.test.js` +2
+  already counted in 1.4.2)
+  - Measured locally with jsdom: `tests=377 skipped=0 fail=0`
+- **9 mutation checks, all genuinely red** (not decorative): restore the `Math.max` clamp /
+  delete the viewport test / delete the title's `data-i18n-skip` / delete the closure's
+  `setBusy(false)` / delete the "技术信息" entry / delete the macOS branch / drop the jsdom
+  version pin / delete the `available()` submit-path check / bring back the second `hsl2rgb`
+- Four additional mutations on the stripper (M1 CSS ignores mode / M2 delete inline
+  whitespace / M3 keep comments / M4 change the default mode) — all four turn the tests red
+- Three mutations of the id validation, one per platform (Java / server.js / netease.rs) — all red
+- `node scripts/check-manifest-consistency.js` fully green
+- `node scripts/version-facts.js --assert` fully green (8 copies consistent)
+- Real-browser render comparison (source vs output): 892 elements, `innerText`, background
+  colour, font and nav spacing all identical; the only geometry difference is the three
+  `.ambient` glow elements — they carry `animation: drift 26s infinite`, and running the
+  *same* source twice differs by the same amount
+
+---
+
 ## 1.4.2 — Nineteenth Version
 
 - Fixed the desktop window buttons (minimise/maximise/close) being pushed off-screen when the player page is collapsed, which made them unclickable
@@ -218,12 +356,11 @@ The single source of truth for the version number is `version.json` in the root 
 
 ### Tests and guardrails
 
-- JS tests 327 → **377** (new `tests/release-1.4.2.test.js` with 27 cases,
-  `tests/strip-comments.test.js` with 21, `recognize.test.js` +2;
-  id-validation assertions were extended in `release-1.4.1.test.js` without
-  adding cases, and `i18n.test.js` is still at 30 after adding the
-  template-literal extractor)
-  - Measured locally with jsdom: `tests=377 skipped=0 fail=0`
+- JS tests 327 → **356** (new `tests/release-1.4.2.test.js` with 27 cases,
+  `recognize.test.js` +2; id-validation assertions were extended in
+  `release-1.4.1.test.js` without adding cases, and `i18n.test.js` is still at
+  30 after adding the template-literal extractor)
+  - Measured locally with jsdom: `tests=356 skipped=0 fail=0`
 - **9 mutation checks, all genuinely red** (not decorative): restore the `Math.max` clamp /
   delete the viewport test / delete the title's `data-i18n-skip` / delete the closure's
   `setBusy(false)` / delete the "技术信息" entry / delete the macOS branch / drop the jsdom
