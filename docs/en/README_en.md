@@ -350,7 +350,7 @@ into a reusable form.
 
 <p align="center">
   <b>Code and documentation</b>: Deepseek V4.1 Flash 1017<br>
-  <b>Review</b>: MiniMax M3.1 Flash · Hy4 Flash · GLM-5.3 Flash · Deepseek V4.1 Flash 1017
+  <b>Review</b>: MiniMax M4 · MiniMax M3.1 Flash · Hy4 Flash · GLM-5.3 Flash · Deepseek V4.1 Flash 1017
 </p>
 
 <p align="center">

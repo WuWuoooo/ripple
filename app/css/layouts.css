@@ -140,13 +140,22 @@
   box-shadow:0 16px 30px -20px rgba(0,0,0,.9);transition:transform var(--dur) var(--ease);
 }
 .gcard:active .th{transform:scale(.97)}
-.gcard .pl{
-  position:absolute;right:8px;bottom:8px;width:28px;height:28px;border-radius:50%;
-  background:rgba(12,10,20,.5);border:1px solid rgba(255,255,255,.3);display:grid;place-items:center;
-  color:#fff;-webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);opacity:0;
-  transform:translateY(4px);transition:.25s var(--ease);
-}
-.gcard.on .pl{opacity:1;transform:none}
+/*
+ * 【L-6 / 1.4.5】这里曾有 .gcard .pl 与 .gcard.on .pl 两条规则
+ * （卡片右下角的播放按钮，28px + blur(8px)），**已删除**。
+ *
+ * 判定依据（1.4.4 审查实测）：app.js:961-967 的 gridHTML 与 :996-1002 的
+ * plGridHTML 两个模板都只产出 artHTML + <b> + <span>，**没有任何
+ * class="pl" 的元素**；index.html 里 class="pl-head" / pl-art / pl-tx
+ * 也都不是 .pl。也就是说这两条规则从来没有被匹配过。
+ *
+ * 它同时被三份降级名单维护着（base.css 的 focus-visible 与 ::after 热区、
+ * responsive.css 的 perf-low 与 bg-idle），死代码一直在增加维护面 ——
+ * 这正是删掉它的理由。
+ *
+ * 若将来恢复「卡片右下角播放按钮」：把这两条加回来，并在 gridHTML /
+ * plGridHTML 里产出对应元素，三份名单也要同步。
+ */
 .gcard b{display:block;font-size:12.5px;font-weight:560;margin:9px 2px 3px;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .gcard.on b{color:var(--accent)}

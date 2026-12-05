@@ -24,8 +24,8 @@ android {
         minSdk 24
         targetSdk 34
         // 由 android/sync-version.sh 从项目根 version.json 同步，别手改
-        versionCode 144
-        versionName '1.4.4'
+        versionCode 145
+        versionName '1.4.5'
     }
 
     signingConfigs {
@@ -64,13 +64,60 @@ android {
 /*
  * 网页源码在 ../../app，每次构建前自动同步进 assets/www，
  * 这样改完前端直接 assembleDebug 就是最新的，不用手动 cp。
+ *
+ * 【M-6 / 1.4.5】改成走注释剥离器，与官方入口 android/build-apk.sh 一致。
+ *
+ * 为什么必须改：原来这里是一个裸 `Copy`，而 build-apk.sh（CI 用的官方入口）
+ * 走 `node scripts/strip-comments.js`。两条路径的产物**不等价** ——
+ * 实测 app/ 原始 1,665,272 B vs 剥离后 1,106,248 B，差 559,024 B
+ *（APK 内 deflate 后约 26 万字节 / 约 40%）。
+ * 1.4.3 给剥离器加了三道护栏，但那三道只保护了一条构建路径，
+ * 另一条照样裸拷注释进包，体积白白大 40%。
+ *
+ * 为什么用 Exec 而不是继续 Copy：剥离器是 node 脚本，Gradle 里没有等价能力
+ *（它要理解 JS 的字符串/正则/注释三种词法状态）。
+ *
+ * 降级策略：node 不在 PATH 时**不静默裸拷**，而是明确失败并说清原因 ——
+ * 静默裸拷正是这条问题当初存在 3 个版本的原因（产物大了没人发现）。
+ * 需要「只想让 IDE 补全、不关心体积」时，设 SKIP_WEB_STRIP=1 显式跳过，
+ * 此时会打印一行警告，说明产物会比官方入口大 40% 左右。
  */
-tasks.register('syncWebAssets', Copy) {
-    from "${rootDir}/../app"
-    into "${projectDir}/src/main/assets/www"
-    includeEmptyDirs = false
+def stripScript = new File("${rootDir}/../scripts/strip-comments.js")
+def webSrcDir = new File("${rootDir}/../app")
+def webOutDir = new File("${projectDir}/src/main/assets/www")
+
+tasks.register('syncWebAssets', Exec) {
     // 版本同步会改写 app/js/version.js 与 app/sw.js，必须先把它们同步完再拷
     mustRunAfter 'syncVersion'
+    onlyIf { System.getenv('SKIP_WEB_STRIP') != '1' }
+    workingDir "${rootDir}/.."
+    // strip-comments.js 自己会 rm -rf 输出目录，不需要这里再删
+    commandLine 'node', stripScript.absolutePath, webSrcDir.absolutePath, webOutDir.absolutePath
+    inputs.dir webSrcDir
+    outputs.dir webOutDir
+    outputs.upToDateWhen { false }
+    doFirst {
+        if (System.getenv('SKIP_WEB_STRIP') == '1') {
+            logger.warn('[syncWebAssets] SKIP_WEB_STRIP=1：跳过注释剥离，'
+                + '产物会比官方入口（build-apk.sh）大约 40%')
+        }
+    }
+}
+
+/*
+ * SKIP_WEB_STRIP=1 时的裸拷贝兜底 —— 只在显式跳过剥离时启用。
+ * 与旧的 Copy 行为一致，保留「IDE 里直接 assembleDebug 就是最新前端」这个便利。
+ */
+tasks.register('syncWebAssetsRaw', Copy) {
+    onlyIf { System.getenv('SKIP_WEB_STRIP') == '1' }
+    from webSrcDir
+    into webOutDir
+    includeEmptyDirs = false
+    mustRunAfter 'syncVersion'
+    doFirst {
+        delete webOutDir
+        logger.warn('[syncWebAssetsRaw] SKIP_WEB_STRIP=1：裸拷贝前端资源，未剥离注释')
+    }
 }
 
 /*
@@ -93,5 +140,5 @@ tasks.register('syncVersion', Exec) {
 }
 
 tasks.named('preBuild') {
-    dependsOn 'syncVersion', 'syncWebAssets'
+    dependsOn 'syncVersion', 'syncWebAssets', 'syncWebAssetsRaw'
 }

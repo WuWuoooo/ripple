@@ -872,6 +872,12 @@ impl Client {
                 // 与 server.js:695 一致：id 会拼进上游路径，只允许纯数字；
                 // 内容去空白、非空、≤140 字。抛错而不是回 code:-1，
                 // 让前端能区分「参数不合法」和「上游失败」。
+                //
+                // 【M-7 / 1.4.5】三端终于对齐：Android 侧原来零校验，
+                // 本版补上了同样的三道。这里用 chars().count()（Unicode 标量数，
+                // emoji 算 1），Java 侧对应改成 codePointCount(0, length())
+                // —— 不能用 Java 的 String.length()，那是 UTF-16 码元数（emoji 算 2），
+                // 会让同一条 140 字评论在两端判定差 1~2 字。
                 let cid = s("id");
                 if cid.is_empty() || !cid.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(i18n::t("comment_add: id 必须是数字",

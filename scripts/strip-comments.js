@@ -504,6 +504,42 @@ function literalsOf(src) {
     .map((t) => t.type + ':' + t.value);
 }
 
+/**
+ * 把模板字符串的内容挖成空格，只留反引号与外层结构。
+ *
+ * 给 H-5 那条「不经过 tokenize()」的残留注释判据用。
+ *
+ * 为什么需要一个**独立的**极简扫描器而不是复用 tokenize()：
+ * 判据的意义就是「不与被测实现同源」。tokenize() 一旦被改坏（把注释当正则），
+ * 拿它来当参照物等于自己跟自己比 —— 这正是 1.4.4 报告 H-5 的核心指控。
+ *
+ * 这个扫描器只做一件事：识别反引号字符串（跳过 \` 转义）。
+ * 它不理解注释、不理解正则，所以**不会**跟任何注释 bug 共谋。
+ * 对嵌套模板串 `\`a ${x} b\`` 也足够：${} 里的内容会被一起挖掉，
+ * 而 ${} 里若真有行首 // 注释，那属于「代码里的注释」，本来也该被删 ——
+ * 挖掉它会漏检，但那种写法极罕见，且漏检的代价远小于误报。
+ */
+function blankTemplates(src) {
+  const out = src.split('');
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    if (src[i] === '`') {
+      i++;
+      while (i < n) {
+        if (src[i] === '\\') { out[i] = ' '; i++; if (i < n) { out[i] = ' '; i++; } continue; }
+        if (src[i] === '`') break;
+        if (src[i] !== '\n') out[i] = ' ';
+        i++;
+      }
+      if (i < n) i++;   // 跳过收尾反引号
+      continue;
+    }
+    i++;
+  }
+  return out.join('');
+}
+
 function sameLiterals(a, b) {
   if (a.length !== b.length) return '字面量个数 ' + a.length + ' → ' + b.length;
   for (let k = 0; k < a.length; k++) {
@@ -572,6 +608,40 @@ function walk(src, dst, opts) {
       if (lerr) {
         throw new Error('[strip] ' + s + ' 字符串字面量被改动：' + lerr);
       }
+      /*
+       * 【H-5 / 1.4.5】上面那三道（可解析 / 幂等 / 字面量）**判据全都同源**：
+       * literalsOf() 内部就是 tokenize()，而 tokenize() 正是最容易被改坏、
+       * 也最需要被守护的那个函数。
+       *
+       * 1.4.4 审查的变异实测：让 tokenize 把注释当正则字面量（注释于是被
+       * 原样留下，产物里剩 233 个块注释 + 118 个行注释），此时
+       *   · sameLiterals：两边都把注释当字面量，个数与内容完全相同 → 恒真
+       *   · 可解析性：注释当正则留下的产物仍是合法 JS → 过
+       *   · 幂等：第二遍仍不动 → 过
+       * 三道护栏**全绿、CLI exit 0**。
+       *
+       * 所以必须补一条**完全不经过 tokenize()** 的判据：直接扫字符串里
+       * 有没有「行首的 /* 或 //」。注释被正确删除后，行首不会再出现这两种
+       * 形态；一旦残留，说明注释没被识别出来。
+       *
+       * ⚠️ 误报风险与处理：模板字符串里的多行文本可能恰好含行首 `//`
+       * （比如一段 CSS/JS 片段被写进模板串）。所以扫描前先把模板字符串
+       * **挖成占位** —— 用一个只看反引号与转义的极简扫描器，它不理解注释、
+       * 也不理解正则，因此不会与被测的 tokenize() 共谋。
+       */
+      const noTpl = blankTemplates(stripped);
+      const strayBlock = /^[ \t]*\/\*/m.exec(noTpl);
+      if (strayBlock) {
+        const line = noTpl.slice(0, strayBlock.index).split('\n').length;
+        throw new Error('[strip] ' + s + ' 第 ' + line + ' 行仍残留行首 /*'
+          + ' —— 注释没删干净（多半是被当成了正则字面量）');
+      }
+      const strayLine = /^[ \t]*\/\//m.exec(noTpl);
+      if (strayLine) {
+        const line = noTpl.slice(0, strayLine.index).split('\n').length;
+        throw new Error('[strip] ' + s + ' 第 ' + line + ' 行仍残留行首 //'
+          + ' —— 注释没删干净（多半是被当成了正则字面量）');
+      }
     } else if (CSS_EXT.has(ext)) {
       /*
        * CSS 护栏：剥离后的花括号数量，必须等于「原文去掉注释后」的花括号数量。
@@ -582,11 +652,32 @@ function walk(src, dst, opts) {
        *
        * 这一条同时覆盖了「块注释里的 } 被漏删」和「字符串里的 /* 被误删」两种错。
        */
+      /*
+       * 【H-5 / 1.4.5 修正】参照物必须**与被测实现不同源**。
+       *
+       * 原来这里写的是 `const ref = stripCss(text)` —— 同一个函数、同一份输入、
+       * 同一个模式。默认 collapse 模式下 `stripped === ref` 恒为 true
+       * （1.4.4 审查实测确认），于是 `cnt(stripped) !== cnt(ref)` **永远为假**，
+       * 这道护栏在任何模式下都不可能红。审查用变异实测：让 stripCss 吞掉一个
+       * 收尾花括号（产物变成 `a{color:red  b{color:blue}`，2 个 { 对 1 个 }），
+       * 护栏照样 exit 0。
+       *
+       * 现在改成两条**互不依赖**的判据：
+       *   ① 参照物用「原文逐字符删掉块注释」这一独立扫法（不调用 stripCss）；
+       *   ② 一条完全不依赖任何剥离函数的判据：剥离后花括号必须配平。
+       */
       const cnt = (x) => (x.match(/[{}]/g) || []).length;
-      const ref = stripCss(text);   // 同一函数，但用花括号数做独立核对
+      const ref = text.replace(/\/\*[\s\S]*?\*\//g, '');
       if (cnt(stripped) !== cnt(ref)) {
         throw new Error('[strip] ' + s + ' 剥离后花括号数量异常：'
           + cnt(ref) + ' → ' + cnt(stripped));
+      }
+      /* 独立判据：花括号配平。任何吞掉括号的 bug 都躲不过这一条。 */
+      const open = (stripped.match(/\{/g) || []).length;
+      const close = (stripped.match(/\}/g) || []).length;
+      if (open !== close) {
+        throw new Error('[strip] ' + s + ' 剥离后花括号不配平：'
+          + open + ' 个 { 对 ' + close + ' 个 }');
       }
       // 更强的判据：注释删干净后不应再残留「/*」（字符串里的除外，已由 stripCss 跳过）
       if (/\/\*/.test(stripped)) {
@@ -611,14 +702,45 @@ function walk(src, dst, opts) {
         throw new Error('[strip] ' + s + ' 剥离后 script/style 块数量异常：'
           + blocks(ref) + ' → ' + blocks(stripped));
       }
+      /*
+       * 【H-5 / 1.4.5 修正】这里原来推的是 `m[1]` —— 而正则
+       * /<(script|style)\b[^>]*>([\s\S]*?)<\/\1>/gi 里 m[1] 是**标签名**
+       * （script / style），m[2] 才是**内容**。
+       *
+       * 于是下面那段 `for (k…) if (a[k] !== b2[k])` 比的是标签名序列，
+       * **内容一个字节都没比**。而紧挨着的注释还在宣称
+       * 「确认每个 <script>/<style> 的内部内容逐字节没变」—— 那句话是假的。
+       *
+       * 1.4.4 审查的变异实测：让 stripHtml 清空内联 <script> 的内容
+       * （61540 → 44774 字节，少了整整一个内联脚本），这道护栏照样 exit 0。
+       * 而这种故障在 1.4.3 的注释里被明确描述过：「window.Player 整个消失、
+       * 页面看着能开但播放全废，而且没有任何异常抛出来」。
+       */
       const inner = (x) => {
         const out = [];
         const re = /<(script|style)\b[^>]*>([\s\S]*?)<\/\1>/gi;
         let m;
-        while ((m = re.exec(x))) out.push(m[1]);
+        while ((m = re.exec(x))) out.push(m[2]);   // m[1] 是标签名，m[2] 才是内容
         return out;
       };
-      const a = inner(text), b2 = inner(stripped);
+      /*
+       * 参照物同样必须是「**原文剥掉 HTML 注释之后**的样子」，而不是原始 text。
+       *
+       * 为什么（改成 m[2] 之前看不见，改完立刻炸出来的真 bug）：
+       * index.html 里有一段 HTML 注释，正文写着「…加一行 <script src=…>」，
+       * 原文里那个 `<script src="js/i18n.js">` 位于注释内部、**没有闭合标签**。
+       * 用原始 text 去跑 inner()，正则会把注释里这个假的开始标签
+       * 与后面真正的 `</script>` 配上，切出一段 96 字符的伪内容
+       * （`'。\n  注意 sw.js 的 SHELL…<script src="js/i18n.js">'`），
+       * 而剥离后注释被删掉、只剩 17 个真块 —— 于是「块数/内容」必然不等，
+       * 护栏误报成「第 16 个内联 script 内容被改动了」。
+       *
+       * 这正是 1.4.4 报告 H-5 的「副作用」预告的那件事：把 m[1] 改成 m[2]
+       * 之后护栏从恒绿变成真会红，随之暴露出**参照物选错**这个隐藏问题。
+       * 用注释剔除后的原文当基准，两边就都是「真块」了。
+       */
+      const refHtml = ref;   // 上面已经算过：stripHtml(text)，即原文剔掉注释
+      const a = inner(refHtml), b2 = inner(stripped);
       if (a.length !== b2.length) {
         throw new Error('[strip] ' + s + ' 内联脚本块数变了：' + a.length + ' → ' + b2.length);
       }

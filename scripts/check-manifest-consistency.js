@@ -971,7 +971,17 @@ function hasFirstVersionHeuristic(src) {
 }
 
 function checkBuildChainGuards() {
-  console.log('\n[I] 构建链判据不重复 / 平台下限 / 产物等价');
+  /*
+   * 【L-10 / 1.4.5】标题原来写「产物等价」，实际这一段**不查任何产物**
+   *（它查的是版本判据 / 平台下限 / noCompress 扩展名一致性 / 触发分支 / 日志复用）。
+   * 名不副实的标题会让维护者以为存在「产物新鲜度」这道守护 ——
+   * 而 M-6（Gradle 那条路径裸拷注释、产物比官方入口大 40%）恰恰是
+   * 没有这道守护才活了三个版本。
+   *
+   * 现在标题按实际检查项写；真要加产物检查得单独评估（CI 上 desktop/dist
+   * 可能不存在，且要多跑两次剥离器）。
+   */
+  console.log('\n[I] 构建链判据不重复 / 平台下限 / noCompress 一致性 / 触发分支 / 日志复用');
 
   const before = failures;
   let checked = 0;
@@ -1145,7 +1155,7 @@ function checkBuildChainGuards() {
   }
 
   if (failures === before) {
-    ok('构建链 ' + checked + ' 项防护通过（版本判据 / 平台下限 / 产物等价 / 触发分支 / 日志复用）');
+    ok('构建链 ' + checked + ' 项防护通过（版本判据 / 平台下限 / noCompress 一致性 / 触发分支 / 日志复用）');
   }
 }
 

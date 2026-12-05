@@ -317,3 +317,191 @@ test('三种文件都用同一个 blank 模式（防止只改了 JS 忘了 CSS/H
     assert.equal(out.includes('\n\n'), false, name + ' 在 strip-blank 下仍有多余空行');
   }
 });
+
+/* ============================================================
+ * H-5（1.4.4 审查）：三道护栏的「假防线」修复 + 元测试
+ * ============================================================
+ *
+ * 1.4.4 审查用变异实测挖出三道护栏都是**结构上不可能变红**的：
+ *
+ *   ① CSS 护栏：`const ref = stripCss(text)` —— 参照物与被测实现
+ *      同一个函数、同一份输入、同一个模式。默认 collapse 下
+ *      `stripped === ref` 恒为 true，判据恒假。变异实测：让 stripCss
+ *      吞掉一个收尾花括号（产物 `a{color:red  b{color:blue}`，2 个 { 对
+ *      1 个 }，CSS 已经坏了），护栏照样 exit 0。
+ *
+ *   ② HTML 护栏：`while ((m = re.exec(x))) out.push(m[1])` —— m[1] 是
+ *      **标签名**（script/style），m[2] 才是内容。于是比较的是标签名序列，
+ *      内容一个字节都没比。紧挨着的注释却宣称「逐字节确认内联脚本内容没变」。
+ *
+ *   ③ JS 护栏：sameLiterals 用的 literalsOf() 内部就是 tokenize()，
+ *      而被变异的正是 tokenize()。让 tokenize 把注释当正则字面量时，
+ *      两边都把注释当字面量 → 恒真；产物仍可解析 → 可解析护栏过；
+ *      第二遍仍不动 → 幂等护栏过。三道全绿、exit 0，
+ *      而产物里剩 233 个块注释 + 118 个行注释。
+ *
+ * 下面三条元测试分别证明修好之后**真的会红**。
+ * 现有 3 条元测试只覆盖 JS 的三道护栏，CSS / HTML 的一道都没测
+ * （实测：把 CSS 的 `/*` 残留检查改成 `if (false && ...)`，21 条全绿）。
+ */
+
+/** 跑变异版剥离器，喂一份指定类型的 fixture，返回错误输出或 null */
+function runMutatedStripFor(mutateSrc, files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'strip-mut2-'));
+  const inDir = path.join(dir, 'in');
+  for (const [rel, body] of Object.entries(files)) {
+    const full = path.join(inDir, rel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, body);
+  }
+  const script = path.join(dir, 'mut.js');
+  fs.writeFileSync(script, mutateSrc);
+  try {
+    execFileSync('node', [script, inDir, path.join(dir, 'out')], {
+      encoding: 'utf8', stdio: 'pipe',
+    });
+    return null;
+  } catch (e) {
+    return (e.stderr || '') + (e.stdout || '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('H-5① 元测试：CSS 护栏能抓住「吞掉一个收尾花括号」', () => {
+  /*
+   * 变异打在 stripCss 的返回处 —— 这是判据真正读取的位置
+   *（教训见上面「元测试：字符串护栏」那条：变异要打在判据读取的地方）。
+   *
+   * 吞掉最后一个 `}` 之后：原文 2 个 { / 2 个 }，产物 2 个 { / 1 个 }。
+   * 修好后的两条判据（独立参照物的花括号计数、以及配平检查）都会红。
+   */
+  const src = fs.readFileSync(STRIP, 'utf8')
+    .replace(
+      "function stripCss(src, blankMode) {",
+      "function stripCss(src, blankMode) {\n  return stripCssReal(src, blankMode).replace(/\\}(?!\\s*$)/, '');\n}\nfunction stripCssReal(src, blankMode) {",
+    );
+  const fixture = 'a{color:red}\nb{color:blue}\n';
+  const err = runMutatedStripFor(src, { 'css/a.css': fixture });
+  assert.ok(err, 'stripCss 吞掉收尾花括号（CSS 已坏）时护栏没报错 —— '
+    + '这正是 1.4.4 审查变异实测的结果：exit 0');
+  assert.match(err, /花括号/, '报的错不是花括号相关，说明拦住它的不是预期的判据：' + err.slice(0, 300));
+});
+
+test('H-5② 元测试：HTML 护栏能抓住「内联 script 内容被清空」', () => {
+  /*
+   * 变异：让 stripHtml 在返回前把内联 <script> 的内容清空。
+   *
+   * 这是 1.4.3 注释里亲口描述过的真事故形状：
+   * 「window.Player 整个消失、页面看着能开但播放全废，而且没有任何异常抛出来」。
+   * 修好之前（inner 推 m[1]）这种变异 exit 0；修好之后必须红。
+   */
+  /*
+   * 变异打在 **walk() 里写盘之前**：把产物中内联 <script> 的内容清空。
+   *
+   * 必须在 walk 里、在 `fs.writeFileSync(d, stripped)` 之前 —— 护栏读的
+   * 是 `stripped` 这个变量。打在 stripHtml 的函数体内有两个坑：
+   *   ① 在函数开头包一层会变成自递归（stripHtmlReal 里又调 stripHtml）；
+   *   ② 它的 return 是个多行 map().join()，替换后正则容易落错位置。
+   * 直接改 stripped 最直白，也最贴近「产物真的坏了」这件事本身。
+   */
+  const src = fs.readFileSync(STRIP, 'utf8')
+    .replace(
+      "    stripped = fn(text, blankMode);",
+      "    stripped = fn(text, blankMode);\n"
+      + "    if (HTML_EXT_H5.has(ext)) {\n"
+      + "      stripped = stripped.replace(/(<script\\b[^>]*>)[\\s\\S]*?(<\\/script>)/gi, '$1$2');\n"
+      + "    }",
+    )
+    .replace(
+      "function walk(src, dst, opts) {",
+      "const HTML_EXT_H5 = new Set(['.html', '.htm']);\nfunction walk(src, dst, opts) {",
+    );
+  const fixture = '<script>var Player=function(){};\nwindow.Player=Player;</script>\n<p>x</p>\n';
+  const err = runMutatedStripFor(src, { 'index.html': fixture });
+  assert.ok(err, '内联 <script> 内容被清空（播放会全废）时护栏没报错 —— '
+    + '这正是 1.4.4 审查变异实测的结果：exit 0');
+  assert.match(err, /内联 script|内容被改动/,
+    '报的错不是「内联脚本内容被改动」，说明拦住它的不是预期的判据：' + err.slice(0, 300));
+});
+
+test('H-5③ 元测试：JS 护栏能抓住「注释被当正则字面量留下」', () => {
+  /*
+   * 变异：让 tokenize 的 isCommentStart 恒为 false —— 于是 `/* … *\/`
+   * 和 `// …` 都走进正则分支，被当成正则字面量原样保留。
+   *
+   * 这样 sameLiterals / 可解析 / 幂等三道全过（1.4.4 审查实测），
+   * 只有新加的「不经过 tokenize() 的残留注释扫描」能抓住它。
+   */
+  const src = fs.readFileSync(STRIP, 'utf8')
+    .replace(
+      "const isCommentStart = c === '/' && (nx === '/' || nx === '*');",
+      "const isCommentStart = false;   // 变异：注释不再被识别",
+    );
+  assert.notEqual(src, fs.readFileSync(STRIP, 'utf8'),
+    '变异没生效 —— 锚点漂了，元测试本身失效');
+  /*
+   * fixture 要同时含块注释与行注释，且结构让「当正则」也能解析成功
+   * （否则会被可解析护栏先拦下，测不到新判据）。
+   */
+  const fixture = '/* 块注释 */\nvar a = 1;\n// 行注释\nvar b = 2;\n';
+  const err = runMutatedStripFor(src, { 'js/a.js': fixture });
+  assert.ok(err, '注释被当正则字面量留下时护栏没报错 —— '
+    + '1.4.4 审查实测这里是三道全绿、exit 0');
+  assert.match(err, /残留行首|注释没删干净/,
+    '报的错不是残留注释相关，说明拦住它的不是新判据：' + err.slice(0, 300));
+});
+
+test('H-5③ 残留注释判据不得误报模板字符串里的行首 //', () => {
+  /*
+   * 新判据的已知误报面：模板字符串里的多行文本可能恰好含行首 `//`
+   * （比如一段 CSS/JS 片段被写进模板串）。
+   *
+   * 1.4.2 补 i18n 抽取时踩过同一个坑，所以这里必须有反例钉住：
+   * 下面这段**是合法且干净的代码**，剥离后不该报错。
+   */
+  const ok = 'var css = `\n// 这不是 JS 注释，是字符串内容\na{color:red}\n`;\n';
+  const out = stripJs(ok);
+  assert.ok(out.includes('这不是 JS 注释'), '模板字符串内容被删了');
+  /* 直接跑真剥离器：没有变异时不该抛 */
+  const err = runMutatedStripFor(fs.readFileSync(STRIP, 'utf8'), { 'js/tpl.js': ok });
+  assert.equal(err, null, '模板字符串里的行首 // 被误报成残留注释了：'
+    + String(err).slice(0, 400));
+});
+
+test('H-5 CSS 护栏的参照物不能与被测实现同源', () => {
+  /*
+   * 源码级判据（不跑变异，直接读实现）：这道护栏的参照物必须**不调用**
+   * stripCss —— 否则就是自己跟自己比，判据恒真。
+   *
+   * 这条防的是「将来有人为了省事把参照物改回去」。
+   */
+  const src = fs.readFileSync(STRIP, 'utf8');
+  const block = src.slice(src.indexOf('CSS 护栏'), src.indexOf('HTML 护栏'));
+  assert.ok(block.length > 0, '找不到 CSS 护栏段落，锚点漂了');
+  /*
+   * 只查**代码行**，不查注释 —— 修复说明的注释里正好写着
+   * `const ref = stripCss(text)` 这句旧写法，全文正则会把注释当成代码误报
+   * （1.4.4 报告 L-9 的副作用说的就是这个坑）。
+   */
+  const codeLines = block.split('\n')
+    .filter((l) => !/^\s*(\*|\/\*|\/\/)/.test(l))
+    .join('\n');
+  assert.equal(/const ref\s*=\s*stripCss\(/.test(codeLines), false,
+    'CSS 护栏的参照物又写成 stripCss(text) 了 —— 那就是同一函数比两次，'
+    + '判据恒真、永远不可能红（1.4.4 审查用变异实测证明过）');
+  assert.match(codeLines, /花括号不配平/,
+    'CSS 护栏里没有「花括号配平」这条独立判据 —— 它是不依赖任何剥离函数的兜底');
+});
+
+test('H-5 HTML 护栏必须比较内容而不是标签名', () => {
+  const src = fs.readFileSync(STRIP, 'utf8');
+  const i = src.indexOf('const inner = (x) =>');
+  assert.ok(i > 0, '找不到 inner 定义，锚点漂了');
+  const block = src.slice(i, i + 400);
+  assert.match(block, /out\.push\(m\[2\]\)/,
+    'HTML 护栏的 inner() 又推 m[1]（标签名）了 —— 那样比的是 script/style 标签名序列，'
+    + '内联脚本内容一个字节都没比（1.4.4 审查 H-5②）');
+  assert.equal(/out\.push\(m\[1\]\)/.test(block), false,
+    'inner() 里还有 m[1] —— 它是标签名，不是内容');
+});

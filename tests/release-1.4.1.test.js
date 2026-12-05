@@ -320,18 +320,30 @@ test('album_detail / artist_detail 三端都有实现且路径一致', () => {
    * 锁死层数正是刚才第一次写错、变成假红的那个坑。
    */
   const DIGIT_RE = /\\d\+|is_ascii_digit/;
+  /*
+   * 【M-7 / 1.4.5】范围从 2 条扩到 3 条：补上 comment_add。
+   *
+   * 1.4.4 审查实测：Android 侧的 comment_add **零校验**（另两端都有三道），
+   * 而本守护当时只覆盖 album_detail / artist_detail，所以那个缺口
+   * 既没有被测试抓到、也没有被 checker 抓到
+   * （comment_add 在 checker 的 LOCAL_ONLY 里，豁免的只是「路径比对」，
+   *  参数校验从来没进过任何守护范围）。
+   */
   const idGuardChecks = {
     'server.js': [
       [DIGIT_RE.test(guardWindow(sources['server.js'], "case 'album_detail'", 400)), 'album_detail 块内'],
       [DIGIT_RE.test(guardWindow(sources['server.js'], "case 'artist_detail'", 400)), 'artist_detail 块内'],
+      [DIGIT_RE.test(guardWindow(sources['server.js'], "case 'comment_add'", 400)), 'comment_add 块内'],
     ],
     'NeteaseClient.java': [
       [DIGIT_RE.test(guardWindow(sources['NeteaseClient.java'], 'case "album_detail"', 400)), 'album_detail 块内'],
       [DIGIT_RE.test(guardWindow(sources['NeteaseClient.java'], 'case "artist_detail"', 400)), 'artist_detail 块内'],
+      [DIGIT_RE.test(guardWindow(sources['NeteaseClient.java'], 'case "comment_add"', 400)), 'comment_add 块内'],
     ],
     'netease.rs': [
       [DIGIT_RE.test(guardWindow(sources['netease.rs'], '"album_detail" =>', 400)), 'album_detail 块内'],
       [DIGIT_RE.test(guardWindow(sources['netease.rs'], '"artist_detail" =>', 400)), 'artist_detail 块内'],
+      [DIGIT_RE.test(guardWindow(sources['netease.rs'], '"comment_add" =>', 400)), 'comment_add 块内'],
     ],
   };
   for (const [name, checks] of Object.entries(idGuardChecks)) {

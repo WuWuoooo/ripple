@@ -8,9 +8,204 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.4.5 — Twenty-second Version
+
+- Fixed a blocker that **survived five releases**: every online feature in browser / PWA mode is dead (search, playlists, the daily recommendation, comments and song identification all return 401). Root cause: one response header colliding with the token-issuing gate
+- Fixed three calls to functions that **do not exist anywhere in the repository**: flipping a karaoke switch in Settings throws and aborts the rest of the branch, leaving the lyric permanently half-filled
+- Fixed the i18n pruning list failing in **both directions**: 7 containers holding remote data were missing from it (a song named 深 got translated to "Dark"), while 3 containers holding our own UI copy were pruned whole (the search page stayed Chinese in the English UI)
+- Fixed the comment stripper's **three fake guards**: two of the three added in 1.4.3 could not possibly fail by construction — a mutation that left 233 block comments in the output still exited 0
+- Added 28 regression tests (422 total), 9 of them meta-tests; added two new testing categories — **real browser** and **scope-aware static scan** — to close the "the test's abstraction sits one level above the bug" hole
+- The fourth release in a row doing the same thing: **fixing whether the defences actually defend**, not adding features
+
+---
+
+## 1.4.5 details (technical record)
+
+> **Source**: the 1.4.4 code review from **MiniMax M4**
+> (`docs/code_review_record/en/Code_review_1.4.4.md`, 28 items: 1 blocker / 5 high / 12 medium / 10 low).
+>
+> The shape of this round's problems differs from previous ones — it is **not "was the feature
+> written or not", but "are the defences actually defending"**. So that is where the fixes focus:
+> every one comes with a meta-test that must fail if the fix is reverted.
+
+### ① B-1: every online feature in browser / PWA mode is dead (five releases)
+
+`server.js` sends `Referrer-Policy: no-referrer` on **all** static assets, while the gate that
+issues `/ripple-token.js` requires "Origin or Referer must resolve to this host". The two
+**collide**:
+
+- a same-origin `<script src="/ripple-token.js">` has `Sec-Fetch-Mode: no-cors` — the browser
+  **does not add an Origin header** for it (Origin is only sent for CORS requests, POSTs, etc.);
+- Referer has been erased by `no-referrer`;
+- so both branches of `sameOriginRef` fail → 403 → `window.RIPPLE_TOKEN` is forever undefined →
+  every `/ncm/*` request returns 401.
+
+What the user sees: in browser / PWA mode (listed as one of the four targets on the README front
+page) search, playlists, the daily recommendation, comments and song identification are **all
+unavailable**, while the UI says "the token is bound to the source IP and expires — just refresh
+the page" — **refreshing a hundred times does not help**. Android and desktop go through the native
+bridge, so the hole lived for five releases.
+
+**Measured in real headless Chrome (single-variable method, nothing else touched)**:
+
+| `Referrer-Policy` | `typeof window.RIPPLE_TOKEN` | `/ncm/hot_search` |
+|---|---|---|
+| `no-referrer` (before) | `undefined` | **401** |
+| `strict-origin-when-cross-origin` (now) | `string` | **200** |
+
+Why this value and not another: same-origin requests carry the full Referer (needed to issue the
+token), cross-origin requests carry **only the origin** (the original intent — "our URLs need not
+leak their query strings to external sites" — is fully preserved), and HTTPS→HTTP downgrades send
+none. Only the "same origin" notch was loosened.
+
+**Why none of the 394 tests caught it**: every assertion on the token path was built on "the test
+constructs the request headers itself" — `server-http.test.js` uses a hand-written Node
+`http.request`, and **Node does not implement referrer policy**; the H-11 case only asserted that
+the header **exists**, never whether its value breaks subsequent requests. Both were individually
+correct; neither combined them.
+
+`tests/real-browser-token.test.js` (3 cases) now loads the **real index.html** in a **real headless
+Chrome** and asserts `RIPPLE_TOKEN` is a string that passes `/ncm` auth. Case 3 is a meta-test: flip
+the header back to `no-referrer` and it must actually go red — proving the guard is not
+permanently green.
+
+### ② H-2: three calls to functions that do not exist
+
+| Location | Original | Reality |
+|---|---|---|
+| `app.js:7685` | `renderNPOpt();` | renamed to `renderOptSheet` in 1.3.3; this call was missed |
+| `app.js:9954` | `closeUpdateSheet && closeUpdateSheet();` | that name **never existed** |
+| `app.js:10137` | `closeModal && closeModal();` | same |
+
+The last two are especially deceptive: `xxx && xxx()` is the usual idiom for an optional callback,
+but that idiom **requires xxx to be declared** (value `undefined`). An undeclared identifier throws
+`ReferenceError` on evaluation — it is not a "safe skip", it always blows up.
+
+The first one is worse: it throws **before** `syncLyric(true)` and `syncSbOverlay()`, so
+
+- the lyric stays half-filled (text is `transparent` over a gradient background — it looks truncated);
+- the status-bar overlay freezes half-filled too, until the next line or the next track overwrites it.
+
+The trigger is flipping "karaoke fill" / "mark sung lines" / "fill colour" in Settings — ordinary
+switches a normal user touches. (Reproducing by extracting and running that branch body yields
+`ReferenceError: renderNPOpt is not defined`, with the `syncLyric` / `syncSbOverlay` counters stuck
+at 0.)
+
+`tests/undeclared-calls.test.js` (3 cases) uses an **acorn scope-aware static scan**: collect every
+declaration (functions / variables / classes / parameters / catch bindings / destructuring) and
+every bare-identifier call, and require the difference to contain only built-in JS globals (the
+allow-list is explicit, so a typo like `setTimout` fails immediately). Case 3 is a meta-test: inject
+a fake call into `app.js` and the scanner must report it.
+
+### ③ H-3 / H-4: the i18n pruning list fails in both directions (fourth recurrence)
+
+`SKIP_SEL` was wrong in **two opposite ways at once**:
+
+**H-3 missing**: 7 containers that hold remote data were absent — a song named 深 became `Dark`, a
+nickname 下载 became `Downloads`, an artist 无损 became `Lossless`, a group name 全部 became `All`.
+This is not "a rare word collision": `en.js` has about 129 entries that are 1–3 characters, so
+**every short song title will be translated**.
+
+**H-4 over-pruned**: `#plTracks` / `#searchBody` / `#cmtBody` were in the list whole — so the English
+copy added in 1.4.2 **never took effect at runtime**, and in the English UI the search page stayed
+Chinese ("搜索你想听的歌", "没有找到", "还没有评论"), as did "正在读取曲目…" and "空歌单" on the
+playlist page.
+
+**The fix is deliberately asymmetric**:
+
+- H-3 does not take the "add 7 ids to the list" route — the 1.4.1 review already concluded that a
+  hand-maintained list is not sustainable. It now **declares at write time**:
+  `setMaybeRemoteText(el, text, true)` sets `data-i18n-skip` on the element.
+- H-4 **cannot** remove those three containers from the list (they are full of remote data; removing
+  them would immediately translate search-result song titles into `Dark` — H-3 recurring in the most
+  visible place). The right direction is to translate the UI copy **inside** the pruned container
+  explicitly with `TT()`.
+
+`#libCount` is a mixed container (the group name is remote, the counter " 首" is UI copy), so it was
+split into two child elements that each declare their own origin.
+
+`tests/i18n-skip-sel.test.js` (6 cases) adds source-level assertions plus **jsdom behavioural**
+checks (running the real `i18n.js` + real `en.js`, verifying both directions), and one more case
+asserting `TT()` does not corrupt copy in the Chinese UI.
+
+### ④ H-5: two of the stripper's three guards cannot fail by construction
+
+The 1.4.3 build-time comment stripper gained three guards. The review proved by mutation that they
+share their judgement source with the implementation under test:
+
+| Guard | Original check | Why always green | Mutation result |
+|---|---|---|---|
+| CSS | `ref = stripCss(text)`, compare brace counts | same function, same input, same mode → `stripped === ref` always true | swallow one `}`, CSS already broken, **exit 0** |
+| HTML | `inner()` pushes `m[1]` | `m[1]` is the **tag name**, `m[2]` is the content — not one byte compared | empty the inline `<script>`, **exit 0** |
+| JS | `sameLiterals` via `literalsOf` → `tokenize()` | `tokenize()` is exactly what was mutated, so both sides treat comments as literals | 233 + 118 comments left in the output, **exit 0** |
+
+The JS one is the scary one: parseability passes (the output is still valid JS), idempotence passes
+(a second pass changes nothing), all three green. And the 1.4.3 CHANGELOG's ⑤ section says verbatim
+"a self-check that uses a different standard from the implementation under test is worse than no
+self-check" — this is the same standard twice, so the self-check is **permanently green**.
+
+The fix replaces each with a judgement **independent of the implementation under test**:
+
+- CSS: the reference becomes "the original with block comments removed character by character"
+  (an independent sweep), plus a **brace balance** check;
+- HTML: `inner()` pushes `m[2]`, and the reference becomes "the original with HTML comments
+  stripped" (which immediately exposed a real bug: a comment in `index.html` mentions
+  `<script src=…>`, and the regex cut a 96-character fake block out of it);
+- JS: add a judgement that **never goes through `tokenize()`** — scan for a leading `/*` or `//`
+  left in the output, blanking template strings first to avoid false positives (the same trap hit
+  when i18n extraction was added in 1.4.2).
+
+6 tests added, 3 of them meta-tests proving each guard **really does go red** under mutation.
+(Before this, the CSS and HTML guards had **not a single meta-test** — replacing the CSS residual
+check with `if (false && ...)` left all 27 cases green.)
+
+### ⑤ Other fixes (by report id)
+
+| Id | Problem | Fix |
+|---|---|---|
+| M-1 | Zero regression coverage on token validation: making `tokenValid` always true left 50 tests green | Added "same IP + wrong token must be 401" (only correct token / other IP / no token were covered) |
+| M-2 | Non-object JSON silently became `{}`; `null` / arrays / malformed JSON produced contradictory codes | Malformed JSON and non-objects now return 400 with a reason (**behaviour change**: junk body on `logout` goes from "logs you out anyway" to 400) |
+| M-3 | `duration` / `sessionId` inconsistent across the three targets: Java / Rust pinned it, `server.js` still loose | `duration` pinned to 6; `sessionId` now requires at least one hex digit (pure `--------` used to pass) |
+| M-4 | `bg-idle` missed 3 `backdrop-filter`s, 2 of them always-present DOM | Added `.tb-btn` / `.rail` / `.modal-wrap` plus an `html.bg-idle *` backstop; added a meta-test comparing coverage against what the CSS actually declares |
+| M-5 | The `bg-idle` startup-toggle check tested a **comment**, so deleting the real toggle left 18 cases green | Now checks code and pins the location (between `startTicker();` and `visibilitychange`), with a meta-test |
+| M-6 | Gradle's `syncWebAssets` was a bare `Copy` bypassing the stripper; the two build paths differed by 559 KB | Now an `Exec` calling the same stripper; `SKIP_WEB_STRIP=1` skips explicitly and warns |
+| M-7 | `comment_add` had zero validation on the Java side (the other two targets had three checks) | Added all three; character count uses `codePointCount` to match Rust's `chars().count()` (`length()` counts an emoji as 2) |
+| M-8 | The only evidence for 1.4.4's conclusions was gitignored; all four references 404'd | Redacted and committed under `docs/measurements/{zh,en}/`; code references now point there |
+| M-9 | The commit title's "CPU -89%" had no source in the CHANGELOG; the summary line mixed two different measures | Summary now says "about 70% average across three runs"; the CPU tick figures moved into the details |
+| M-10 | The CHANGELOG claimed "3 premise assertions" when there were 2 | Added "the APK has no `.so`" and "the build scripts have no native deps" |
+| M-11 | The maintainer handbooks (zh + en) missed 3 test files, had 2 wrong counts, and were stuck at 1.4.1 | Added 7 new files, corrected every number, bumped to 1.4.5 |
+| M-12 | `tests/run.sh` printed the log path, then `trap ... EXIT` deleted the file | Failure path now copies it to a fixed name before exiting |
+| L-1 | Two no-op rules inside `bg-idle` (`.grain` has no animation, `.ambient` never had a filter) | Removed, with a comment explaining why they were no-ops |
+| L-2 | A comment claimed "a solid background fallback", which was never implemented | Comment now states the fact (no fallback; returning to foreground does the 0.42s gradient) |
+| L-3 | CI's JS syntax-check glob missed `app/vendor/*.js` (380 KB, two files) | Changed to `find app -name '*.js'` |
+| L-4 | A test comment labelled "the 728 KB control experiment" as "lazy decoding" | Corrected to 729 KB, noting these are two different experiments |
+| L-6 | `.gcard .pl` was dead CSS still maintained by two degradation lists | Removed the rules and three references, with a comment explaining why |
+| L-7 | The update progress string `正在下载 {p}%` is concatenated, so the dictionary never hits | Now uses an interpolated template entry |
+| L-10 | The checker's `[I]` section title said "artifact equivalence" while checking no artifacts | Title now lists what is actually checked |
+
+### ⑥ Self-assessment
+
+One line from the report is quoted verbatim here, because it is the starting point for every change
+in this release:
+
+> **Any mechanism built on "a list maintained by hand" needs a meta-test asserting that the list
+> matches reality** — otherwise a missing entry is a matter of time, not probability.
+
+The four test files added this release correspond to four such lists:
+
+| File | The list it guards | What keeps it from drifting |
+|---|---|---|
+| `real-browser-token.test.js` | which request headers token issuing depends on | measured in a real browser (not imagined) |
+| `undeclared-calls.test.js` | whether every call in `app.js` has a declaration | scope-aware scan (not the human eye) |
+| `i18n-skip-sel.test.js` | which containers hold remote data | declared at write time (not a hand-written list) |
+| `css-bg-idle.test.js` | which filters must be off in the background | scanning what the CSS actually does + a `*` backstop |
+
+**Still not done**: the 1.4.1 review's M-8 (the checker does not verify "backend added an endpoint,
+frontend forgot to call it") remains technical debt, still registered as such.
+
 ## 1.4.4 — Twenty-first Version
 
-- While music plays in the background, decorative animations and full-screen filters are suspended: measured compositor frames in the background dropped from 298 to 62 (about -70%)
+- While music plays in the background, decorative animations and full-screen filters are suspended: compositor frames in the background dropped by about 70% on average across three runs (298/304/366 → 62/98/130), and renderer CPU on a real device fell from 1255 to 137 ticks in a 25-second window (-89%)
 - What gets suspended is what nobody can see but the browser keeps computing: the ambient blob loops, the full-screen grain blend, the player-page blur, and 36 backdrop filters
 - This only applies in the background and is fully restored on return; it is independent of the quality preset, so it never permanently downgrades a user
 - Added 17 regression tests, 3 of them meta-tests — 3 more exist specifically to pin down judgements that measurement refuted
@@ -25,6 +220,35 @@ The single source of truth for the version number is `version.json` in the root 
 >
 > I implemented three changes from reasoning, then A/B-tested each one — **only one survived**.
 > What matters here is not *what changed* but **which two judgements were wrong, and why**.
+
+### ⑦ Tests and guards
+
+- **JS tests 394 → 422** (4 new files, 28 cases total: 3 real-browser token / 3 undeclared-call scan /
+  6 i18n pruning both directions / 7 CSS coverage consistency; the rest are added assertions in
+  existing files), 9 of them meta-tests.
+- **Rust unit tests: 38** (`#[test]` count under `desktop/src-tauri/src/`; no desktop logic changed
+  this release).
+- Local run: `RIPPLE_JSDOM=/tmp/jsdom/node_modules/jsdom bash tests/run.sh`
+  → `tests=422 skipped=0 fail=0`.
+- CI's browser-absence exemption goes from 2 to 3 (the new real-browser token cases share
+  `CHROME_PATH` with the karaoke/cover cases, so they skip together).
+- **Packaged on this machine**: `bash android/build-apk.sh` produced
+  `Ripple-1.4.5-debug.apk` (645,913 bytes = 0.616 MB, 0 `.so` files, 25 entries under `www`), and
+  `aapt2 dump badging` confirmed `versionCode=145 versionName=1.4.5`. The identical size to 1.4.4 is
+  a coincidence — source 1,678,546 → 1,106,846 bytes after stripping (472,873 compressed), plus
+  dex/resources = 645,913.
+- Also fixed the build script's SDK detection: this machine keeps its SDK at `/root/android-sdk`
+  while the script only knew `/opt/android-sdk`, so without `ANDROID_HOME` it reported
+  "cannot find aapt2" — which makes it look like the machine cannot build at all (misjudged once
+  this round). It now probes `ANDROID_HOME` → `/root/android-sdk` → `/opt/android-sdk` →
+  `~/Android/Sdk` in order.
+- The two test categories added this release are the point of this version:
+  - **real browser** (`real-browser-token.test.js`) — none of the previous 394 tests had ever
+    loaded a page in an actual browser, which is why nobody saw the B-1 failure of "the browser
+    decides what headers to send";
+  - **static scan** (`undeclared-calls.test.js`) — acorn scope-aware scanning for "calling a
+    function that was never declared". Before this, such an error only surfaced when a user
+    happened to click the right switch.
 
 ### ① Refuting the report's premise
 

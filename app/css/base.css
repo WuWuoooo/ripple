@@ -1913,7 +1913,8 @@ button:focus-visible,a:focus-visible,input:focus-visible,
 /* 圆形图标按钮：描边跟着圆走 */
 .tb-btn:focus-visible,.dock .play:focus-visible,.dock .next:focus-visible,
 .np-top .cir:focus-visible,.np-like:focus-visible,.pl-head .back:focus-visible,
-.gcard .pl:focus-visible,.c-card .c-play:focus-visible{border-radius:50%;outline-offset:3px}
+/* 【L-6 / 1.4.5】`.gcard .pl` 是死选择器，已从 layouts.css 删规则；这里一并去掉 */
+.c-card .c-play:focus-visible{border-radius:50%;outline-offset:3px}
 /* 分段控件里的按钮是拼在一起的，描边往内收才不会被相邻按钮盖住 */
 .segmini button:focus-visible,.chip:focus-visible{outline-offset:-2px}
 /* 滑块：焦点落在 input 上时描边贴着自己的轨道盒 */
@@ -1956,7 +1957,7 @@ button:focus-visible,a:focus-visible,input:focus-visible,
  * 注意：
  *   · 只在「真的会响应点击」的元素上做（纯装饰图标不加，否则会挡住邻居）；
  *   · 下面的 position:relative **只能加在原本没有定位的元素上**。
- *     .gcard .pl / .c-card .c-play 本来就有 position:absolute，
+ *     .c-card .c-play 本来就有 position:absolute，
  *     再写 relative 会把它们从卡片角上掉回文档流。
  *   · 已经 ≥44px 的按钮（.np-ctl .c / .np-actions button / .btn）不在名单里；
  *   · 热区必须先减掉「到邻居的距离」，否则两块热区叠在一起会互相抢点击。
@@ -1967,17 +1968,19 @@ button:focus-visible,a:focus-visible,input:focus-visible,
 }
 /* 居中 44×44 方形热区：宿主中心即热区中心，只是把命中范围放大 */
 .tb-btn::after,.dock .play::after,.dock .next::after,.np-top .cir::after,
+/* 【L-6 / 1.4.5】`.gcard .pl::after` 随死选择器一起删除 */
 .np-like::after,.np-sheet .x::after,.pl-head .back::after,
-.gcard .pl::after,.c-card .c-play::after{
+.c-card .c-play::after{
   content:"";position:absolute;left:50%;top:50%;
   width:44px;height:44px;transform:translate(-50%,-50%);
   /* 不画任何东西，只用来命中测试 */
   background:transparent;border-radius:50%;
   z-index:1;
 }
-/* .gcard .pl（28px，距卡片右下 8px）与 .c-card .c-play（34px，距 12px）
-   扩到 44 后仍然落在卡片内部，不会盖到相邻卡片 —— 它们本来就是卡的装饰角标，
-   点击冒泡给外层 .gcard / .c-card，所以扩热区只是让「按在图标边上」也生效。 */
+/* .c-card .c-play（34px，距 12px）扩到 44 后仍然落在卡片内部，
+   不会盖到相邻卡片 —— 它本来就是卡的装饰角标，点击冒泡给外层 .c-card，
+   所以扩热区只是让「按在图标边上」也生效。
+   （.gcard .pl 是同款角标但已确认死代码，1.4.5 的 L-6 删除。） */
 /* .np-sheet .x 是文字按钮（「收起」），热区做成矩形更贴合 */
 .np-sheet .x::after{width:56px;height:40px;border-radius:12px}
 

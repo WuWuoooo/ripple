@@ -20,7 +20,27 @@
 # ------------------------------------------------------------------
 set -euo pipefail
 
-SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/opt/android-sdk}}"
+# SDK 探测顺序：环境变量 → 本机实测位置 → 常规位置。
+#
+# 为什么加候选探测（1.4.5）：本机的 SDK 实际在 /root/android-sdk（aarch64 上
+# 用 qemu-user 跑 x86_64 的 aapt2，包装器也在那里），而这里原来只认
+# /opt/android-sdk —— 不设 ANDROID_HOME 就直接报「找不到 aapt2」，
+# 而仓库里明明有上一次成功打出来的 APK。这种「默认值和现实不一致」
+# 的错误信息会让人误以为本机没有构建能力（实测就误判过一次）。
+_sdk_first_ok() {
+  local c
+  for c in "$@"; do
+    [ -x "$c/build-tools/34.0.0/aapt2" ] && [ -f "$c/platforms/android-34/android.jar" ] \
+      && { echo "$c"; return 0; }
+  done
+  return 1
+}
+if [ -n "${ANDROID_HOME:-}" ] || [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+  SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+else
+  SDK="$(_sdk_first_ok /root/android-sdk /opt/android-sdk "$HOME/android-sdk" \
+        "$HOME/Android/Sdk" /usr/lib/android-sdk || echo /opt/android-sdk)"
+fi
 # aapt2 在 aarch64 上必须用 34.0.0（本机已换成 qemu-x86_64 包装器）；
 # d8 相反：34.0.0 的 R8 8.2.2 在 JDK21 + aarch64 会 NPE，用新版 36.0.0 的 jar。
 BT="${AAPT2_BT:-$SDK/build-tools/34.0.0}"

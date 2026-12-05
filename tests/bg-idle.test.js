@@ -3,7 +3,8 @@
  *
  * ## 这个文件为什么这么写
  *
- * 起因是 docs/内部文档/项目内存占用测试.md（vivo 实测报告）。报告给了两个方案，
+ * 起因是一份外部内存实测报告（脱敏入库版：docs/measurements/zh/内存实测_后台播放.md，
+ * 英文版在同目录 en/；原始报告含设备标识，留在本地 docs/内部文档/ 不入库）。报告给了两个方案，
  * 我按「推理」实现了三层，然后**用 A/B 对照逐条证伪，最后只留下一条**：
  *
  *   ① 在 onPause 里给 WebView 设 INVISIBLE —— **证伪，已删**
@@ -20,7 +21,10 @@
  *      这条最反直觉：我以为「不解码就省下解码后的字节」。实测相反 ——
  *      V8 把 base64 当**字面量**常驻（约 301 KB），而 atob 解出的字符串
  *      与大数组在 GC 后反而能释放，所以「加载即解码」是 434 KB、
- *      「懒解码」是 728 KB。**懒解码比立即解码多占 294 KB**。
+ *      「懒解码」是 729 KB。**懒解码比立即解码多占 295 KB**。
+ *      （另有一组「只放 308 KB 的 base64 字面量、完全不解码」的分级实验是
+ *        728 KB，与懒解码的 729 KB 是两个不同实验 —— 1.4.4 审查 L-4 指出
+ *        本行曾把这两个数字混成一个，见 CHANGELOG 1.4.4 ④。）
  *      这条教训写在这里：base64 内联的资源，「省内存」的直觉是反的。
  *
  * 所以本文件守两件事：
@@ -44,6 +48,54 @@ const APP_JS = read('app/js/app.js');
 const RESPONSIVE_CSS = read('app/css/responsive.css');
 const AFP_WASM = read('app/vendor/afp-wasm.js');
 const RECOGNIZE_JS = read('app/js/recognize.js');
+
+/**
+ * 去掉 Java 源码里的注释（只留代码）。
+ *
+ * 【L-9 / 1.4.5】为什么需要它：把「不许出现 setVisibility(INVISIBLE)」的判据
+ * 从「查两个方法体之间」改成「查整个文件」之后，注释里那 4 处
+ * `setVisibility(INVISIBLE)`（说明为什么不用它）会立刻误报 ——
+ * 这正是 1.4.4 报告 L-9 的「副作用」预告的坑。
+ *
+ * 写法刻意保持极简（也不是完整的 Java 词法器）：只处理 /* *\/ 与 //，
+ * 外加跳过字符串字面量，防 `"//"` 被当成注释开头。对本项目的
+ * MainActivity.java 足够；它不做的事写在这里，免得后人以为是通用实现。
+ */
+function stripJavaComments(src) {
+  let out = '';
+  let i = 0;
+  const n = src.length;
+  let inStr = null;
+  while (i < n) {
+    const c = src[i];
+    const d = src[i + 1];
+    if (inStr) {
+      /* 字符串内的内容原样保留 —— 它是代码，不是注释 */
+      out += c;
+      if (c === '\\') { out += d || ''; i += 2; continue; }
+      if (c === inStr) inStr = null;
+      i++;
+      continue;
+    }
+    if (c === '/' && d === '*') {
+      i += 2;
+      while (i < n && !(src[i] === '*' && src[i + 1] === '/')) {
+        if (src[i] === '\n') out += '\n';   // 保住行号
+        i++;
+      }
+      i += 2;
+      continue;
+    }
+    if (c === '/' && d === '/') {
+      while (i < n && src[i] !== '\n') i++;
+      continue;
+    }
+    if (c === '"' || c === "'") { inStr = c; out += c; i++; continue; }
+    out += c;
+    i++;
+  }
+  return out;
+}
 
 /* ===========================================================================
  * 0. 前提：为什么「销毁 WebView」这条路不存在
@@ -71,25 +123,114 @@ test('前提：播放器是网页里的 <audio>（三个元素）', () => {
   }
 });
 
+/*
+ * 【M-10 / 1.4.5】第三条前提断言：APK 里不能有 .so。
+ *
+ * 1.4.4 的 CHANGELOG 与 tests/bg-idle.test.js 的文件头都写着
+ * 「3 条前提断言：APK 无 .so、PlaybackService 不做解码、播放器是三个 <audio>」，
+ * 但**实际只有 2 条 test(** —— 「APK 无 .so」这条被写进了文档和注释，
+ * 从来没有实现过。审查实测 grep -c "^test('前提" = 2、
+ * grep -rn "\.so\b" tests/*.test.js 零命中。
+ *
+ * 为什么它重要：这三条前提是「推翻报告方案 1（后台销毁 WebView）」的
+ * 唯一依据。若哪天项目真的引入原生播放（ExoPlayer 之类），APK 里会先
+ * 多出 .so 或 native 依赖 —— 那时这条会红，提示「bg-idle 的前提需要重新评估」。
+ *
+ * 两路都查（审查建议的「两种都做」）：
+ *   · 文本检查：build.gradle 里没有 ndk / externalNativeBuild / jniLibs —— 进 CI，不依赖 APK；
+ *   · APK 检查：APK 存在时才跑（本地发版前有产物，CI 不出包就自动跳过）。
+ *     APK 检查能抓到「第三方 aar 顺带塞进来的 .so」，那是文本检查看不见的。
+ */
+test('前提：构建脚本里没有 native 依赖（ndk / externalNativeBuild / jniLibs）', () => {
+  const gradle = read('android/app/build.gradle');
+  const code = gradle.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  for (const kw of ['externalNativeBuild', 'ndk {', 'ndk{', 'jniLibs']) {
+    assert.equal(code.includes(kw), false,
+      'android/app/build.gradle 里出现了 `' + kw + '` —— 项目开始引入原生代码了。'
+      + ' bg-idle 的前提（「WebView 不能销毁，因为播放器在网页里」）需要重新评估，'
+      + '见本文件头部的 3 条前提。');
+  }
+});
+
+test('前提：APK 里没有 .so（APK 存在时才检查）', () => {
+  /*
+   * 找一份本地打出来的 APK：优先当前版本，其次 1.4.4（1.4.4 的实测报告
+   * 就是用那个包做的，保留它可以继续验证那条结论）。
+   */
+  const manual = path.join(ROOT, 'android', 'build-manual');
+  let apk = '';
+  try {
+    const cands = fs.readdirSync(manual).filter((f) => f.endsWith('.apk'));
+    /* 优先与 version.json 同名的那份 */
+    const vn = JSON.parse(read('version.json')).versionName;
+    apk = (cands.find((f) => f.includes(vn)) ? path.join(manual, cands.find((f) => f.includes(vn)))
+      : (cands.length ? path.join(manual, cands[0]) : ''));
+  } catch (e) { apk = ''; }
+  if (!apk || !fs.existsSync(apk)) {
+    /*
+     * 没有 APK 就跳过 —— 但**不是静默跳过**：打印一行说明，
+     * 因为「这条断言没跑」本身是有信息量的（CI 上永远不跑，
+     * 本地发版前才跑）。
+     */
+    console.error('ℹ️  跳过「APK 无 .so」检查：' + manual + ' 下没有 .apk'
+      + '（本地打过包后会自动生效）');
+    return;
+  }
+  /*
+   * 用 python3 读 zip 目录（仓库已用 python3 做 build-frontend.sh 的注入，
+   * 不引入新依赖）。只列文件名，不解压。
+   */
+  const out = require('node:child_process').execFileSync('python3', ['-c',
+    'import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);'
+    + 'print(sum(1 for n in z.namelist() if n.endswith(".so")))', apk],
+  { encoding: 'utf8' });
+  const n = Number(String(out).trim());
+  assert.equal(n, 0,
+    'APK（' + path.basename(apk) + '）里出现了 ' + n + ' 个 .so —— '
+    + '播放可能搬到原生层了，bg-idle 的前提需要重新评估（见本文件开头的 3 条前提）');
+});
+
 /* ===========================================================================
  * ① 已证伪：WebView INVISIBLE 不许再加回来
  * =========================================================================*/
 
 test('证伪①：onPause 里不许再出现 setVisibility(INVISIBLE)', () => {
-  const i = MAIN_JAVA.indexOf('protected void onPause()');
-  assert.ok(i > 0, '找不到 onPause');
-  const body = MAIN_JAVA.slice(i, MAIN_JAVA.indexOf('protected void onResume()', i));
-  assert.equal(/web\.setVisibility\(View\.INVISIBLE\)/.test(body), false,
-    'onPause 里又出现了 setVisibility(INVISIBLE)。这条被 A/B 对照证伪过：'
+  /*
+   * 【L-9 / 1.4.5】从「只查两个方法体之间」改成「查整个文件」。
+   *
+   * 原判据的两个洞（与上一条同源）：
+   *   · 锚点漂了就 slice 到空串，断言假绿；
+   *   · 写进 onStop / onDestroy / 抽出的 helper 时查不到（审查员实测两种形态均漏检）。
+   *
+   * 改查整个文件必须先**剥掉 Java 注释** —— MainActivity 里有 4 处注释
+   * 正文正好写着 `setVisibility(INVISIBLE)`（说明为什么不用它），
+   * 不剥注释会误报。这正是 1.4.4 报告 L-9 的「副作用」预告的坑。
+   */
+  const code = stripJavaComments(MAIN_JAVA);
+  assert.equal(/web\.setVisibility\(\s*View\.INVISIBLE\s*\)/.test(code), false,
+    'MainActivity 里又出现了 setVisibility(INVISIBLE)。这条被 A/B 对照证伪过：'
     + '后台窗口已是 mWindowVisibility=8，Chromium 早停了合成器；'
     + '实测只降 112 KB（0.6%，噪声内）。数据见 CHANGELOG 1.4.4 ① 节');
 });
 
 test('证伪①：onResume 里不许有配套的 setVisibility(VISIBLE)（那是空操作）', () => {
-  const i = MAIN_JAVA.indexOf('protected void onResume()');
-  const body = MAIN_JAVA.slice(i, i + 4000);
-  assert.equal(/setVisibility\(View\.VISIBLE\)/.test(body), false,
-    'onResume 里出现了 setVisibility(VISIBLE) —— 后台没设过 INVISIBLE，'
+  /*
+   * 【L-9 / 1.4.5】这条判据原来有两个洞，都被 1.4.4 审查的变异测试打穿：
+   *
+   *   ① **没有锚点守卫**：`const i = indexOf('protected void onResume()')`
+   *      之后直接 slice，没有 assert.ok(i > 0)。把方法签名从 `protected`
+   *      改成 `public`，indexOf 返回 -1 → `slice(-1, 3999)` 拿到的是从
+   *      倒数第一个字符开始的**空串** → 正则测空串恒 false → **断言假绿**。
+   *      （onPause 那条有守卫，onResume 这条当时漏了。）
+   *
+   *   ② **只查一个方法体**：写进 onStop / onDestroy / 抽出的 helper 都查不到。
+   *      审查员实测这两种形态均漏检。
+   *
+   * 现在改成**查整个文件**（剥掉注释后），一处写法都躲不过。
+   */
+  const code = stripJavaComments(MAIN_JAVA);
+  assert.equal(/web\.setVisibility\(\s*View\.VISIBLE\s*\)/.test(code), false,
+    'MainActivity 里出现了 setVisibility(VISIBLE) —— 后台没设过 INVISIBLE，'
     + '这条对称调用是空操作，只会误导后来者以为真有一对开关');
 });
 
@@ -127,9 +268,45 @@ test('bg-idle：启动时先按当前可见性对齐一次（隐藏态加载也�
   /*
    * visibilitychange 只在**变化**时触发。页面完全可能在 hidden 状态下
    * 加载完成（从通知栏控件拉起 / 冷启动立刻被切走），首帧就该是 bg-idle。
+   *
+   * 【M-5 / 1.4.5】这条判据原来查的是**注释里的一句话**
+   * （`/visibilitychange 只在\*\*变化\*\*时触发/`），不是代码 ——
+   * 审查的变异实测：把启动那一处 `classList.toggle('bg-idle', document.hidden)`
+   * 删掉（保留回调里那处，即全文件只剩 1 处），17/17 仍然全绿。
+   *
+   * 现在改成真的查代码，并且锁定**位置**：必须在 `startTicker();` 之后、
+   * `addEventListener('visibilitychange'` 之前。那个区间正是「启动时对齐一次」
+   * 应该待的地方 —— 早了没有 ticker 语义、晚了就是回调里的那一处（另一件事）。
    */
-  assert.ok(/visibilitychange 只在\*\*变化\*\*时触发/.test(APP_JS),
-    '缺少「启动时对齐一次」那段，隐藏态加载的会话不会进入 bg-idle');
+  const a = APP_JS.indexOf('startTicker();');
+  assert.ok(a > 0, '找不到 startTicker(); 锚点，请更新本测试');
+  const b = APP_JS.indexOf("addEventListener('visibilitychange'", a);
+  assert.ok(b > a, '找不到 visibilitychange 注册处（或它在 startTicker 之前），锚点漂了');
+  const seg = APP_JS.slice(a, b);
+  assert.match(seg, /classList\.toggle\('bg-idle',\s*document\.hidden\)/,
+    '「启动时对齐一次」那次 toggle 被删了 —— 隐藏态加载的会话不会进入 bg-idle。'
+    + '（1.4.4 审查 M-5：删掉它之后 17 条测试仍然全绿，因为原判据查的是注释文字。）');
+});
+
+test('元测试：删掉启动那次 toggle，上面那条必须真的红', () => {
+  /*
+   * M-5 的教训是「判据要能被变异打红」。这条元测试拿 APP_JS 的文本做变异，
+   * 在同一个区间断言里跑一遍，要求它失败 —— 证明判据不是恒真的。
+   */
+  const a = APP_JS.indexOf('startTicker();');
+  const b = APP_JS.indexOf("addEventListener('visibilitychange'", a);
+  assert.ok(a > 0 && b > a, '锚点漂了');
+  /* 把区间内唯一那处 toggle 删掉 */
+  const before = APP_JS.slice(0, a) + APP_JS.slice(a, b).replace(
+    /classList\.toggle\('bg-idle',\s*document\.hidden\)/g, '/* 变异：删掉 */'
+  ) + APP_JS.slice(b);
+  assert.notEqual(before.length, APP_JS.length, '变异没生效 —— 区间内没有那处 toggle');
+  const seg2 = before.slice(
+    before.indexOf('startTicker();'),
+    before.indexOf("addEventListener('visibilitychange'", before.indexOf('startTicker();'))
+  );
+  assert.doesNotMatch(seg2, /classList\.toggle\('bg-idle',\s*document\.hidden\)/,
+    '删掉启动 toggle 之后判据仍然匹配 —— 这条判据是恒真的，等于没有');
 });
 
 test('bg-idle：CSS 必须关掉合成器层面的常驻开销', () => {

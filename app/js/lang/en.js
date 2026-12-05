@@ -284,6 +284,9 @@
     "未知艺人": "Unknown artist",
     "<div class=\"empty\"><b>这里还没有音乐</b><p>点下面「从手机导入音乐」，或在搜索页搜网易云</p></div>": "<div class='empty'><b>No music here yet</b><p>Tap Import music from phone below, or search NetEase Cloud on the Search page</p></div>",
     " 首": " songs",
+    /* 【H-3 / 1.4.5】#libCount 的计数改成插值模板（见 app.js 里那段说明）：
+       标签内只留数字，避免 `' 首</span>'` 这种畸形片段被覆盖率测试收进文案。 */
+    "{n} 首": "{n} songs",
     "未知": "Unknown",
     "<div class=\"empty\"><b>还没有专辑</b><p>导入本地音乐或播放网易云曲目后会出现在这里</p></div>": "<div class='empty'><b>No albums yet</b><p>Import local music or play a NetEase Cloud track and it will show up here</p></div>",
     " 张专辑": " albums",
@@ -653,7 +656,13 @@
     "当前 ": "Current ",
     "未知错误": "Unknown error",
     "无法启动安装": "Couldn't start the installer",
-    "正在下载 ": "Downloading ",
+    /*
+     * 【L-7 / 1.4.5】原来这条带尾部空格的碎片词条救不了它 ——
+     * 拼出来的 "正在下载 42%" 是整串，T() 整串查不到就原样留着。
+     * 现在 app.js 改成 TT('正在下载 {p}%', {p})，配下面这条模板词条。
+     * （碎片那条已删，见下。）
+     */
+    "正在下载 {p}%": "Downloading {p}%",
     "检查中…": "Checking…",
     "原生接口不可用": "Native bridge unavailable",
     "前往下载": "Go to download",

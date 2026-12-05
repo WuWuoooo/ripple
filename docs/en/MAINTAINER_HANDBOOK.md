@@ -1,6 +1,6 @@
 # Ripple maintainer handbook
 
-> Last verified: **2026-12-02**, against version **1.4.1 / versionCode 141**, branch `main` (check `git log -1`).
+> Last verified: **2026-12-05**, against version **1.4.5 / versionCode 145**, branch `main` (check `git log -1`).
 > If the version no longer matches, **the code wins** — this document only provides leads.
 >
 > This document only records **what you cannot learn by reading the code**: why things are designed
@@ -181,7 +181,7 @@ B-1 blocker.
 | `js/lang/en.js` | 873 | English dictionary (a missing entry **silently falls back to Chinese**; tests watch this) |
 | `js/qrcode.js` | 536 | QR code for scan login (self-drawn, no dependency) |
 | `js/lyricfill.js` | 260 | Karaoke fill maths, **pure functions**, unit-testable (which is why it is its own file) |
-| `js/recognize.js` | 643 | Song identification business layer (1.4.0): capture → fingerprint → submit. Read §8.7 first |
+| `js/recognize.js` | 658 | Song identification business layer (1.4.0): capture → fingerprint → submit. Read §8.7 first |
 | `vendor/afp.js` | 2,304 | NetEase audio fingerprint engine (1.4.0), vendored from third party — **source and licence in the file header** |
 | `vendor/afp-wasm.js` | 33 | Inlines the 231 KB `afp.wasm` as base64 and turns it into a blob URL at runtime (§8.7) |
 | `js/perf.js` | 235 | Auto quality reduction on low-end devices (`ripple:perf` event → drop `filter: blur`) |
@@ -366,7 +366,7 @@ manifests as "the user's settings were silently altered", which is invisible in 
 ### 4.6 The silence of i18n
 
 A missing dictionary entry **silently falls back to Chinese**, so the UI "looks mostly English" while
-leaking words. That is why `tests/i18n.test.js` (29 cases) specifically watches "dictionary
+leaking words. That is why `tests/i18n.test.js` (30 cases) specifically watches "dictionary
 completeness + the pruning rules". `walk()` must **run `inSkip()` pruning first** when handling text
 nodes, otherwise `el.textContent = X` (a childList mutation) will translate song titles, lyrics and
 user data along with everything else (§8.4).
@@ -488,9 +488,21 @@ versions try to `import` a directory.
 | `lyric-karaoke-align.test.js` | 3 | Karaoke alignment + cover-size jitter (1.3.8, needs Chrome) |
 | `manifest-consistency.test.js` | 9 | Regressions of the manifest checker itself (including meta-tests) |
 | `release-notes.test.js` | 14 | The Release body generator's 4 hard-failure branches + meta-tests |
-| `recognize.test.js` | 28 | Identification: capture, fingerprint, fallback chain, parameter validation |
+| `recognize.test.js` | 30 | Identification: capture, fingerprint, fallback chain, parameter validation |
 | `release-1.4.1.test.js` | 19 | 1.4.1 song details / comment pagination / Tauri alignment |
 | `statusbar-lyric.test.js` | 16 | Status-bar lyric display state machine (see §8.9) |
+| `release-1.4.2.test.js` | 27 | 1.4.2 dictionary completion / comment stripper / CHANGELOG number guard |
+| `strip-comments.test.js` | 27 | The comment stripper's three guards + mutation meta-tests (1.4.3) |
+| `bg-idle.test.js` | 20 | Background idle savings + the three refuted judgements (1.4.4) |
+| `css-bg-idle.test.js` | 7 | bg-idle coverage vs. what the CSS actually does (1.4.5, guards the list) |
+| `i18n-skip-sel.test.js` | 6 | i18n pruning list, both the missing and the over-pruned direction (1.4.5) |
+| `real-browser-token.test.js` | 3 | Whether a **real browser** can obtain a token (1.4.5) |
+| `undeclared-calls.test.js` | 3 | `app.js` must not call an undeclared function (1.4.5) |
+
+> This table is maintained **by hand** and has no machine guard (the CHANGELOG one does,
+> see `release-1.4.2.test.js`). The 1.4.4 review's M-11 measured it drifting for three
+> releases: 3 files missing, 2 wrong counts, version still saying 1.4.1. Fixed in this
+> version. **Remember to add a row when you add a test file.**
 
 **Cultural conventions (important)**:
 
@@ -826,7 +838,7 @@ It now fails explicitly with `kind='no-data'`.
     during the 1.4.0 retro: mechanically moving one 104-line section into its own file dropped
     `RippleApp`'s members from 24 to **0** and left the page half-dead, while all 256 tests of that
     time stayed **green** — removing the guardrails is far more dangerous than removing the code.)
-11. **No coverage measurement**: 327 + 38 tests, but no line-coverage metric; it is held up by the culture
+11. **No coverage measurement**: 422 + 38 tests, but no line-coverage metric; it is held up by the culture
     of "every fix ships with a case that would go red".
 12. **Windows desktop loopback is unverified on hardware** (1.4.0): `audio_capture.rs` explicitly returns
     `Unsupported` on Windows and the frontend's `listen()` falls back to the web-layer microphone by kind

@@ -46,9 +46,20 @@ jobs:
           #   · server-security.js —— Host 白名单 / 同源判定 / 令牌有效期的
           #     唯一实现，server.js require 它；它有语法错误时 server.js
           #     在 require 阶段直接崩，而 CI 同样不会红。
-          # 加新脚本时如果放在别的目录，记得同步这一行（或者改成 find）。
-          for f in app/js/*.js app/js/lang/*.js app/sw.js server.js server-security.js \
-                   desktop/bridge.js scripts/*.js tests/*.js; do
+          #
+          # L-3（1.4.4 审查）：还漏了 app/vendor/*.js —— afp.js（70KB）与
+          # afp-wasm.js（310KB）都被 index.html 的 <script src> 加载、
+          # 都在 sw.js 的 SHELL 预缓存里，却不在 glob 范围内。
+          # 与 M-7 当年漏 app/js/lang/*.js 是同一个形状：`*` 不跨目录，
+          # 加了新目录没人同步这一行。
+          #
+          # 所以这次改成 **find**，一次断根：以后任何新增目录自动纳入。
+          # 排除 .min.js（压缩产物不做语法检查没有意义，且可能含怪写法）。
+          #
+          # 加新脚本时不再需要改这一行 —— 除非它不在 app/ 树下。
+          for f in $(find app -name '*.js' -not -name '*.min.js' -not -path '*/node_modules/*' | sort) \
+                   server.js server-security.js desktop/bridge.js \
+                   scripts/*.js tests/*.js; do
             [ -f "$f" ] || continue
             echo "→ $f"
             node --check "$f" || fail=1
@@ -108,7 +119,7 @@ jobs:
 
       # 用 apt 的 chromium 包而不是 npx playwright install：本仓库刻意不引入
       # npm 依赖（见 CONTRIBUTING），apt 一步到位且不需要 package.json。
-      - name: 安装 headless Chrome（H-16：让卡拉OK/封面测试在 CI 上真跑）
+      - name: 安装 headless Chrome（H-16：让卡拉OK/封面/令牌三条真浏览器测试在 CI 上真跑）
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends chromium-browser chromium || \
@@ -119,7 +130,7 @@ jobs:
           done
           if [ -z "$CHROME_BIN" ]; then
             # 装不上就明确告警：这两条会被 skip，但不能让这件事静默发生
-            echo "::warning::CI 上装不上 chromium，卡拉OK/封面两条真浏览器测试将被 skip"
+            echo "::warning::CI 上装不上 chromium，卡拉OK/封面/令牌三组真浏览器测试将被 skip"
             # N-8 上线后 tests/run.sh 会把「skipped > 0」判为失败（这正是它的目的：
             # 挡住「关键断言在 CI 上根本没跑却报全绿」）。但浏览器装不上是**环境
             # 受限**，不是代码有问题 —— 让它硬失败会制造一个永久红点，反而训练
@@ -129,9 +140,13 @@ jobs:
             # 1.4.2 审查 M-4：这里原来是 `RIPPLE_ALLOW_SKIP=1` —— 一个**全局布尔
             # 开关**，一开就把全部 8 条 skip 放行（含 jsdom 的 3 条元测试），
             # 与下面这段注释自称的「条件豁免」直接矛盾，实测也确实全放过去了。
-            # 现在改成**数字上限**：只放行浏览器那 2 条，jsdom 那 8 条一旦缺失
+            # 现在改成**数字上限**：只放行浏览器那几条，jsdom 那 8 条一旦缺失
             # 仍然红（本仓库刻意不引 npm 依赖，那条必须让人看见）。
-            echo "RIPPLE_MAX_SKIP=2" >> "$GITHUB_ENV"
+            #
+            # 1.4.5：数字从 2 提到 3 —— 新增 tests/real-browser-token.test.js
+            # （3 条，B-1 的唯一防线）。它与卡拉OK/封面两条共用同一个
+            # CHROME_PATH，装不上时一起 skip，所以放行数必须跟着涨。
+            echo "RIPPLE_MAX_SKIP=3" >> "$GITHUB_ENV"
           else
             echo "CHROME_PATH=$CHROME_BIN" >> "$GITHUB_ENV"
             echo "已安装 Chrome：$CHROME_BIN"

@@ -310,7 +310,7 @@ tests/                  ← Node 内置测试（bash tests/run.sh）
 
 <p align="center">
   <b>编码与文档</b>：Deepseek V4.1 Flash 1017<br>
-  <b>主要审查</b>：MiniMax M3.1 Flash · Hy4 Flash · GLM-5.3 Flash · Deepseek V4.1 Flash 1017
+  <b>主要审查</b>：MiniMax M4 · MiniMax M3.1 Flash · Hy4 Flash · GLM-5.3 Flash · Deepseek V4.1 Flash 1017
 </p>
 
 <p align="center">

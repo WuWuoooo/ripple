@@ -444,14 +444,30 @@ test('M-4：run.sh 必须用阈值判定，并把 jsdom / Chrome 两类依赖分
     '报错必须把「缺 jsdom」与「缺 Chrome」两类原因分开写，排障时不用自己数日志');
 });
 
-test('M-4：CI 的条件豁免只放行浏览器那 2 条，不能顺带放过 jsdom 的 8 条', () => {
+test('M-4：CI 的条件豁免只放行浏览器那几条，不能顺带放过 jsdom 的 8 条', () => {
   const yml = BUILD_YML;
   assert.ok(
     !/RIPPLE_ALLOW_SKIP=1/.test(yml.replace(/^\s*#.*$/gm, '')),
     'CI 不许再用全局开关（它自称「条件豁免」，实际是全局放宽，与注释矛盾）'
   );
-  assert.match(yml, /RIPPLE_MAX_SKIP=2/,
-    'CI 的浏览器缺席豁免必须写成具体数字 2（只有卡拉OK/封面两条真浏览器用例）');
+  /*
+   * 【1.4.5】上限从 2 提到 3：新增 tests/real-browser-token.test.js 共 3 条
+   * （B-1 的唯一防线），它们与卡拉OK/封面两条共用同一个 CHROME_PATH，
+   * 装不上时一起 skip，所以放行数必须跟着涨。
+   *
+   * 判据不锁死「=3」这个字面量，而是锁**语义**：必须是具体数字、
+   * 且必须小于 jsdom 那 8 条 —— 那 8 条一旦缺失必须仍然判红
+   *（1.4.1 报告 M-4 的整改目标：物理上不可能顺带放过它们）。
+   */
+  const m = /RIPPLE_MAX_SKIP=(\d+)/.exec(yml);
+  assert.ok(m, 'CI 必须用具体数字上限（RIPPLE_MAX_SKIP=N），不能用布尔开关');
+  const max = Number(m[1]);
+  assert.ok(max >= 3,
+    '上限至少要是 3 —— 1.4.5 新增了 real-browser-token.test.js 的 3 条真浏览器用例，'
+    + '浏览器装不上时它们会一起 skip，上限写小了会制造一个假红点（实际是 ' + max + '）');
+  assert.ok(max < 8,
+    '上限必须小于 jsdom 那 8 条 —— 否则一次环境问题就能把 i18n 的 8 条一起放行，'
+    + '那正是 1.4.1 报告 M-4 要堵的洞（实际 ' + max + '）');
 });
 
 test('M-4 元测试：阈值语义 —— 8 条 skip 在 max_skip=2 时必须判红', () => {
@@ -463,9 +479,9 @@ test('M-4 元测试：阈值语义 —— 8 条 skip 在 max_skip=2 时必须判
   /* 返回 true = 应当判红 */
   const shouldFail = (skipped, max) => skipped > max;
   assert.equal(shouldFail(8, 0), true, '默认 0 上限：8 条 skip 必须红');
-  assert.equal(shouldFail(8, 2), true,
-    'CI 的 2 条上限：8 条 skip 依然必须红 —— 这正是旧全局开关放过去的形态');
-  assert.equal(shouldFail(2, 2), false, '恰好 2 条时放行（浏览器缺席的正常情况）');
+  assert.equal(shouldFail(8, 3), true,
+    'CI 的 3 条上限：8 条 skip 依然必须红 —— 这正是旧全局开关放过去的形态');
+  assert.equal(shouldFail(3, 3), false, '恰好 3 条时放行（浏览器缺席的正常情况）');
   assert.equal(shouldFail(0, 0), false, '没有 skip 时永远放行');
 });
 

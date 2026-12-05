@@ -255,7 +255,8 @@
        * drift 无限循环、.grain 的整屏 mix-blend-mode、.np-bg 的 blur(44px)、
        * 36 处 backdrop-filter 全都还在占着合成器 —— 这些在后台没有任何
        * 视觉产出，纯属白烧显存和 GPU。完整取证见
-       * docs/内部文档/项目内存占用测试.md。
+       * docs/measurements/zh/内存实测_后台播放.md（脱敏入库版；原始报告含设备标识，
+       * 留在本地 docs/内部文档/ 不入库 —— 1.4.4 审查 M-8：那四处引用原本全是 404）。
        *
        * 注意它**不是**某个原生改动的配套（1.4.4 期间试过在 onPause 里给
        * WebView 设 INVISIBLE，A/B 实测证明没用、已删除，详见
@@ -1331,9 +1332,21 @@
      *   · 副标题放当前展示的这首歌（漫游推荐 / 种子），点进去就按它漫游
      */
     $('#heroKicker').textContent = roamSeed ? '无限漫游' : '还没有可漫游的歌';
-    $('#heroSub').textContent = hero && hero.title
+    /*
+     * 【H-3 / 1.4.5】远程数据必须挂 data-i18n-skip。
+     *
+     * 这里写的是「歌名 · 艺人」—— 全是远程数据。以前直接 textContent 赋值，
+     * i18n 的 MutationObserver 接住 characterData 就翻：歌名叫「深」的
+     * 在这里会变成 "Dark"。1.4.4 审查实测 7 个容器全部中招。
+     *
+     * 为什么用 setMaybeRemoteText 而不是往 SKIP_SEL 里加 id：
+     * SKIP_SEL 是**手写清单**，每新增一个装远程数据的容器就多一次遗忘机会
+     * （1.4.1 报告 H-2 已经判定这个模式不可持续）。写成「写入时声明来源」，
+     * 新容器只要照这个写法就很自然带上标记。
+     */
+    setMaybeRemoteText($('#heroSub'), hero && hero.title
       ? `${hero.title}${hero.artist ? ' · ' + hero.artist : ''}`
-      : '先播一首在线歌曲，或收藏几首，这里会从它们出发';
+      : '先播一首在线歌曲，或收藏几首，这里会从它们出发', true);
     /* 主按钮文案也跟着变：它现在是「开启漫游」而不是「播放今天推荐」 */
     const heroPlayBtn = $('#btnHeroPlay');
     if (heroPlayBtn) {
@@ -1659,9 +1672,33 @@
     $('#libList').innerHTML = list.length
       ? list.map((t, i) => rowHTML(t, i, cur && cur.id === t.id)).join('')
       : `<div class="empty"><b>这里还没有音乐</b><p>点下面「从手机导入音乐」，或在搜索页搜网易云</p></div>`;
-    $('#libCount').textContent = g
-      ? TT('{name} · {n} 首', { name: g.name, n: list.length })
-      : list.length + ' 首';
+    /*
+     * 【H-3 / 1.4.5】#libCount 是**混装**容器：分组名（remote）与计数（界面词）
+     * 拼在同一串里。1.4.4 审查把它列进「漏 skip 的 7 个容器」，但如果图省事
+     * 整串挂 data-i18n-skip，英文界面下这一格会永远显示「全部 · 3 首」——
+     * 因为 ' 首' 那条词条（en.js 的 " 首": " songs"）就在计数器里，
+     * 挂了 skip 观察器就不翻了，那是**回归**。
+     *
+     * 正确做法：分成两个子元素，各自声明来源。
+     *   · 分组名那个 span 挂 data-i18n-skip（remote）；
+     *   · 计数那个 span 不挂（界面词，交给观察器按片段规则翻 ' 首'）。
+     *
+     * 无分组时整格只有计数，直接一句界面文案。
+     */
+    const libCountEl = $('#libCount');
+    if (libCountEl) {
+      /*
+       * 计数的写法要**避免在标签内出现「 首」这个碎片**：
+       * i18n 的「词典覆盖率」测试会把模板串里 `>…<` 之间的文本当文案收进去，
+       * `' · ' + n + ' 首</span>'` 会切出 `' 首</span>'` 这种畸形片段
+       *（实测报「1 条没有英文译文」）。所以计数走 TT 的插值模板，
+       * 标签里只留数字 —— 词典里 `"{n} 首"` 这条本来就有。
+       */
+      libCountEl.innerHTML = g
+        ? '<i class="lc-name" data-i18n-skip style="font-style:normal">' + esc(g.name)
+          + '</i><span class="lc-n"> · ' + esc(TT('{n} 首', { n: list.length })) + '</span>'
+        : esc(TT('{n} 首', { n: list.length }));
+    }
   }
 
   /**
@@ -1807,16 +1844,56 @@
     } else {
       ava.hidden = true;
     }
-    $('#acctName').innerHTML = p
-      ? esc(p.nickname) + (p.vip ? `<span class="badge">${esc(TT('黑胶 VIP'))}${p.vipLevel ? ' V' + p.vipLevel : ''}</span>` : '')
-      : (_accountUnknown ? '账号状态未知' : '未登录网易云');
-    $('#acctSub').textContent = p
-      ? (_accountUnknown
-          ? '网络不好，暂时没拿到最新资料；你的登录仍然有效'
-          : (p.signature || ('Lv.' + (p.level || 0) + ' · 已连接网易云账号')))
-      : (_accountUnknown
-          ? '网络恢复后会自动重新查询'
-          : '登录后可听会员曲目、同步我喜欢与每日推荐');
+    /*
+     * 【H-3 / 1.4.5】昵称（remote）与外层文案（界面词）混在同一处写入。
+     *
+     * #acctName 用 innerHTML 是为了塞 VIP 角标那个 <span>，所以不能直接用
+     * setMaybeRemoteText（它只处理 textContent）。做法：整块挂
+     * data-i18n-skip 后，**角标里那几个界面词自己用 TT() 显式翻** ——
+     * 挂 skip 只是不自动翻，不会阻止我们自己翻。
+     *
+     * 判据：昵称是 remote → 整块 skip；未登录 / 状态未知时整块是界面文案
+     * → 不挂 skip，让观察器照常翻。
+     */
+    const acctNameEl = $('#acctName');
+    if (acctNameEl) {
+      const acctRemote = !!p;
+      if (acctRemote) acctNameEl.setAttribute('data-i18n-skip', '');
+      else acctNameEl.removeAttribute('data-i18n-skip');
+      acctNameEl.innerHTML = p
+        ? esc(p.nickname) + (p.vip ? `<span class="badge">${esc(TT('黑胶 VIP'))}${p.vipLevel ? ' V' + p.vipLevel : ''}</span>` : '')
+        : (_accountUnknown ? '账号状态未知' : '未登录网易云');
+    }
+    /*
+     * #acctSub 同理，但它是纯文本，可以直接走 setMaybeRemoteText。
+     * 注意 `p.signature` 是 remote（用户自己写的签名），而
+     * 'Lv.N · 已连接网易云账号' 这半句里既有数字又有界面词 ——
+     * 逐段命中的问题是 'Lv.3' 不是词典键。所以这里拆开写：
+     * 签名非空 → 纯 remote，挂 skip；否则用 TT() 显式翻界面词。
+     */
+    const acctSubEl = $('#acctSub');
+    if (acctSubEl) {
+      if (p && !_accountUnknown && p.signature) {
+        setMaybeRemoteText(acctSubEl, p.signature, true);
+      } else {
+        /*
+         * 界面文案分支：**不要**在这里包 TT()。原文里有
+         * 'Lv.3 · 已连接网易云账号' 这种拼接串，它靠 i18n 的
+         * 「按 ' · ' 切段逐段翻」命中后半段（en.js 里有
+         * "已连接网易云账号" 这个词条）。包一层 TT() 反而会先把整串
+         * 送进词典再返回，与观察器那条通路重复翻一次，边界情况更脆。
+         * 这里只需要「不挂 skip」，让观察器照旧处理即可。
+         */
+        const txt = p
+          ? (_accountUnknown
+              ? '网络不好，暂时没拿到最新资料；你的登录仍然有效'
+              : ('Lv.' + (p.level || 0) + ' · 已连接网易云账号'))
+          : (_accountUnknown
+              ? '网络恢复后会自动重新查询'
+              : '登录后可听会员曲目、同步我喜欢与每日推荐');
+        setMaybeRemoteText(acctSubEl, txt, false);
+      }
+    }
     $('#statSongs').textContent = Math.round(Store.state.playedSec / 60);
     $('#statLikes').textContent = Store.state.liked.filter((id) => String(id).startsWith('ne_')).length
       || (p && p.likeIds ? p.likeIds.length : 0);
@@ -5029,7 +5106,7 @@
       if (!Player.track || Player.track.id !== wantId) return;   // 已经切歌，别污染新面板
       $('#cmtCount').textContent = '失败';
       $('#cmtBody').innerHTML = `<div class="empty" style="padding:30px 0">
-        <b>评论读取失败</b><p>${esc(e.message)}</p></div>`;
+        <b>${esc(TT('评论读取失败'))}</b><p>${esc(e.message)}</p></div>`;
       return;
     }
     // 切歌了就丢弃这次结果（面板可能已经为新歌清空/重填）
@@ -5080,7 +5157,7 @@
       : '';
     const list = data.list.length
       ? `<div class="cmt-hd">${esc(TT('最新评论 · {n}', { n: fmtN(data.total) }))}</div>${data.list.map(line).join('')}`
-      : '<div class="empty" style="padding:26px 0"><b>还没有评论</b></div>';
+      : TT('<div class="empty" style="padding:26px 0"><b>还没有评论</b></div>');
 
     /*
      * 走 TT 模板而不是字符串拼接（审查 1.3.8 的 H-7）。
@@ -5759,8 +5836,15 @@
     } else {
       ava.hidden = true;
     }
-    who.textContent = p ? p.nickname : '未登录';
-    $('#railSub').textContent = p
+    /* 【H-3 / 1.4.5】昵称是 remote；未登录时那一句是界面词 —— 按来源切换 */
+    setMaybeRemoteText(who, p ? p.nickname : '未登录', !!p);
+    /*
+     * #railSub 的 'Lv.3 · VIP' 全是界面词与数字，没有 remote 数据，
+     * 所以**不能**挂 skip（挂了英文界面会永远显示 'Lv.3 · VIP' 的半中半英）。
+     * 原样交给观察器：它按 ' · ' 切段，'VIP' 与 'Lv.' 都在词典里。
+     */
+    const railSubEl = $('#railSub');
+    if (railSubEl) railSubEl.textContent = p
       ? ('Lv.' + (p.level || 0) + (p.vip ? ' · VIP' : ''))
       : '同步收藏';
   }
@@ -5777,8 +5861,15 @@
       tracks: songs,
     };
     go('playlist');
-    $('#plTitle').textContent = App._plCurrent.title;
-    $('#plSub').textContent = App._plCurrent.sub;
+    /*
+     * 【H-3 / 1.4.5】每日推荐的标题是**本 App 生成的界面词**（'每日推荐' /
+     * '今日推荐'），副行是 TT() 拼出来的（'{n} 首 · 按你的口味生成'）——
+     * 两者都不是远程数据，所以这里**不挂 skip**，交给观察器照常翻。
+     * 用 setMaybeRemoteText(..., false) 是为了顺手清掉上一张歌单留下的
+     * data-i18n-skip（否则从真歌单点进每日推荐，标题会卡在中文）。
+     */
+    setMaybeRemoteText($('#plTitle'), App._plCurrent.title, false);
+    setMaybeRemoteText($('#plSub'), App._plCurrent.sub, false);
     $('#plKind').textContent = '每日';
     $('#plArt img').src = coverOf(songs[0]);
     $('#plCount').textContent = songs.length + ' 首';
@@ -5808,7 +5899,19 @@
     $('#plSub').textContent = (meta && meta.sub) || '读取中…';
     $('#plKind').textContent = (meta && meta.kind) || '歌单';
     $('#plArt img').src = coverOf(meta || {});
-    $('#plTracks').innerHTML = '<div class="plrow"><div class="tx"><b>正在读取曲目…</b></div></div>';
+    /*
+     * 【H-4 / 1.4.5】#plTracks 整棵在 i18n 的 SKIP_SEL 里（里面全是远程曲目），
+     * 所以观察器**走不到**这里的节点 —— 裸中文字面量在英文界面永远是中文。
+     * 修法不是把 #plTracks 从 SKIP_SEL 里拿掉（那会让搜索结果里的歌名
+     * 立刻被翻成 "Dark"，H-3 复发），而是在剪枝容器**内部**用 TT() 显式翻。
+     *
+     * 为什么整段 HTML 一起送进 TT()：en.js 里存的就是整段键
+     * （"<div class=\"plrow\">…正在读取曲目…</div>" → "Loading tracks…"），
+     * 这是本仓库 1.4.2 补词条时统一的写法（同文件 loadMyPlaylists 里
+     * `box.innerHTML = TT('<div class="empty" …>')` 是同一形状）。
+     * 硬拆成 `esc(TT('正在读取曲目…'))` 反而要新造词条，且与既有键重复。
+     */
+    $('#plTracks').innerHTML = TT('<div class="plrow"><div class="tx"><b>正在读取曲目…</b></div></div>');
     $('#plCount').textContent = '曲目';
     // 这个 id 以前在 HTML 里但没人写入，一直空着；现在当加载指示用
     const plLoad = $('#plLoading');
@@ -5855,8 +5958,13 @@
     }
     /* 期间用户已经点了别的歌单：这一份结果直接丢掉 */
     if (my !== _plSeq) return;
-    $('#plTitle').textContent = data.title;
-    $('#plSub').textContent = [data.creator, data.sub, data.desc].filter(Boolean).join(' · ');
+    /*
+     * 【H-3 / 1.4.5】歌单标题 / 创建者 / 简介全是远程数据。
+     * 以前直接 textContent 赋值 → 观察器接住就翻，歌单名叫「深」会变 "Dark"。
+     */
+    setMaybeRemoteText($('#plTitle'), data.title, true);
+    setMaybeRemoteText($('#plSub'),
+      [data.creator, data.sub, data.desc].filter(Boolean).join(' · '), true);
     $('#plArt img').src = coverOf(data);
     /*
      * H-7：再兜一层上限。上游虽然已经降到 300，但缓存/别的入口也可能塞进超长数组；
@@ -5874,7 +5982,7 @@
       : total + ' 首';
     const cur = Player.track;
     $('#plTracks').innerHTML = shown.map((t, i) => rowHTML(t, i, cur && cur.id === t.id)).join('')
-      || '<div class="empty"><b>空歌单</b></div>';
+      || TT('<div class="empty"><b>空歌单</b></div>');
     /*
      * 成功路径必须把这个指示清掉。
      * 以前只在进入时设成「读取中…」、失败时设成「失败」，
@@ -7682,7 +7790,18 @@
     if (k === 'karaokeLyric' || k === 'karaokeDone' || k === 'karaokeColor') {
       applyKaraokeSwitches();
       syncKaraokeColorRow();
-      renderNPOpt();          // 播放器面板里的同款开关也要跟着变
+      /*
+       * 【H-2 / 1.4.5】这里原来写的是 renderNPOpt()，而全仓**没有**这个函数 —
+       * 1.3.3 把它重命名成 renderOptSheet()（见同文件 :3716）时漏改了这一处。
+       *
+       * 后果不是「少刷新一次面板」，而是 **ReferenceError 直接中断后续逻辑**：
+       * 它抛在 syncLyric(true) 与 syncSbOverlay() 之前，于是
+       *   · 歌词停在半染色状态（文字 transparent + 渐变背景，看起来像被截断）
+       *   · 状态栏浮层也定格在半染色，直到换句/切歌才被覆盖
+       * 用户操作序列：设置页拨「卡拉OK染色」/「标记已唱完的歌词」/「染色颜色」
+       * → onSettingChange 进这个分支 → 抛异常 → 那两个函数都没跑。
+       */
+      renderOptSheet();       // 播放器面板里的同款开关也要跟着变（1.3.3 已重命名）
       syncLyric(true);
       /*
        * E-02（1.3.3 审查报告）：状态栏浮层也要一起收干净。
@@ -7941,7 +8060,8 @@
         html += songs.list.length
           ? `<div class="list" id="searchSongList">${songs.list.map((t, i) => rowHTML(t, i, false)).join('')}</div>
              ${searchSongsTailHTML(_searchSession)}`
-          : `<div class="empty"><b>没有找到</b><p>换个关键词试试</p></div>`;
+          /* 【H-4 / 1.4.5】#searchBody 在 SKIP_SEL 里，界面文案必须 TT() 显式翻 */
+          : TT('<div class="empty"><b>没有找到</b><p>换个关键词试试</p></div>');
         body.innerHTML = html;
       } catch (e) {
         if (my !== _searchSeq) return;         // 过期请求的失败也不该覆盖新结果
@@ -7959,7 +8079,7 @@
     body.innerHTML = res.length
       ? `<div class="sec-head"><span class="n">LOCAL</span><h2>${esc(TT('本机 · {n} 个结果', { n: res.length }))}</h2></div>
          <div class="list">${res.map((t, i) => rowHTML(t, i, false)).join('')}</div>`
-      : `<div class="empty"><b>没有找到</b><p>试试切到「网易云」范围搜在线曲目</p></div>`;
+      : TT('<div class="empty"><b>没有找到</b><p>试试切到「网易云」范围搜在线曲目</p></div>');
   }
 
   function showOnlineIntro() {
@@ -7971,7 +8091,7 @@
     if (intro) intro.hidden = false;
     $('#searchBody').innerHTML = `<div class="empty">
       <svg><use href="#i-cloud"/></svg>
-      <b>${ok ? '搜索你想听的歌' : '在线搜索不可用'}</b>
+      <b>${esc(TT(ok ? '搜索你想听的歌' : '在线搜索不可用'))}</b>
       <p>${ok
         ? '输入歌名或歌手，直接播放网易云曲目。'
         : '在线功能需要 APK（内置原生通道），或在本机跑 <code>node server.js</code> 再从这里访问。'}</p>
@@ -9951,7 +10071,19 @@
       if (!d || !d.ok) {
         _updateVal('检查 ›');
         toast('下载失败', (d && d.error) || '未知错误', 'warn');
-        closeUpdateSheet && closeUpdateSheet();
+        /*
+         * 【H-2 / 1.4.5】这里原来写 `closeUpdateSheet && closeUpdateSheet()`，
+         * 而 closeUpdateSheet 从不存在 —— `&&` 左边是**未声明的标识符**，
+         * 求值时就抛 ReferenceError，不是「安全跳过」。这个写法是从
+         * 「可选回调」的惯用法抄来的，但那个惯用法的前提是变量**声明过**
+         * （值为 undefined）。未声明的标识符在 JS 里是 ReferenceError。
+         *
+         * 改成 modal 栈的正规入口。这里后面紧跟 return，且调用方
+         * （__rippleUpdateDownloaded 的失败分支）不依赖返回值，close(null)
+         * 与预期一致。
+         */
+        const mt = modalTop();
+        if (mt) mt.close(null);
         return;
       }
       _updateState.file = d.path;
@@ -9977,7 +10109,17 @@
       const tx = $('#updateProgressTx');
       const p = Math.max(0, Math.min(100, Number(pct) || 0));
       if (el) el.style.width = p + '%';
-      if (tx) tx.textContent = '正在下载 ' + p + '%';
+      /*
+       * 【L-7 / 1.4.5】原来写 `'正在下载 ' + p + '%'`。i18n 的 T() 是**整串精确匹配**，
+       * 拼出来的 "正在下载 42%" 在词典里没有这个键；而 en.js 里那条
+       * `"正在下载 ": "Downloading "`（带尾部空格）也救不了 —— 观察器拿到的是
+       * 完整文本节点，整串查不到就原样留着。实测：英文界面下这里永远显示中文。
+       *
+       * 改用带插值的模板：词典里存 `"正在下载 {p}%"`，T() 先查整串、再做插值
+       * （插值在翻译之后，见 i18n.js 的 T()）。这样同一个模板串可以被
+       * 任意百分比复用，不必为每种数字存一条。
+       */
+      if (tx) tx.textContent = TT('正在下载 {p}%', { p });
     } catch (e) {}
   };
 
@@ -10134,7 +10276,9 @@
         try { window.open(url, '_blank'); } catch (e) {}
         const N = window.RippleNative;
         if (N && typeof N.openExternal === 'function') { try { N.openExternal(url); } catch (e) {} }
-        closeModal && closeModal();
+        /* 【H-2 / 1.4.5】closeModal 同样从未存在过（见上面 :9954 的说明），改成正规入口 */
+        const mt = modalTop();
+        if (mt) mt.close(null);
         return;
       }
       const remote = _updateState.remote || d;

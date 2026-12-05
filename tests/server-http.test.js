@@ -208,6 +208,33 @@ test('S-13-e2e 令牌：签发可用、同 IP 有效、换 IP 401、无令牌 40
     body: '{}',
   });
   assert.strictEqual(noToken.status, 401, '不带令牌必须 401');
+
+  /*
+   * 【M-1 / 1.4.5】补一条此前完全没有覆盖的组合：**同 IP + 错误令牌**。
+   *
+   * 上面测了「正确令牌」「换 IP」「不带令牌」三种，唯独没测这一种 ——
+   * 而它恰好是 `server.js` 里 `tokenValid()` 判据的核心分支之一
+   * （`bucket.some((e) => e.t === got && now < e.exp)` 的 `e.t === got`）。
+   *
+   * 变异实测（把 server.js 里 `if (!tokenValid(got, ip))` 改成 `if (false)`）：
+   *   · 行为确实变了：同一请求从 401 变成 200（上游照跑）
+   *   · 但 server-security.test.js 31/31、server-http.test.js 19/19 **全绿**
+   * 原因是纯函数测试测的是 server-security.js 里那个从不被调用的同名
+   * tokenValid（见 L-8），而 e2e 用例又恰好漏了「错误令牌」这一格。
+   * 这条补上之后，上面那个变异会当场变红。
+   */
+  const wrongToken = await request(port, {
+    method: 'POST',
+    path: '/ncm/status',
+    headers: {
+      Origin: 'http://localhost:' + port,
+      'X-Ripple-Token': 'WRONGTOKEN0123456789abcdef012345',
+      'Content-Type': 'application/json',
+    },
+    body: '{}',
+  });
+  assert.strictEqual(wrongToken.status, 401,
+    '同 IP + 错误令牌必须 401（实际 ' + wrongToken.status + '）—— 令牌值本身必须参与判定，不能只查「这个 IP 有没有令牌」');
 });
 
 /* ---------------------------------------------------------------
@@ -504,8 +531,22 @@ test('H-11 静态资源带 nosniff / Referrer-Policy / X-Frame-Options', async (
     assert.strictEqual(r.status, 200, p + ' 应可正常服务，实际 ' + r.status);
     assert.strictEqual(r.headers['x-content-type-options'], 'nosniff',
       p + ' 必须带 X-Content-Type-Options: nosniff');
-    assert.strictEqual(r.headers['referrer-policy'], 'no-referrer',
-      p + ' 必须带 Referrer-Policy: no-referrer');
+    /*
+     * 【B-1 / 1.4.5】这里原来断言的值是 `no-referrer`，正是它掩盖了 B-1：
+     * 这条测试只查响应头**存在且等于某个值**，从不检查那个值会不会
+     * 打断令牌签发。1.4.5 把值改成 strict-origin-when-cross-origin
+     * （同源带 Referer → 令牌签得出；跨源只带 origin → 原来不泄露
+     * query 的意图保留）。
+     *
+     * 判据为什么不是「等于新值」这一个字符串：那样下次再换策略又要改测试，
+     * 而测试只守住「文案一致」不守「能不能用」。真正管用的是下面
+     * tests/real-browser-token.test.js 里那条真浏览器 e2e。
+     * 这里保留一条**语义**判据：值必须落在「同源会带 Referer」的档位上。
+     */
+    assert.match(String(r.headers['referrer-policy'] || ''),
+      /^(strict-origin-when-cross-origin|same-origin)$/,
+      p + ' 的 Referrer-Policy 必须让同源请求带上 Referer（否则 /ripple-token.js 签不出令牌，见 B-1），实际 '
+      + r.headers['referrer-policy']);
     assert.strictEqual(r.headers['x-frame-options'], 'SAMEORIGIN',
       p + ' 必须带 X-Frame-Options: SAMEORIGIN');
   }
@@ -741,7 +782,7 @@ test('元测试：把三处修复逐个改回旧写法，上面的判据必须�
 
     /* ① H-11 → 删掉三条安全头 */
     const noSecHeaders = good.replace(
-      /\n      'X-Content-Type-Options': 'nosniff',\n      'Referrer-Policy': 'no-referrer',\n      'X-Frame-Options': 'SAMEORIGIN',\n/,
+      /\n      'X-Content-Type-Options': 'nosniff',\n      'Referrer-Policy': '[^']*',\n      'X-Frame-Options': 'SAMEORIGIN',\n/,
       '\n'
     );
     assert.notEqual(noSecHeaders, good, '变异 ① 必须真的删掉安全头（否则元测试自欺）');

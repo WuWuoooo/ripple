@@ -671,7 +671,9 @@ html.perf-low .hero,
 html.perf-low .np-top .cir,
 html.perf-low .c-card .c-k,
 html.perf-low .c-card .c-play,
-html.perf-low .gcard .pl,
+/* 【L-6 / 1.4.5】`.gcard .pl` 已确认是死 CSS 并从 layouts.css 删除，
+   这里不再维护它（1.4.4 审查实测 gridHTML / plGridHTML 两个模板
+   都不产出 class="pl" 的元素）。 */
 html.perf-low .cmt-hd{
   -webkit-backdrop-filter:none!important;
   backdrop-filter:none!important;
@@ -834,8 +836,14 @@ html.lang-en .about-note{font-size:10.5px}
  * 如果恰好停在换句瞬间，那一句会直接跳出来。所以只关**无限循环**的装饰动画，
  * 有限次的过渡动画留着（它们本来就会自己结束）。
  */
+/*
+ * 【L-1 / 1.4.5】这份暂停名单里原来还有 `.grain` —— 已被删掉：
+ * `.grain`（base.css:399）只有 mix-blend-mode 与一张静态噪点图，
+ * **根本没有 animation**，给它写 animation-play-state 是空操作。
+ * 它真正需要的是 display:none（见下一条），那条本来就有。
+ * 留着会让下一个人以为「grain 的动画被暂停了」。
+ */
 html.bg-idle .ambient i,
-html.bg-idle .grain,
 html.bg-idle .art .ripple,
 html.bg-idle .eq i,
 html.bg-idle .tb-btn.loading,
@@ -843,11 +851,41 @@ html.bg-idle .rail-fold.loading{
   animation-play-state:paused!important;
 }
 html.bg-idle .grain{display:none}
-html.bg-idle .ambient{filter:none;opacity:.24}
+/*
+ * 【L-1 / 1.4.5】这里原来写 `filter:none` —— `.ambient`（base.css:360）
+ * 从来没有被任何规则设过 filter（那层 76px 模糊在 1.x 就删了，
+ * 改成用更宽的渐变过渡半径），所以 filter:none 是空操作。
+ * 只留 opacity：降透明度能真的减少后台合成器的混合开销。
+ */
+html.bg-idle .ambient{opacity:.24}
 /*
  * 玻璃与播放页背景：后台不需要任何视觉效果。
- * 用 background 实色兜底而不是 opacity:0 —— 万一用户回前台的瞬间
- * 类还没摘掉，至少看到的是完整界面而不是一片透明。
+ *
+ * 【L-2 / 1.4.5】这里原来有一句注释写着「用 background 实色兜底而不是
+ * opacity:0 —— 万一用户回前台的瞬间类还没摘掉，至少看到的是完整界面」。
+ * **那句是假的**：这条规则只写了 backdrop-filter:none，从没写过 background。
+ * 1.4.4 审查用无头 Chrome 实测，加 bg-idle 前后 background-image 与
+ * background-color 逐字段完全相同。现在注释改成事实：
+ *   无实色兜底。回前台的过渡是 --dur 那条 0.42s 渐变（.glass 自己的
+ *   transition 只过渡 backdrop-filter 与 background，不加新属性）。
+ *
+ * ## M-4（1.4.5）：为什么这份名单现在**不可能再漏**
+ *
+ * 原来这里是**手写选择器清单**，1.4.4 时漏了三处 —— 而其中两处是常驻 DOM：
+ *   · .tb-btn      顶栏 4 个圆按钮（带 url(#lg-warp-sm) 折射滤镜）
+ *   · .rail       平板/桌面侧栏（min-width:700px 档）
+ *   · .modal-wrap 弹窗遮罩 blur(6px)
+ * 漏的根因很典型：base.css:2308 那条规则把 `.tb-btn` / `.np-top .cir` /
+ * `.c-card .c-k` 三个写在**同一个**声明里，抄名单时只抄了后两个。
+ *
+ * 只补三项还是会在下次新增滤镜时再漏，所以补完之后**额外加了一条兜底**：
+ * `html.bg-idle *` 一并关掉（见下面第二条规则）。后台没有任何视觉效果，
+ * 关掉未来任何新增的 backdrop-filter 都是安全的。
+ *
+ * 代价与取舍：`*` 的选择器匹配在超大 DOM 上有成本，但它只在 bg-idle 期间
+ * 生效（用户看不见，回前台立刻摘掉），而且比「多一层全视口模糊」便宜太多。
+ * 显式清单仍然保留 —— 它负责在不支持 `:where()` 的老 WebView 上兜底，
+ * 也让「这份名单覆盖了哪些部件」在源码里一眼可读。
  */
 html.bg-idle .glass,
 html.bg-idle .tabbar,
@@ -856,15 +894,27 @@ html.bg-idle .np-sheet,
 html.bg-idle .toast,
 html.bg-idle .acct,
 html.bg-idle .hero,
+html.bg-idle .tb-btn,
+html.bg-idle .rail,
+html.bg-idle .modal-wrap,
 html.bg-idle .np-top .cir,
 html.bg-idle .c-card .c-k,
 html.bg-idle .c-card .c-play,
-html.bg-idle .gcard .pl,
 html.bg-idle .cmt-hd,
 html.bg-idle .sheet-mask{
   -webkit-backdrop-filter:none!important;
   backdrop-filter:none!important;
 }
+/*
+ * 兜底：把「未来新增的滤镜」也一起关掉。
+ *
+ * 为什么这条比上面那份清单更重要：上面那份是**人会忘**的东西，
+ * 而 `*` 不会忘。1.4.4 报告 M-4 的结论就是「凡是名单 + 手写维护的机制，
+ * 漏项是时间问题，不是概率问题」。
+ *
+ * .gcard .pl 已经确认是死 CSS（1.4.5 的 L-6 删除），这里不再为它单列。
+ */
+html.bg-idle *{-webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 html.bg-idle .np-bg{filter:none!important}
 /* 后台不需要提升任何合成层 */
 html.bg-idle .ambient,

@@ -1153,14 +1153,36 @@ async function ncmCall(cmd, p = {}) {
       if (!b64 || b64.length > 65536) throw badRequest('audio_match: rawdata 缺失或过大');
       /* 只允许 base64 字符集（含 padding），挡掉换行 / 空格 / 任何注入尝试 */
       if (!/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw badRequest('audio_match: rawdata 不是合法 base64');
-      const dur = clampInt(p.duration, 1, 15, 6);
+      /*
+       * 【M-3 / 1.4.5】duration 钉死等于 6，不再留 1..15 的松区间。
+       *
+       * 1.4.0-2 审查的 N-9 建议「钉死前端实测铁律 6」；Java
+       * （NeteaseClient.java 的 `if (dur != SAMPLE_SECONDS) throw`）与
+       * Rust（netease.rs 的 `if dur != 6 { return Err(...) }`）**都照做了**，
+       * 只有本文件沿袭了当时的 clampInt 松判据 —— 于是三端判据从
+       * 「一致地松」变成「两严一松」，反而更难被 checker 抓到。
+       *
+       * 为什么松区间本身也没意义：指纹由 afp.wasm 对**固定 6 秒**取样产出
+       * （recognize.js 的 SAMPLE_SECONDS 是唯一事实源），duration 写别的
+       * 值上游必然匹配失败，松区间只会让一个明显的客户端 bug 变成
+       * 「上游听不懂」的 502 而不是 400。
+       */
+      const dur = clampInt(p.duration, 6, 6, 6);
+      if (dur !== 6) throw badRequest('audio_match: duration 必须是 6 秒（指纹固定取样长度）');
       const sid = String(p.sessionId == null ? '' : p.sessionId);
       /*
        * sessionId 是 UUID 形态。前端用 crypto.randomUUID() 生成；
        * 老 WebView 没有它时前端会退化成一段随机 hex（见 recognize.js），
        * 所以这里只要求「十六进制 + 连字符」，不强求标准 UUID 格式。
+       *
+       * 【M-3 / 1.4.5】但纯连字符 `--------` 能过旧正则
+       * `/^[0-9a-fA-F-]{8,64}$/` —— 它匹配的是「字符集」，不保证至少一个
+       * hex。补一条「必须至少含一个 hex 数字」。前端 `_fallbackSessionId()`
+       * 的输出必然含 hex，老 WebView 不受影响。
        */
-      if (!/^[0-9a-fA-F-]{8,64}$/.test(sid)) throw badRequest('audio_match: sessionId 非法');
+      if (!/^[0-9a-fA-F-]{8,64}$/.test(sid) || !/[0-9a-fA-F]/.test(sid)) {
+        throw badRequest('audio_match: sessionId 非法');
+      }
       const body = new URLSearchParams({
         sessionId: sid,
         algorithmCode: 'shazam_v2',
@@ -1352,15 +1374,46 @@ function serveStatic(req, res) {
        *
        * 只上这三条零风险项：
        *   · nosniff —— 禁止浏览器把 .js/.json 按 HTML 猜类型解析（老浏览器行为差异）；
-       *   · Referrer-Policy: no-referrer —— 本站 URL 不必带 query 泄露给外链；
+       *   · Referrer-Policy: strict-origin-when-cross-origin —— 见下面那段 B-1 说明；
        *   · X-Frame-Options: SAMEORIGIN —— 挡点击劫持（--lan 开启时尤其相关）。
+       *
+       * 【B-1 / 1.4.5 修正】这里原来写的是 `no-referrer`，它与下面
+       * `/ripple-token.js` 的签发门槛（browserSignalOk 要求 Origin 或 Referer
+       * 解析出来就是本站）**直接对撞**：
+       *
+       *   `<script src="/ripple-token.js">` 是同源子资源加载，浏览器的
+       *   Sec-Fetch-Mode 是 `no-cors` —— **不会加 Origin 头**（Origin 只在
+       *   CORS 请求 / POST 这类场景才发）；而 Referer 又被 `no-referrer`
+       *   抹掉了。于是 sameOriginRef 两条路都走不通 → 403 →
+       *   `window.RIPPLE_TOKEN` 永远 undefined → 所有 /ncm/* 请求 401。
+       *
+       * 后果是**浏览器 / PWA 模式的在线功能全废**（搜索、歌单、每日推荐、
+       * 评论、听歌识曲），而界面提示还是「刷新页面即可重新签发」——
+       * 刷新一百次也没用。Android / 桌面端走原生通道，不受影响，
+       * 所以这个洞从 1.3.9 起连续 5 版没人发现。
+       *
+       * 真 headless Chrome 实测（唯一变量法，其余一字不动）：
+       *   no-referrer                     → RIPPLE_TOKEN=undefined，hot_search 401
+       *   strict-origin-when-cross-origin → RIPPLE_TOKEN=string，    hot_search 200
+       *
+       * 为什么换成 `strict-origin-when-cross-origin` 而不是别的：
+       *   · 同源请求带完整 Referer —— 令牌签发需要；
+       *   · 跨源请求**只带 origin**（不带 path/query）—— 原来「本站 URL 不必
+       *     带 query 泄露给外链」的意图**完全保留**；
+       *   · HTTPS→HTTP 降级不带 —— 比原来更细，不引入新的泄露面。
+       * 只放宽了「同源」这一档，而同源本来就不存在泄露问题。
+       *
+       * 护栏：tests/real-browser-token.test.js 用真 headless Chrome 加载
+       * 真实 index.html，断言 window.RIPPLE_TOKEN 是字符串。这一条是本项目
+       * **唯一**能看见这类故障的测试 —— 394 条测试里其余全部用手写请求头
+       * 的 Node http.request，而 Node 不执行 referrer policy。
        *
        * 明确**不加 CSP**：1.3.5 的 L-4 已复核过「检查更新需要跨域 fetch GitHub API」
        * 这条权衡，本轮报告也写明不推翻它。CSP 要单独评估（nonce / connect-src 白名单），
        * 不能顺手塞一条会让更新检查静默失败的策略进来。
        */
       'X-Content-Type-Options': 'nosniff',
-      'Referrer-Policy': 'no-referrer',
+      'Referrer-Policy': 'strict-origin-when-cross-origin',
       'X-Frame-Options': 'SAMEORIGIN',
     };
     /* 编辑器改名/覆盖后 mtime+size 通常会变；配合 ETag 让客户端少下一份 */
@@ -1524,8 +1577,40 @@ function handleRequest(req, res) {
     });
     req.on('end', async () => {
       if (tooBig) return;
+      /*
+       * 【M-2 / 1.4.5】以前是 `try { params = body ? JSON.parse(body) : {} } catch (e) {}`，
+       * 三处缺陷：
+       *
+       *   ① `catch (e) {}` 把畸形 JSON 静默吞掉，params 留成 {}，
+       *      请求照跑 —— 客户端拿到的是「上游 502」而不是「你的 body 不合法」；
+       *   ② `JSON.parse('null')` **不抛异常**，返回 null，于是
+       *      `ncmCall(cmd, null)` 拿到 null（`:933` 的默认参数只对
+       *      undefined 生效），命令体里 `p.keywords` 直接抛 TypeError
+       *      → 被归类成 502 并把 V8 原文（"Cannot read properties of
+       *      null (reading 'keywords')"）回给客户端；
+       *   ③ 数组同理（`p.keywords` 在数组上是 undefined，不报错但行为诡异）。
+       *
+       * 实测（变异服务绕开令牌后打同一批命令）：
+       *   search      null→502 Cannot read properties of null (reading 'keywords')
+       *   toplist     null→200 照跑
+       *   logout      null→200 照跑
+       * 同一种畸形输入三种结果，正是「静默转换」的典型后果。
+       *
+       * 现在：畸形 JSON / 非对象一律 400 并说明原因。这是**行为变更**
+       * （垃圾 body 打 logout 从「照跑登出」变成 400），已写进 CHANGELOG。
+       * 正常前端发的是 `params || {}`（netease.js），不受影响。
+       */
       let params = {};
-      try { params = body ? JSON.parse(body) : {}; } catch (e) {}
+      if (body) {
+        try {
+          params = JSON.parse(body);
+        } catch (e) {
+          return json(res, 400, { code: 400, msg: '请求体不是合法 JSON' }, req);
+        }
+        if (params === null || typeof params !== 'object' || Array.isArray(params)) {
+          return json(res, 400, { code: 400, msg: '请求体必须是 JSON 对象' }, req);
+        }
+      }
       try {
         const out = await ncmCall(cmd, params);
         /* 断开后直接返回：不写响应，也不让上游的 Set-Cookie 覆盖用户当前会话 */

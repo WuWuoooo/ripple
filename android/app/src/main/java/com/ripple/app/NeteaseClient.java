@@ -633,10 +633,41 @@ final class NeteaseClient {
                  * 网易云的接口是 /api/v1/resource/comments/add（weapi 路径去掉 /api 前缀），
                  * 需要 threadId（歌曲是 R_SO_4_<id>）和 content；
                  * csrf_token 由 post() 统一从 cookie 里取（Weapi.csrf），不用这里管。
+                 *
+                 * 【M-7 / 1.4.5】这里原来对 id 与 content **零校验**：
+                 *   o.put("threadId", "R_SO_4_" + p.optString("id"));
+                 *   o.put("content", p.optString("content"));
+                 * 而另两端都有三道校验（server.js 的 `^\d+$` + 非空 + ≤140，
+                 * desktop/src-tauri/src/netease.rs 同款）。三者从「一致」变成
+                 * 「两严一松」，Android 端可以发出另两端会拦的内容。
+                 *
+                 * 真实缺口是 content **没有 140 字上限** —— 超长评论 Android 能发出去，
+                 * 桌面端和浏览器端会被自己的校验挡住，用户看到的行为不一致。
+                 * （id 拼进的是 JSON body 的 threadId 字段、不是 URL 路径，
+                 *  所以不构成路径穿越；加上数字校验是为了与另两端对齐。）
+                 *
+                 * ⚠️ 字数用 codePointCount 而不是 String.length()：
+                 *   Java 的 length() 是 UTF-16 码元数，emoji 等代理对算 2；
+                 *   而 Rust 侧用的是 chars().count()（Unicode 标量数，emoji 算 1）。
+                 *   用 length() 会让同一条 140 字评论在两端判定不同 —— 差 1~2 字。
                  */
+                String cid = p.optString("id", "");
+                if (cid.isEmpty() || !cid.matches("^\\d+$")) {
+                    throw new Exception(L10n.t("comment_add: id 必须是数字",
+                            "comment_add: id must be numeric"));
+                }
+                String txt = p.optString("content", "").trim();
+                if (txt.isEmpty()) {
+                    throw new Exception(L10n.t("comment_add: 内容不能为空",
+                            "comment_add: content must not be empty"));
+                }
+                if (txt.codePointCount(0, txt.length()) > 140) {
+                    throw new Exception(L10n.t("comment_add: 最多 140 字",
+                            "comment_add: at most 140 characters"));
+                }
                 JSONObject o = new JSONObject();
-                o.put("threadId", "R_SO_4_" + p.optString("id"));
-                o.put("content", p.optString("content"));
+                o.put("threadId", "R_SO_4_" + cid);
+                o.put("content", txt);
                 return post("v1/resource/comments/add", o.toString());
             }
             case "playlist_tracks": return playlistTracks(p);

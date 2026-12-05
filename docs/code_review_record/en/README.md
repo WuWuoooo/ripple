@@ -1,8 +1,14 @@
 # Code Review Report Archive
 
 This is the English translation of the Chinese archive in `../zh/` — the two trees map one to one.
-It contains Ripple's historical external code review reports from 1.0.0 to 1.4.1:
-13 formal reports, two raw per-module report directories, and one Linux hands-on review.
+It contains Ripple's historical external code review reports from 1.0.0 to 1.4.4:
+14 formal reports, two raw per-module report directories, and one Linux hands-on review.
+
+> **Version coverage**: 1.4.2 and 1.4.3 have no external review reports (those rounds were
+> driven by hands-on user feedback and self-review — see the "this release had no external
+> review" note in the matching `CHANGELOG` section). 1.4.4 was reviewed by **MiniMax M4**:
+> 28 items (1 blocker / 5 high / 12 medium / 10 low), and it is the first round in this
+> repository to uncover a blocker that had survived five releases.
 
 ## First, Clarify What These Files Are
 
