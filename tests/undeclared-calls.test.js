@@ -211,12 +211,25 @@ test('H-2 三处具体修复点必须保持修复状态', () => {
    * 上面那条扫描已经能覆盖这三处，这条是「指名道姓」的补充：
    * 万一将来有人把扫描做成有白名单漏网，这三条仍会直接拦住。
    * 同时它也钉住了「当时的真名是什么」——免得下次又有人猜。
+   *
+   * 【为什么要剥注释】修复说明的注释里正好写着 `renderNPOpt()` / `closeModal`
+   * 这些名字（解释为什么改成现在这样），直接跑全文正则会误报
+   *（1.4.4 报告 L-9 的副作用说的就是这个坑）。
+   *
+   * 【为什么不依赖 acorn】这条用例原来调 `stripCommentsAndStrings()`，
+   * 而它内部用 acorn 解析 —— CI 上没装 jsdom 依赖时 ACORN 为 null，
+   * 直接抛 `Cannot read properties of null (reading 'parse')`。
+   * 而**这三条断言根本不需要 AST**：只要去掉注释与字符串即可。
+   * 现在改用仓库自己的构建期剥离器（scripts/strip-comments.js），
+   * 任何有 node 的环境都能跑 —— CI 上这条不该 skip。
    */
-  assert.equal(/[^.\w$]renderNPOpt\s*\(/.test(stripCommentsAndStrings(src)), false,
+  const { stripJs } = require(path.join(ROOT, 'scripts', 'strip-comments.js'));
+  const code = stripJs(src);
+  assert.equal(/[^.\w$]renderNPOpt\s*\(/.test(code), false,
     'app.js 里又出现了 renderNPOpt(...) —— 它的真名是 renderOptSheet（见 :3716）');
-  assert.equal(/[^.\w$]closeUpdateSheet\s*[&(]/.test(stripCommentsAndStrings(src)), false,
+  assert.equal(/[^.\w$]closeUpdateSheet\s*[&(]/.test(code), false,
     'app.js 里又出现了 closeUpdateSheet —— 这个名字从未存在过，用 modalTop().close()');
-  assert.equal(/[^.\w$]closeModal\s*[&(]/.test(stripCommentsAndStrings(src)), false,
+  assert.equal(/[^.\w$]closeModal\s*[&(]/.test(code), false,
     'app.js 里又出现了 closeModal —— 这个名字从未存在过，用 modalTop().close()');
 });
 
@@ -250,6 +263,17 @@ test('元测试：往 app.js 里塞一个未声明调用，扫描器必须真的
  * 会误报（1.4.4 报告 L-9 的副作用说的就是这个坑）。
  */
 function stripCommentsAndStrings(s) {
+  /*
+   * 判空守卫：没有 acorn 时直接返回空串会让判据变成「恒真」（空串里什么都
+   * 匹配不到），那是**假绿**。宁可抛一个说明清楚的错，也不要静默通过。
+   * 这条守卫来自 CI 实测：1.4.5 首次推送时这条用例在 GitHub Actions 上
+   * 抛 `Cannot read properties of null (reading 'parse')` —— 因为 CI 没装
+   * jsdom 依赖，ACORN 为 null，而这条用例当时漏了 skip 守卫。
+   */
+  if (!ACORN) {
+    throw new Error('stripCommentsAndStrings 需要 acorn —— 本环境没有，'
+      + '调用方应当先判 SKIP 再决定是否调它（不要静默返回空串，那是假绿）');
+  }
   const acorn = ACORN;
   const out = s.split('');
   const ast = acorn.parse(s, { ecmaVersion: 2022, sourceType: 'script' });
