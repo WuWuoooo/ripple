@@ -106,16 +106,27 @@ jobs:
       #
       # 装失败不硬失败，但要留 warning —— 那种情况 skip 闸会把它红出来，
       # 让人看见「本轮少跑了 8 条」而不是无声通过。
-      - name: 安装 jsdom（N-8：让 i18n 回调层 8 条用例在 CI 上真跑）
+      - name: 安装 jsdom + acorn（N-8：让 i18n 回调层与静态扫描用例在 CI 上真跑）
         run: |
           # 1.4.2 审查 M-7：jsdom 必须**钉版本**。以前不写版本号，CI 每次拉最新
           # major，而 jsdom 改过 runScripts / resources 的默认行为 —— 一旦 breaking，
           # 8 条回调层用例会整体变红或假绿，根因却和 Ripple 代码无关。
           # 升级时请本机先跑 `RIPPLE_JSDOM=... bash tests/run.sh` 验证再改这里。
-          npm install --prefix "$RUNNER_TEMP/jsdom" --no-save --no-audit --no-fund jsdom@26.1.0 \
+          #
+          # 【为什么还要装 acorn（1.4.5）】tests/undeclared-calls.test.js 用它做
+          # 作用域感知扫描。本机上 `/tmp/jsdom/node_modules/acorn` 恰好存在
+          # （某个间接依赖带进来的），于是本地一直绿；CI 是干净安装，
+          # jsdom 26.1.0 的 dependencies 里**没有** acorn，实际跑起来就是
+          # `# SKIP 找不到 acorn` —— 两条断言在 CI 上等于不存在，
+          # 而 skip 闸（RIPPLE_MAX_SKIP=0）会因此判红。
+          # 首次推送实测就是这么红的（run 47474400709）。
+          # 所以这里**显式**装它并钉版本，不赌任何传递依赖。
+          npm install --prefix "$RUNNER_TEMP/jsdom" --no-save --no-audit --no-fund \
+              jsdom@26.1.0 acorn@8.15.0 \
             && echo "RIPPLE_JSDOM=$RUNNER_TEMP/jsdom/node_modules/jsdom" >> "$GITHUB_ENV" \
             && node -e "const {JSDOM}=require(process.env.RIPPLE_JSDOM); new JSDOM('<p>x</p>'); console.log('jsdom OK')" \
-            || echo "::warning::jsdom 装不上，i18n 回调层 8 条会被 skip（下面的 skip 闸会因此判红）"
+            && node -e "const a=require('$RUNNER_TEMP/jsdom/node_modules/acorn'); a.parse('var x=1;',{ecmaVersion:2022}); console.log('acorn OK')" \
+            || echo "::warning::jsdom/acorn 装不上，i18n 回调层与静态扫描共 10 条会被 skip（下面的 skip 闸会因此判红）"
 
       # 用 apt 的 chromium 包而不是 npx playwright install：本仓库刻意不引入
       # npm 依赖（见 CONTRIBUTING），apt 一步到位且不需要 package.json。

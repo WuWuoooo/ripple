@@ -459,8 +459,16 @@ test('M-4：CI 的条件豁免只放行浏览器那几条，不能顺带放过 j
    * 且必须小于 jsdom 那 8 条 —— 那 8 条一旦缺失必须仍然判红
    *（1.4.1 报告 M-4 的整改目标：物理上不可能顺带放过它们）。
    */
-  const m = /RIPPLE_MAX_SKIP=(\d+)/.exec(yml);
-  assert.ok(m, 'CI 必须用具体数字上限（RIPPLE_MAX_SKIP=N），不能用布尔开关');
+  /*
+   * 只看**真正的赋值行**（`echo "RIPPLE_MAX_SKIP=N" >> $GITHUB_ENV`），
+   * 不能全文第一个匹配 —— 注释里提到这个变量名的地方会先被命中。
+   * 1.4.5 实测：我在注释里写了一句「skip 闸（RIPPLE_MAX_SKIP=0）会因此判红」，
+   * 于是 `exec` 拿到 0，这条断言就报「上限写小了（实际是 0）」，
+   * 而 yml 里的真赋值明明是 3。判据必须锚到赋值形态上。
+   */
+  const m = /echo\s+"RIPPLE_MAX_SKIP=(\d+)"\s*>>\s*"\$GITHUB_ENV"/.exec(yml);
+  assert.ok(m, 'CI 必须用具体数字上限（echo "RIPPLE_MAX_SKIP=N" >> $GITHUB_ENV），'
+    + '不能用布尔开关');
   const max = Number(m[1]);
   assert.ok(max >= 3,
     '上限至少要是 3 —— 1.4.5 新增了 real-browser-token.test.js 的 3 条真浏览器用例，'

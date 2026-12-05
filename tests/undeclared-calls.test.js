@@ -56,11 +56,30 @@ const ROOT = path.join(__dirname, '..');
  * acorn 从 jsdom 的依赖树里取（本仓库刻意不引 npm 依赖，见 CONTRIBUTING）。
  * 拿不到就 skip 并显式告警 —— 与另外几条依赖 jsdom 的用例同一套约定。
  */
+/**
+ * 找 acorn。
+ *
+ * ⚠️ 这里有一个真实踩过的坑（1.4.5 首次推送 CI 变红）：
+ * **不能赌 jsdom 的传递依赖**。本机 `/tmp/jsdom/node_modules/acorn` 恰好存在
+ * （多半是某个间接依赖带进来的），于是本地一直绿；而 CI 是干净安装，
+ * jsdom 26.1.0 的 `dependencies` 里**没有** acorn —— 实际跑起来就是
+ * `# SKIP 找不到 acorn`，两条断言在 CI 上等于不存在。
+ *
+ * 所以 CI 的 workflow 现在**显式**装 acorn 并钉版本（见 build.yml 的
+ * 「安装 jsdom + acorn」步骤），不再依赖任何传递依赖。
+ * 这里的候选顺序只是为了让本地各种布局都能跑通。
+ */
 function loadAcorn() {
   const candidates = [];
+  /*
+   * RIPPLE_JSDOM 指到 .../node_modules/jsdom，acorn 通常是它的兄弟目录
+   * （CI 就是这么装的：同一个 --prefix 下同时装 jsdom 与 acorn）。
+   */
   if (process.env.RIPPLE_JSDOM) {
-    /* RIPPLE_JSDOM 指到 .../jsdom，acorn 在它的兄弟目录 */
-    candidates.push(path.join(path.dirname(process.env.RIPPLE_JSDOM), 'acorn'));
+    const nm = path.dirname(process.env.RIPPLE_JSDOM);
+    candidates.push(path.join(nm, 'acorn'));
+    /* 也试一下 jsdom 自己的 node_modules（某些布局会嵌一层） */
+    candidates.push(path.join(process.env.RIPPLE_JSDOM, 'node_modules', 'acorn'));
   }
   candidates.push(path.join(ROOT, 'node_modules', 'acorn'));
   candidates.push('/tmp/jsdom/node_modules/acorn');
@@ -73,8 +92,9 @@ function loadAcorn() {
 const ACORN = loadAcorn();
 const SKIP = !ACORN;
 if (SKIP) {
-  const msg = '⚠️ 跳过 H-2 未声明标识符扫描：找不到 acorn'
-    + '（设 RIPPLE_JSDOM 指向 jsdom 目录即可）';
+  const msg = '⚠️ 跳过 H-2 未声明标识符扫描（2 条）：找不到 acorn。'
+    + '本地设 RIPPLE_JSDOM 指向 jsdom 目录；'
+    + 'CI 由 build.yml 的「安装 jsdom + acorn」步骤显式装（不要依赖 jsdom 的传递依赖）';
   console.error(IN_CI_SAFE() ? '::warning::' + msg : msg);
 }
 function IN_CI_SAFE() { return !!(process.env.CI || process.env.GITHUB_ACTIONS); }
