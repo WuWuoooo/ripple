@@ -8,7 +8,205 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
-## 1.4.5 — Twenty-second Version
+## 1.4.6 — Twenty-third Version
+
+- Fixed a desktop layout bug that **only shows up through specific entry points**: after the window is dragged narrower the rail does not collapse and the heading runs into the cover art (three trigger paths reproduced; the earlier check tested cold start only and wrongly concluded "cannot reproduce")
+- The rail now **follows the window width**, while still honouring "if the user picked a side, do not take it back"
+- In narrow windows the hero text container now yields space to the cover art, as a second line of defence (no overlap even while the rail stays expanded)
+- Added a **single fallback for cover images that fail to load**: a capture-phase listener + one retry + a gradient degrade, instead of per-call-site `onerror`
+- Added a **network media self-check**: it only warns "check your proxy" after 6 covers have failed, once per session; a single failure stays silent (a false alarm is worse than silence)
+- Fixed 5 deb packaging metadata defects: empty `Categories`, the invalid `256x256@2` icon directory, `Description (none)`, missing `Homepage`/`Section`, and no `postinst`
+- Added 15 regression tests (437 total), 3 of them **real-browser geometry tests** — closing the "zero coverage of the desktop UI layer" hole
+
+---
+
+## 1.4.6 details (technical record)
+
+> **Source**: the desktop field report from **Seed 2.1 Pro**
+> (`docs/code_review_record/en/Field_review_1.4.5.md`) and its review reply v1.1
+> (`docs/code_review_record/en/Field_review_reply_1.4.5.md`).
+>
+> This release did not start from the report — it started from **a judgement error**.
+> The report raised 22 items; the maintainer reproduced 13, rejected 5, and judged the
+> remaining "700×480 layout breaks" item to be an environment difference / not reproducible.
+> The report's author disagreed and supplied both the root cause and three reproduction paths —
+> and on measurement **he was right**.
+>
+> The lesson, recorded here: **"I cannot reproduce it on this one path" does not mean
+> "the problem does not exist".** Concluding "not reproducible" from a single entry point is
+> a flaw in the measurement method, not evidence that the code is fine.
+
+### ① The rail's shape was decided once, at startup (P1, a real bug)
+
+`initRail()` in 1.4.5 decided the rail shape once from `innerWidth` at startup and never
+recomputed it afterwards, no matter how the window changed.
+
+**Three trigger paths, all reproduced with Chromium this round (independent of the engine)**:
+
+| Case | Rail shape | Heading right edge | Cover left edge | Overlap |
+|---|---|---|---|---|
+| 1180 cold start (baseline) | full 150px | 526 | 958 | no |
+| **1180 dragged to 700** | full 138px | **502** | 486 | **yes** |
+| **Narrowed after expanding once** | full 138px | **502** | 486 | **yes** |
+| **700 cold start, saved state is full** | full 138px | **502** | 486 | **yes** |
+| 700 cold start, nothing saved | mini 68px | 432 | 486 | no |
+
+That last row is exactly what the maintainer tested first time round — it happened to be fine
+because that path takes the `mini` branch. **Testing only that and concluding "not reproducible"
+was the biggest judgement error here.**
+
+The third row is subtler: `railSet(open, true)` persists the shape, so once a user expands the
+rail on a wide window, **even a cold start at 700×480 will trust `saved` and skip the
+`innerWidth >= 1180` guard**.
+
+**The fix has two halves**:
+
+- **Follow**: a `change` listener on `matchMedia('(min-width:1180px)')` → recompute the shape.
+  Chosen over `ResizeObserver` because the threshold *is* a media query, so the two are
+  semantically identical; `ResizeObserver` would fire on every pixel and run `railSet` dozens
+  of times for nothing.
+- **Respect**: a new `ripple.rail.manual` flag. It is written only when the fold button is
+  clicked — the **auto-follow path never writes it**, otherwise merely dragging the window
+  would count as "the user chose this" and auto-follow would be dead forever.
+
+Eight paths were measured and all behave as intended (wide→narrow follows, narrow→wide
+follows, a manual choice is never taken back, clearing the flag restores following).
+
+### ② The hero heading running into the cover art (P1, fixed independently as a second line of defence)
+
+The root cause is that two rules each mind their own business and neither knows what the
+other occupies:
+
+```
+.hero h2   { max-width:20ch }                              ← limited by character count, not container
+.hero-art  { position:absolute; right:-24px; width:200px } ← floats on the right
+```
+
+`20ch` at 28px is about 560px — which crosses into the cover art's 200px territory.
+
+**Why fix this even after ①**: once the user has manually expanded the rail, the `manual` flag
+is persisted and the rail staying `full` in a narrow window is **their choice**, not something
+to take back. But the overlap has nothing to do with how wide the rail is — it is a geometry
+problem between two elements inside the hero — so CSS must yield space as the fallback.
+
+The fix adds `padding-right` to `.hero-txt` (150px below 1180, 120px below 899). Padding rather
+than another `max-width` cut, because the kicker / paragraph / buttons all need to yield, and
+limiting only `h2` would wreck the line breaks.
+
+### ③ Cover-image fallback (defensive code, not claimed as a fixed bug)
+
+`artHTML()` indeed has no `onerror` fallback. But **"100% of covers are broken" could not be
+reproduced** — the report author's own follow-up shows it was WebKitGTK in their container
+failing on an HTTP proxy with an empty-password userinfo: removing the proxy variables on the
+same machine took covers from `0/28` to `28/28`.
+
+So this is **not a bug fix, it is defence**: if load jitter ever does happen elsewhere, the user
+sees a gradient instead of a broken-image glyph.
+
+The implementation uses a **capture-phase global `error` listener** rather than inline
+`<img onerror>` attributes, for two reasons:
+- six call sites would each need their own copy, and the seventh would inevitably be missed
+  (1.4.4's M-4 already proved that "a list maintained by hand" misses items as a matter of
+  time, not probability);
+- inline attributes also require the handler to hang off `window`, opening a hole in the
+  injection surface.
+
+Retries are **exactly once, after 800ms, with a cache-busting parameter**. Capping at one is
+deliberate: a cover that is genuinely 404 will be 404 however many times you retry, and retrying
+more would only saturate the network and drag out the failure.
+
+On failure the container gets `.art-fail` and the `<img>` is **removed** — leaving it in place
+means letting the browser draw its own broken-image glyph into the UI; CSS supplies a gradient
+derived from `--accent` instead.
+
+### ④ Network media self-check (the report's most valuable suggestion, with a different implementation)
+
+The report suggested "load a probe image at startup and, on failure, tell the user to check the
+proxy". The direction is right, **but running it unconditionally produces false alarms** — a
+single CDN hiccup would trigger "your proxy is broken", and **a false alarm is worse than
+silence**: users stop trusting any message.
+
+So it was changed to count **real cover failures** instead:
+
+- the warning fires only after `COVER_FAIL_ALERT = 6` distinct covers have failed;
+- at most once per session (deduplicated via `sessionStorage`);
+- empty `src` values do not count (local tracks and idle playback legitimately have no cover).
+
+Measured in three bands:
+
+| Scenario | Failures | Warning |
+|---|---|---|
+| Normal network | 0 | no |
+| Minor jitter | 3 | **no** (below threshold) |
+| Broken proxy | 7 | yes (exactly once) |
+| Keeps failing to 14 | 14 | **not repeated** |
+
+The copy deliberately avoids blaming the user ("your proxy is broken" is an insulting
+assumption — they may have no idea they are behind one) and only offers an actionable next step.
+
+### ⑤ deb packaging metadata (P1, pure oversight, unrelated to the environment)
+
+Unpacking the v1.4.5 deb and checking item by item:
+
+| Check | Actual | Fix |
+|---|---|---|
+| `Categories` | empty → lands in "Uncategorised" | `bundle.category = "Music"` |
+| Icon directory | `hicolor/256x256@2/` (`@2` is not a legal size name) | use `128x128@2x.png` |
+| `Description` | `(none)` | supply `longDescription` |
+| `Homepage` / `Section` | missing (`lintian` errors) | add `homepage` / `deb.section = "sound"` |
+| `postinst` | absent → icons not refreshed after install | add `deb-postinst.sh` |
+
+The value of `category` cannot be guessed: `Music` is a `AppCategory` enum value in
+tauri-utils, and writing `Audio` or `audio` **raises no error but also produces no
+`Categories`** — precisely the kind of silent no-op that bites hardest, so the test asserts the
+value explicitly.
+
+Both cache-refresh commands in `postinst` are guarded with `command -v` and backed by `|| true`:
+a minimal environment may not have `desktop-file-utils`, which is not an error; and more
+importantly the script **must not exit non-zero** — that would leave dpkg marking the package
+half-configured, far worse than "icons not refreshed".
+
+### ⑥ Closing the desktop UI test-coverage hole (P2, raised by the report's author)
+
+All 422 existing cases lived on the protocol / lyric / i18n / server side, and every
+desktop-related hit under `tests/` was a **source-string assertion** — none touched window size
+or layout geometry. That is why problems like ① and ② could only be found by installing the
+package by hand.
+
+New `tests/desktop-ui-700.test.js`: real Chrome + real `index.html` + real `server.js`, resizing
+the viewport over CDP and measuring whether the heading and cover rectangles **intersect**.
+
+Why geometry rather than source assertions: a source assertion can catch "someone deleted this
+line", but not "the CSS was written and did not take effect because of specificity or
+breakpoints". Geometry measures what the user actually sees.
+
+**A trap in the test itself was hit here too**: the first version only asserted "no overlap", and
+a mutation deleting both `.hero-txt{padding-right}` rules still passed green — because the rail
+following had already widened the hero enough to dodge it by layout alone. In other words that
+assertion was being satisfied incidentally by ①, **without actually testing ②'s defence**. Only
+after adding an explicit assertion ("the text container must reserve ≥100px") did the mutation
+genuinely turn red.
+
+### ⑦ Methodology: three measurement errors this round
+
+What most deserves recording in this release is not what changed, but **three wrong judgements**:
+
+1. **Treating "not loaded" as "failed"**: the first rough pass concluded "10 of 32 covers
+   failed", which appeared to support the report's "100% broken". Strict re-measurement showed
+   7 of those 10 were `loading="lazy"` and still pending, and 3 had an empty `src` — the real
+   failure count was **0** (29/29 loaded).
+2. **Treating "one path" as "all paths"**: testing only a 700×480 cold start and concluding
+   "not reproducible", missing the drag and the saved-state paths entirely.
+3. **Treating "measured too early" as "a product defect"**: the first run of the UI test
+   reported "68px in full shape", when in fact `getBoundingClientRect` had been read before the
+   style recalc completed.
+
+All three are the same error: **concluding without a control**. So every guard added in this
+release was mutation-tested (revert the fix, it must turn red) rather than "looks green, ship it".
+
+---
+
+
 
 - Fixed a blocker that **survived five releases**: every online feature in browser / PWA mode is dead (search, playlists, the daily recommendation, comments and song identification all return 401). Root cause: one response header colliding with the token-issuing gate
 - Fixed three calls to functions that **do not exist anywhere in the repository**: flipping a karaoke switch in Settings throws and aborts the rest of the branch, leaving the lyric permanently half-filled

@@ -231,6 +231,47 @@
   .set-row{padding:14px 16px}
 }
 
+/*
+ * ---------- 3b. 窄窗下 hero 标题必须给封面让位（1.4.6） ----------
+ *
+ * 问题（Seed 2.1 Pro 实测，本轮用 Chromium 复现）：
+ * 700×480 下 rail 若是 full（138px），hero 标题右边界实测 502px，
+ * 而封面左边界只有 486px —— **标题最后几个字压进封面图里**。
+ *
+ * 为什么不能只靠「rail 自动跟随宽度」那条修：
+ * 用户手动展开过导航后 manual 标记就落了盘，此后窄窗里 rail 依然是 full
+ * （那是他明确的意愿，不该抢走）。可标题和封面重叠这件事跟
+ * 「导航宽不宽」无关，是 hero 内部两个元素的几何关系问题：
+ *
+ *   .hero h2   { max-width:20ch }   ← 按**字符数**限宽，不是按容器
+ *   .hero-art  { position:absolute; right:-24px; width:200px }  ← 浮在右侧
+ *
+ * 两者各管各的，谁也不知道对方占了哪儿。20ch 在 28px 字号下约 560px 宽，
+ * 正好越过了封面那 200px 的地盘。
+ *
+ * 修法：给文本容器留出封面的宽度。用 padding-right 而不是给 h2 再缩
+ * max-width，因为 kicker / p / 按钮都要让位，只限 h2 的话换行位置会
+ * 花掉，而 padding 是「这一块整体不和封面抢地方」，语义更直接。
+ *
+ * 阈值取 1180：那以下 hero 一定是「窄窗 + 可能 full rail」的组合，
+ * 1180 以上正文区至少 940px，20ch 的标题碰不到封面。
+ */
+@media (min-width:700px) and (max-width:1179px){
+  .hero-txt{padding-right:150px}
+  /* 极窄（700~899）封面本身也缩小一档，光让位还不够，会挤掉按钮行 */
+  .hero-art{width:150px;height:150px;right:-18px;bottom:-18px}
+}
+@media (min-width:700px) and (max-width:899px){
+  .hero-txt{padding-right:120px}
+  .hero-art{width:126px;height:126px;right:-16px;bottom:-16px}
+  /*
+   * 窄窗下标题再收一档。不是为了好看，是为了让 3 行以内排完 ——
+   * 480px 高的窗口里，hero 每多一行就把下面的「今日推荐」往下推一截，
+   * 实测 4 行时首屏看不到任何卡片。
+   */
+  .hero h2{font-size:24px;max-width:14ch}
+}
+
 /* 设置页：单栏区间里卡片别拉满整屏（一行 880px 长的文字很难读） */
 @media (min-width:700px) and (max-width:1179px) and (max-aspect-ratio: 185/100){
   [data-page="settings"]{

@@ -1,14 +1,24 @@
 # Code Review Report Archive
 
 This is the English translation of the Chinese archive in `../zh/` — the two trees map one to one.
-It contains Ripple's historical external code review reports from 1.0.0 to 1.4.4:
-14 formal reports, two raw per-module report directories, and one Linux hands-on review.
+It contains Ripple's historical external code review reports from 1.0.0 to 1.4.5:
+14 formal reports, two raw per-module report directories, one Linux hands-on review,
+and (from 1.4.5) a desktop field review together with its review reply.
 
 > **Version coverage**: 1.4.2 and 1.4.3 have no external review reports (those rounds were
-> driven by hands-on user feedback and self-review — see the "this release had no external
+> driven by hands-on user feedback and self-review — see "this release had no external
 > review" note in the matching `CHANGELOG` section). 1.4.4 was reviewed by **MiniMax M4**:
 > 28 items (1 blocker / 5 high / 12 medium / 10 low), and it is the first round in this
 > repository to uncover a blocker that had survived five releases.
+>
+> 1.4.5 was field-tested on the desktop by **Seed 2.1 Pro** (22 items), and that author
+> **also produced a v1.1 reply after the maintainer's review**. This round is unusual: the
+> maintainer first rejected 5 items, reproduced 13, and judged the remaining "700×480 layout
+> breaks" to be an environment difference; the report's author disagreed and supplied both
+> the root cause and three reproduction paths — and on measurement **he was right**. Both
+> files (the original report and the reply) are kept, because "the process of one side
+> admitting it was wrong" is worth more to read than "a list with the correct conclusions".
+> The data is in `docs/measurements/en/measurement-record_1.4.6.md`.
 
 ## First, Clarify What These Files Are
 

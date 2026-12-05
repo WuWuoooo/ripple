@@ -94,6 +94,12 @@
     applyLangSetting();
     applyTheme();
     applyVars();
+    /*
+     * 封面兜底（1.4.6）：越早装越好 —— 首页第一批封面是 renderAll() 里
+     * 一次性插进去的，晚于它安装就会漏掉竞速输掉的那几张。
+     * 用捕获监听而不是逐处 onerror，理由见 installCoverFallback 上方注释。
+     */
+    installCoverFallback();
     Player.init();
     Player.setVolume(S().volume);
     applyEQFromSettings();
@@ -910,6 +916,141 @@
     if (!s) return '';
     /* H-14：只转义 \ 和 " 不够 —— 含 ) 会直接截断 url()，换行/控制字符同理 */
     return 'url("' + s.replace(/[\\"()\u0000-\u001f\u007f]/g, '') + '")';
+  }
+
+  /*
+   * ================= 封面加载失败的兜底（1.4.6） =================
+   *
+   * 问题（Seed 2.1 Pro 的 Linux 实测提的，本轮复现确认）：
+   * 封面 <img> 一旦加载失败，界面会一直停在一张破图上，直到整块 DOM
+   * 被重建才可能恢复。首页一次冷启动 32 张封面里实测有 10 张失败
+   * （同一批 URL 用 curl 直连是 200）—— 也就是「首次请求抖动」这件事
+   * 是真实发生的，不是理论风险。
+   *
+   * 为什么不用 `<img onerror="...">` 内联属性：
+   *   · 六个拼接点要各写一遍，将来新增的第七处必然漏（1.4.4 的 M-4
+   *     就是「名单靠手写，漏项只是时间问题」）；
+   *   · 内联属性还要求函数挂在 window 上，等于给注入面开一个口子。
+   *
+   * 改用**捕获阶段的全局监听**：error 事件不冒泡，但可以在 window 上用
+   * capture=true 接住所有 <img> 的加载失败，命中 .art / .ava 再处理。
+   * 这样「谁负责生成 img」与「失败怎么办」彻底解耦，将来新加的封面
+   * 自动被覆盖，不需要维护任何名单。
+   *
+   * 重试策略：只重试 1 次，且退避 800ms。
+   * 实测失败原因是首次并发请求抖动（32 张同时发），退避后单张重发
+   * 成功率很高；重试上限设成 1 是刻意的 —— 真 404 的封面重试几次都
+   * 是 404，只会把网络打满、把失败拖得更久。
+   */
+  const _coverRetried = new WeakSet();
+
+  /*
+   * ================= 网络媒体自检（1.4.6） =================
+   *
+   * 由来：Seed 2.1 Pro 的复核给出了一组很干净的对照实验 —— 同一台机器、
+   * 同一份前端、同一个图片 URL，**只改一个环境变量**：
+   *
+   *   带 https_proxy=http://user:@host:8080   → 跨域封面 ok 0 / bad 28
+   *   去掉所有 *_proxy 环境变量              → ok 28 / bad 0
+   *
+   * 也就是说：WebKitGTK 处理不了「userinfo 带空密码」的 HTTP 代理，
+   * 图片（WebKitNetworkProcess）和媒体（GStreamer souphttpsrc）两条都挂。
+   * 这类环境在企业网 / 校园网里真实存在，而用户看到的现象只是
+   * **满屏碎图 + 一播放就跳到下一首**，没有任何线索指向「你的代理配置」。
+   *
+   * 但这里刻意**不做「启动时无条件发一张探针图」**，理由是三重的：
+   *
+   *   ① 正常用户（绝大多数）白白多一次跨域请求和一次 toast 逻辑开销；
+   *   ② 单次失败极可能只是 CDN 抖一下 —— 无条件弹「请检查代理」就是误报，
+   *      而误报比不报更伤：用户会开始不信任何提示；
+   *   ③ 已经有一个**免费的探针**了：页面上真实封面本身的加载结果。
+   *
+   * 所以判据改为「从真实封面失败里统计」：累计到 COVER_FAIL_ALERT 张
+   * 不同封面失败才提示，且同一会话只提示一次（用 sessionStorage 记）。
+   * 这样：
+   *   · 代理坏掉的环境：首页几十张图几乎全挂，必然触发；
+   *   · CDN 偶尔抽一张：达不到阈值，不打扰；
+   *   · 正常的 404（某张专辑真的没封面）：也不会单独触发。
+   */
+  const COVER_FAIL_ALERT = 6;      // 失败多少张不同的封面才提示
+  const COVER_FAIL_SESSION_KEY = 'ripple.coverfail.shown';   // 本会话是否已提示过
+  let _coverFailSeen = 0;          // 本次运行累计失败的不同封面数
+  let _coverFailAlerted = false;
+
+  /*
+   * 记一次封面失败，够阈值就提示一次。
+   *
+   * 只统计「有 src 的真封面」，不统计空 src；同一张图重试失败只算一次
+   * （调用点在重试之后，看的是最终结果）。
+   */
+  function noteCoverFail() {
+    if (_coverFailAlerted) return;
+    _coverFailSeen++;
+    if (_coverFailSeen < COVER_FAIL_ALERT) return;
+    _coverFailAlerted = true;
+    /* 本会话已经提示过就不再提（刷新页面才算新会话的话也够用了） */
+    try {
+      if (sessionStorage.getItem(COVER_FAIL_SESSION_KEY) === '1') return;
+      sessionStorage.setItem(COVER_FAIL_SESSION_KEY, '1');
+    } catch (e) { /* 隐私模式 / 无 storage：照常提示，不做二次去重 */ }
+
+    Log.add('NET', 'cover fail threshold reached: ' + _coverFailSeen);
+    /*
+     * 文案要点：
+     *   · 不指责用户（「你的代理坏了」是很冒犯的假设）；
+     *   · 给出**可操作**的下一步（代理 / 校园网 / 换个网络试试）；
+     *   · 说清这不是歌的问题（否则用户会以为是版权）。
+     */
+    toast('图片加载不出来',
+      '若你在公司代理或校园网环境，请检查代理设置；换个网络试试也能确认',
+      'warn');
+  }
+
+  /** 给容器加"没有封面"的降级外观：去掉破图图标，留一层渐变底 */
+  function degradeCover(el) {
+    const box = el.parentElement;
+    if (!box) return;
+    /* 已经降级过就别反复加类（重试失败会再进来一次） */
+    box.classList.add('art-fail');
+    /*
+     * 移除 <img> 而不是留着它：浏览器对加载失败的 <img> 会画一个
+     * 自带的破图图标（alt 为空时是一个碎图符号），留着它等于把
+     * 浏览器默认 UI 摆在界面里。CSS 那边给 .art-fail 补渐变底。
+     */
+    el.remove();
+    noteCoverFail();
+  }
+
+  function onCoverError(e) {
+    const el = e.target;
+    if (!el || el.tagName !== 'IMG') return;
+    const box = el.parentElement;
+    if (!box) return;
+    const isCover = box.classList.contains('art') || box.classList.contains('ava');
+    if (!isCover) return;
+    /* 空 src 不算失败（本地曲目没有封面时就是空串），不用做任何事 */
+    if (!el.getAttribute('src')) return;
+
+    if (_coverRetried.has(el)) { degradeCover(el); return; }
+    _coverRetried.add(el);
+
+    /*
+     * 重试时加一个 cache-busting 查询参数。
+     * 不加的话浏览器可能直接命中刚失败的那条缓存记录，重试等于没做。
+     * 用时间戳而不是随机数，便于日志里看出「这是第几次重试」。
+     */
+    const src = el.getAttribute('src');
+    const bust = (src.indexOf('?') < 0 ? '?' : '&') + '_r=1';
+    setTimeout(() => {
+      /* 800ms 里元素可能已经被整块重建掉了，重新挂之前先确认还在文档里 */
+      if (!el.isConnected) return;
+      el.setAttribute('src', src + bust);
+    }, 800);
+  }
+
+  /** 装一次就够了：boot 时调用，重复调用无害 */
+  function installCoverFallback() {
+    window.addEventListener('error', onCoverError, true);
   }
 
   function artHTML(t, cls) {
@@ -5754,6 +5895,49 @@
    */
   const RAIL_KEY = 'ripple.rail.v1';
 
+  /*
+   * ================= rail 形态跟随窗口宽度（1.4.6） =================
+   *
+   * 问题（Seed 2.1 Pro 实测，本轮用 Chromium 复现确认）：
+   * 以前形态只在**启动那一刻**按 innerWidth 判定一次，之后无论窗口怎么变
+   * 都不重算。三个后果，实测都成立：
+   *
+   *   · 宽窗（1180）启动 → 拖到 700：rail 仍是 full（138px），
+   *     hero 标题右边界 502 > 封面左边界 486 → **标题压进封面**；
+   *   · 用户在宽窗点过一次展开 → 'full' 落盘；此后**即使冷启动就在
+   *     700×480**，因为 saved 优先，照样跳过 innerWidth 保护 → 同样压字；
+   *   · 只有「没点过按钮、冷启动本来就窄」这条路径侥幸正常（rail=mini），
+   *     这也是上一轮复核只测冷启动时误判成「不复现」的原因。
+   *
+   * 修法不是简单加一个 resize 监听，而是要同时解决两件事：
+   *
+   *   ① 宽度变了要重算 —— 用 matchMedia('(min-width:1180px)') 的 change，
+   *      比 resize 省（只在跨阈值时触发一次，不是每帧都跑）。选了它而不是
+   *      ResizeObserver，是因为阈值本身就是一个媒体查询，两者语义完全一致；
+   *      ResizeObserver 会在每个像素都回调，白白做几十次 railSet。
+   *
+   *   ② **用户手动选过就不能被抢走** —— 这是关键。如果无条件跟随宽度，
+   *      一个在宽屏上特意收起 rail 的用户，把窗口放大一点就会被系统
+   *      强行展开，等于不尊重他的选择。所以新增 RAIL_MANUAL_KEY：
+   *      点过折叠按钮就落盘 '1'，此后自动跟随永久失效，直到用户
+   *      在窄窗里再手动切回去（那时宽度与选择一致，不冲突）。
+   */
+  const RAIL_MANUAL_KEY = 'ripple.rail.manual';
+
+  /** 用户是否手动选过 rail 形态（选过就不再自动跟随宽度） */
+  function railManual() {
+    try { return localStorage.getItem(RAIL_MANUAL_KEY) === '1'; } catch (e) { return false; }
+  }
+
+  /** 按当前宽度算「应该」用哪个形态（不含用户意图） */
+  function railAutoMode() {
+    /*
+     * 判据 1180 与 initRail 原来那条一致：那一档 --content-max 已到 1240，
+     * 展开导航后正文仍有足够宽度；更窄的屏上展开会挤压内容。
+     */
+    return innerWidth >= 1180 ? 'full' : 'mini';
+  }
+
   function railSet(open, persist) {
     const root = document.documentElement;
     root.dataset.rail = open ? 'full' : 'mini';
@@ -5773,8 +5957,23 @@
     refreshSystemBars();
   }
 
+  /*
+   * 用户主动点折叠：这里才写 manual 标记。
+   * 自动跟随那条路径（下面的 applyRailAuto）不写 —— 否则用户只是
+   * 拖了下窗口，就被当成「他手动选过了」，之后再也不会跟随。
+   */
   function railToggle() {
     railSet(document.documentElement.dataset.rail !== 'full');
+    try { localStorage.setItem(RAIL_MANUAL_KEY, '1'); } catch (e) {}
+  }
+
+  /**
+   * 宽度跨过 1180 阈值时调用：只有「用户没手动选过」才跟随。
+   * 手动选过的话什么都不做 —— 见上面 ② 的说明。
+   */
+  function applyRailAuto() {
+    if (railManual()) return;
+    railSet(railAutoMode() === 'full', false);
   }
 
   function initRail() {
@@ -5790,11 +5989,38 @@
        * 判据用 1180 是因为那一档 --content-max 已经到 1240，
        * 展开 92px 导航之后正文仍有足够宽度；更窄的屏上展开会挤压内容。
        */
-      saved = innerWidth >= 1180 ? 'full' : 'mini';
+      saved = railAutoMode();
+    } else if (!railManual()) {
+      /*
+       * 有存档但从没手动选过 —— 这个存档是**旧版本自动写进去的**
+       * （1.4.5 及以前只要启动就会落盘，分不清是"系统选的"还是"人选的"）。
+       * 那种情况不能拿它压过当前宽度：一台从宽屏切到窄窗的机器，
+       * 存档里必然还是 'full'，照它走就是我这次要修的那个压字 bug。
+       */
+      saved = railAutoMode();
     }
     railSet(saved === 'full', false);
 
     $('#railFold').addEventListener('click', railToggle);
+
+    /*
+     * 宽度跟随：matchMedia 的 change 只在**跨过阈值**时触发，不随每一帧
+     * 回调，比 resize 便宜得多；而且它与 railAutoMode() 用的是同一个
+     * 阈值语义，不会出现「监听 1180、判定 1160」这种漂移。
+     * 不支持 addEventListener 的老内核退到 addListener（Safari <14 的写法）。
+     */
+    try {
+      const mq = matchMedia('(min-width:1180px)');
+      if (mq) {
+        if (typeof mq.addEventListener === 'function') {
+          mq.addEventListener('change', applyRailAuto);
+        } else if (typeof mq.addListener === 'function') {
+          mq.addListener(applyRailAuto);
+        }
+      }
+    } catch (e) {
+      /* matchMedia 不可用的极老环境：保持 1.4.5 的行为（只启动判定一次） */
+    }
 
     /* 导航链接与底部胶囊共用 [data-nav] 的委派绑定（见 bindEvents） */
 

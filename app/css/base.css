@@ -496,6 +496,34 @@ img{display:block;max-width:100%}
 .art img{width:100%;height:100%;object-fit:cover;display:block}
 .art::after{content:"";position:absolute;inset:0;pointer-events:none;
   background:linear-gradient(140deg,rgba(255,255,255,.16),transparent 46%)}
+/*
+ * 封面加载失败后的降级外观（1.4.6）。
+ *
+ * 触发者是 app.js 的 installCoverFallback()：<img> 重试一次仍然失败时，
+ * 它给容器加 .art-fail 并**把 <img> 整个移除**。移除是必要的一步 ——
+ * 浏览器对加载失败的 <img> 会自己画一个破图图标（alt 为空时是碎图符号），
+ * 留着它等于把内核的默认 UI 直接摆到界面上。
+ *
+ * 替代外观不走纯色：纯色块看起来像"这里本来就该是空的"，而一层
+ * 从 --accent 派生的斜向渐变能表达"封面没取到，但位置是对的"。
+ * 用 --accent 而不是写死颜色，是为了跟着当前曲目取的调色板走。
+ */
+.art.art-fail{
+  background:linear-gradient(135deg,
+    color-mix(in srgb, var(--accent) 26%, #1b1b22),
+    #1b1b22 62%,
+    color-mix(in srgb, var(--accent) 14%, #1b1b22));
+}
+/* 不支持 color-mix 的老 WebView：退回原本的纯深底，而不是变成透明 */
+@supports not (background: color-mix(in srgb, red 10%, blue)){
+  .art.art-fail{background:#1b1b22}
+}
+/* 降级后那个装饰性涟漪圈要去掉：没有封面时它看着像加载动画转不停 */
+.art.art-fail .ripple{display:none}
+/* 头像走同一套机制，但它是圆的、更小，用同样的渐变即可（移除 img 后靠底色） */
+.ava.art-fail{background:linear-gradient(135deg,
+  color-mix(in srgb, var(--accent) 30%, #1b1b22), #1b1b22 70%)}
+
 .art .ripple{position:absolute;right:-14%;bottom:-20%;width:56%;aspect-ratio:1;border-radius:50%;
   border:1px solid rgba(255,255,255,.22);
   box-shadow:0 0 0 12px rgba(255,255,255,.05),0 0 0 28px rgba(255,255,255,.03),0 0 0 48px rgba(255,255,255,.018)}

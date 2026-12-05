@@ -663,6 +663,15 @@
      * （碎片那条已删，见下。）
      */
     "正在下载 {p}%": "Downloading {p}%",
+    /*
+     * 【1.4.6】封面加载失败的汇总提示（见 app.js 的 noteCoverFail）。
+     * 文案刻意不指责用户 —— 它可能根本不知道自己在代理后面，
+     * 所以只说"若你在…环境"，并给一个可以自己动手验证的下一步。
+     */
+    "图片加载不出来": "Images aren't loading",
+    "若你在公司代理或校园网环境，请检查代理设置；换个网络试试也能确认":
+      "If you're behind a corporate proxy or campus network, check the proxy settings; "
+      + "trying another network will confirm it",
     "检查中…": "Checking…",
     "原生接口不可用": "Native bridge unavailable",
     "前往下载": "Go to download",
