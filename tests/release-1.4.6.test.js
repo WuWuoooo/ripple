@@ -279,24 +279,144 @@ test('1.4.6 deb：postinst 脚本必须存在、可执行、且不因缺工具�
 
 test('1.4.6 deb：图标目录名必须是合法的 hicolor 尺寸', () => {
   /*
-   * v1.4.5 的 deb 里装的是 hicolor/256x256@2/apps/ —— `@2` 不是合法的
-   * hicolor 尺寸名（合法的是 256x256、和 @2x 后缀的 512x512@2x 这类），
-   * 于是 512px 那张图标等于没装。
+   * v1.4.5 的 deb 里装的是 hicolor/256x256@2/apps/ 和 128x128/apps/。
    *
-   * 这条不能用「配置里有没有写」来断言（配置里只有 icons/ 路径），
-   * 所以断言的是源图标文件的真实尺寸与命名一致性。
+   * 更早的判断是「`@2` 不是合法尺寸名，512px 图标等于没装」—— 这个描述
+   * 对了一半：目录名确实非法，但原因不在我们的配置里。
+   *
+   * 查 tauri-bundler 源码（freedesktop/mod.rs 的 list_icon_files）：
+   *
+   *     base_dir.join(format!("{}x{}{}/apps/{}.png",
+   *         width, height,
+   *         if is_high_density { "@2" } else { "" },   // ← 就是这个 "@2"
+   *         main_binary_name))
+   *
+   * 而 utils::is_retina() 判定的是**文件名以 `@2x` 结尾**。于是
+   * `icons/128x128@2x.png`（实际 256×256）会被写进 `256x256@2/apps/`。
+   * 这是 bundler 的拼写 bug（fd.o 规范里是 `@2x`），不是我们的配置错，
+   * 而且它在所有用 `128x128@2x.png` 的 Tauri 应用里都会复现。
+   *
+   * 我们能做的只有绕开它：**额外提供一张不带 `@2x` 的 512px png**
+   * （`icons/icon.png` 就是 512×512），它会被写进合法的 `512x512/apps/`，
+   * 高分屏因此有真正的 512px 图标可用。
+   *
+   * 所以断言改成「按 bundler 的规则推导目标目录名，必须存在至少一个
+   * 全数字尺寸的目录」—— 这比断言「有个 @2x 文件」更贴近真实产物。
    */
-  const iconsDir = path.join(ROOT, 'desktop', 'src-tauri', 'icons');
   const conf = TAURI_CONF.bundle.icon;
-  conf.forEach((rel) => {
-    if (!/\.png$/.test(rel)) return;                 // icns/ico 不参与
-    const p = path.join(ROOT, 'desktop', 'src-tauri', rel);
-    assert.ok(fs.existsSync(p), `配置引用的图标不存在：${rel}`);
-  });
+  const iconsDir = path.join(ROOT, 'desktop', 'src-tauri', 'icons');
 
-  /* 至少要有一个 ≥256px 的 png，否则高分屏图标会糊 */
+  /* PNG 尺寸直接从 IHDR 读（16..24 字节），不引第三方库 */
+  function pngSize(p) {
+    const b = fs.readFileSync(p);
+    if (b.length < 24 || b.toString('ascii', 1, 4) !== 'PNG') return null;
+    return { w: b.readUInt32BE(16), h: b.readUInt32BE(20) };
+  }
+
   const pngs = conf.filter((r) => /\.png$/.test(r));
   assert.ok(pngs.length >= 3, '至少要有 3 个尺寸的 png');
-  assert.ok(pngs.some((r) => /@2x|512/.test(r)),
-    '必须有一个 @2x 或 512 的大图标（否则高分屏只有小图可放大）');
+
+  /* 模拟 bundler：目录名 = <w>x<h> + (文件名以 @2x 结尾 ? "@2" : "") */
+  const destDirs = [];
+  pngs.forEach((rel) => {
+    const full = path.join(ROOT, 'desktop', 'src-tauri', rel);
+    assert.ok(fs.existsSync(full), `配置引用的图标不存在：${rel}`);
+    const size = pngSize(full);
+    assert.ok(size, `读不出 PNG 尺寸：${rel}`);
+    const isRetina = /@2x\.png$/i.test(rel);
+    destDirs.push({
+      rel,
+      w: size.w,
+      h: size.h,
+      dir: `${size.w}x${size.h}${isRetina ? '@2' : ''}`,
+      /** hicolor 合法目录名：纯 <w>x<h>，或 <w>x<h>@2x（fd.o 规范） */
+      legal: /^\d+x\d+(@2x)?$/.test(`${size.w}x${size.h}${isRetina ? '@2' : ''}`),
+    });
+  });
+
+  /*
+   * 核心断言：必须至少有一个**合法且 ≥256px** 的目标目录。
+   * 只依赖 128x128@2x 的话，它会被拼成 256x256@2（非法），
+   * 高分屏就一张可用图标都没有了。
+   */
+  const good = destDirs.filter((d) => d.legal && Math.max(d.w, d.h) >= 256);
+  assert.ok(good.length > 0,
+    '没有任何一个图标会落到合法的 ≥256px 尺寸目录 —— '
+    + '高分屏将没有可用图标。bundler 会把 *@2x.png 写成 <w>x<h>@2（非法），'
+    + '所以必须额外提供一张不带 @2x 的大尺寸 png。当前推导出的目录：'
+    + destDirs.map((d) => `${d.rel}→${d.dir}`).join(', '));
+
+  /*
+   * 并且这张合法图标的文件本身必须真的是 ≥256px ——
+   * 防止有人把一张小图改名成 512 蒙混过关。
+   */
+  good.forEach((d) => {
+    assert.ok(Math.max(d.w, d.h) >= 256,
+      `${d.rel} 推导出的目录是 ${d.dir}，但文件实际只有 ${d.w}x${d.h}`);
+  });
+});
+
+test('1.4.6 deb：Depends 不能重复写（bundler 会自动推导）', () => {
+  /*
+   * 第一版修复时我在 tauri.conf.json 里手写了：
+   *     "depends": ["libwebkit2gtk-4.1-0", "libgtk-3-0"]
+   * 结果 1.4.6 的 deb 里 control 文件变成：
+   *     Depends: libwebkit2gtk-4.1-0, libgtk-3-0, libwebkit2gtk-4.1-0, libgtk-3-0
+   *
+   * 因为**Tauri 本来就会从二进制的 NEEDED 自动推导依赖**，
+   * 手写的那份是叠加而不是覆盖。这是我引入的新问题，v1.4.5 里没有。
+   *
+   * 断言两条：① 不手写 depends；② recommends 仍然保留。
+   * 这条只能在源码层防（要验证真实产物得下载 deb 解包，代价太高）。
+   */
+  const deb = TAURI_CONF.bundle.linux.deb;
+  assert.equal(deb.depends, undefined,
+    '不要手写 deb.depends —— Tauri 会从二进制 NEEDED 自动推导，'
+    + '手写会变成重复项（1.4.6 实测 Depends 出现了两遍 libwebkit2gtk-4.1-0）');
+  assert.ok(Array.isArray(deb.recommends) && deb.recommends.includes('gstreamer1.0-libav'),
+    'recommends 里的 gstreamer 插件必须保留（否则 MP3/FLAC 解不了）');
+});
+
+
+/* ------------------------------------------------- run.sh 的两段式执行 */
+
+test('1.4.6 run.sh：需独占 Chrome 的文件必须与其余文件分开跑', () => {
+  /*
+   * 背景：desktop-ui-700.test.js 要拉起真 headless Chrome 加载整个前端
+   * （约 4~9s/条）。与其余 23 个纯 Node 文件并行时抢 CPU，表现为
+   * 「页面还没加载完就断言」—— 实测偶发读到 rail='(unset)' 直接红。
+   *
+   * 但把它整个塞进 --test-concurrency=1 会让全量从 47s 涨到 145s。
+   * 所以改成两段式：其余文件并行跑（快），UI 文件单独串行跑（稳）。
+   *
+   * 这条护栏钉住三件事，缺一条这个设计就不成立：
+   *   ① 有 heavy 数组单独收集 UI 文件；
+   *   ② 两段都真的执行了 node --test；
+   *   ③ 汇总必须**累加**两段 —— 只取最后一次会把并行段的 24 个文件
+   *      整个漏掉，那比数字不对更糟：skip 阈值闸会看着绿、实则只覆盖 3 条。
+   */
+  const runsh = read('tests', 'run.sh');
+
+  assert.match(runsh, /heavy=\(\)/, '必须有 heavy 数组收集需要独占资源的文件');
+  assert.match(runsh, /desktop-ui-700\.test\.js/, 'heavy 数组必须把 UI 几何测试收进去');
+
+  /* 两段执行的证据：一次写日志（>），一次追加（>> -a） */
+  const runs = [...runsh.matchAll(/node --test[^\n]*"\$\{(\w+)\[@\]\}"[^\n]*tee([^\n]*)/g)];
+  assert.equal(runs.length, 2,
+    `run.sh 应当是两段式（并行段 + 串行段），实测是 ${runs.length} 段`);
+  assert.ok(runs[0][1] === 'files', '第一段应当跑 files（其余文件）');
+  assert.ok(runs[1][1] === 'heavy', '第二段应当跑 heavy（UI 测试）');
+  assert.match(runs[1][2], /-a\b/, '第二段必须用 tee -a 追加到同一份日志');
+
+  /*
+   * 累加断言：count_of 里必须是 `sum +=`，不是 `last =`。
+   * 这是整条设计里最容易写错、也最难发现的一处 —— 写成 last = 时
+   * 438 会变成 3，而「3 条全绿」看起来同样是个成功的测试结果。
+   */
+  const countFn = runsh.match(/count_of\(\)\s*\{([\s\S]*?)\n\}/);
+  assert.ok(countFn, '找不到 count_of 函数');
+  assert.match(countFn[1], /sum\s*\+=\s*\$3/,
+    'count_of 必须累加两段的汇总（sum += $3）；写成 last = $3 会漏掉并行段全部用例');
+  assert.doesNotMatch(countFn[1], /last\s*=\s*\$3\s*\}\s*END/,
+    'count_of 不能只取最后一次汇总');
 });

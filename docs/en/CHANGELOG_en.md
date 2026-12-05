@@ -16,7 +16,7 @@ The single source of truth for the version number is `version.json` in the root 
 - Added a **single fallback for cover images that fail to load**: a capture-phase listener + one retry + a gradient degrade, instead of per-call-site `onerror`
 - Added a **network media self-check**: it only warns "check your proxy" after 6 covers have failed, once per session; a single failure stays silent (a false alarm is worse than silence)
 - Fixed 5 deb packaging metadata defects: empty `Categories`, the invalid `256x256@2` icon directory, `Description (none)`, missing `Homepage`/`Section`, and no `postinst`
-- Added 15 regression tests (437 total), 3 of them **real-browser geometry tests** — closing the "zero coverage of the desktop UI layer" hole
+- Added 17 regression tests (439 total), 3 of them **real-browser geometry tests** — closing the "zero coverage of the desktop UI layer" hole
 
 ---
 
