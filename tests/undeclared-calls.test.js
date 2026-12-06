@@ -72,6 +72,13 @@ const ROOT = path.join(__dirname, '..');
 function loadAcorn() {
   const candidates = [];
   /*
+   * 最直接的一条：CI 现在显式导出 RIPPLE_ACORN（见 build.yml）。
+   * 之前 CI 是靠「把 RIPPLE_JSDOM 的兄弟目录猜出来」拿 acorn —— 那套
+   * 推断能work，但一旦 npm 的目录布局变了就会静默回落到 skip。
+   * 显式变量优先，推断只当本地兜底。
+   */
+  if (process.env.RIPPLE_ACORN) candidates.push(process.env.RIPPLE_ACORN);
+  /*
    * RIPPLE_JSDOM 指到 .../node_modules/jsdom，acorn 通常是它的兄弟目录
    * （CI 就是这么装的：同一个 --prefix 下同时装 jsdom 与 acorn）。
    */

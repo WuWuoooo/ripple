@@ -121,12 +121,32 @@ jobs:
           # 而 skip 闸（RIPPLE_MAX_SKIP=0）会因此判红。
           # 首次推送实测就是这么红的（run 47474400709）。
           # 所以这里**显式**装它并钉版本，不赌任何传递依赖。
+          # 【2026-12-06 修：这一段的 && 链一直是坏的，只是没被发现】
+          #
+          # 原写法：
+          #   npm install … && echo "RIPPLE_JSDOM=…" >> "$GITHUB_ENV" \
+          #     && node -e "require(process.env.RIPPLE_JSDOM)"
+          #
+          # 两个错误叠在一起：
+          #   ① 写进 $GITHUB_ENV 的变量**从下一个 step 才生效**，同一个 step 里
+          #      process.env.RIPPLE_JSDOM 是 undefined —— 于是 require(undefined)
+          #      抛 ERR_INVALID_ARG_TYPE 直接把整条链短路；
+          #   ② 短路后只打了一条 ::warning::，step 仍算成功（|| echo 兜住了），
+          #      于是 jsdom 全程缺失 → 8 条用例 skip → RIPPLE_MAX_SKIP 闸判红，
+          #      而红的位置在「单元测试」那一步，离真因隔着 200 行日志。
+          #
+          # 现在：在同一条命令里用局部变量同时喂给 require 校验和 $GITHUB_ENV，
+          # 并把 jsdom 与 acorn 的路径都导出（acorn 也走 $GITHUB_ENV，
+          # 免得测试再依赖硬编码的 $RUNNER_TEMP）。
           npm install --prefix "$RUNNER_TEMP/jsdom" --no-save --no-audit --no-fund \
-              jsdom@26.1.0 acorn@8.15.0 \
-            && echo "RIPPLE_JSDOM=$RUNNER_TEMP/jsdom/node_modules/jsdom" >> "$GITHUB_ENV" \
-            && node -e "const {JSDOM}=require(process.env.RIPPLE_JSDOM); new JSDOM('<p>x</p>'); console.log('jsdom OK')" \
-            && node -e "const a=require('$RUNNER_TEMP/jsdom/node_modules/acorn'); a.parse('var x=1;',{ecmaVersion:2022}); console.log('acorn OK')" \
-            || echo "::warning::jsdom/acorn 装不上，i18n 回调层与静态扫描共 10 条会被 skip（下面的 skip 闸会因此判红）"
+              jsdom@26.1.0 acorn@8.15.0
+          JSDOM_DIR="$RUNNER_TEMP/jsdom/node_modules/jsdom"
+          ACORN_DIR="$RUNNER_TEMP/jsdom/node_modules/acorn"
+          node -e "const {JSDOM}=require('$JSDOM_DIR'); new JSDOM('<p>x</p>'); console.log('jsdom OK')"
+          node -e "const a=require('$ACORN_DIR'); a.parse('var x=1;',{ecmaVersion:2022}); console.log('acorn OK')"
+          # 校验通过后才写进 $GITHUB_ENV（给后面的 step 用）
+          echo "RIPPLE_JSDOM=$JSDOM_DIR" >> "$GITHUB_ENV"
+          echo "RIPPLE_ACORN=$ACORN_DIR" >> "$GITHUB_ENV"
 
       # 用 apt 的 chromium 包而不是 npx playwright install：本仓库刻意不引入
       # npm 依赖（见 CONTRIBUTING），apt 一步到位且不需要 package.json。
