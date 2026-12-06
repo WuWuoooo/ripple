@@ -497,7 +497,7 @@ versions try to `import` a directory.
 | `css-bg-idle.test.js` | 7 | bg-idle coverage vs. what the CSS actually does (1.4.5, guards the list) |
 | `i18n-skip-sel.test.js` | 8 | i18n pruning list, both the missing and the over-pruned direction (1.4.5) |
 | `release-1.4.6.test.js` | 14 | Rail following / hero yielding / cover fallback / probe threshold / deb metadata (1.4.6) |
-| `release-1.5.0.test.js` | 56 | Comment threads/replies, detail skeleton, clear-on-scroll lyrics, settings preview, online equalizer, lexer nested templates (1.5.0) |
+| `release-1.5.0.test.js` | 57 | Comment threads/replies, detail skeleton, clear-on-scroll lyrics, settings preview, online equalizer, lexer nested templates (1.5.0) |
 | **`desktop-ui-700.test.js`** | **3** | **Real browser measures the hero heading vs. cover geometry** (1.4.6, needs Chrome) |
 | `real-browser-token.test.js` | 3 | Whether a **real browser** can obtain a token (1.4.5) |
 | `undeclared-calls.test.js` | 3 | `app.js` must not call an undeclared function (1.4.5) |
