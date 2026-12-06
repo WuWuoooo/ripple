@@ -515,6 +515,33 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
 /* 内层包一层，才能让 grid-template-rows 真正参与过渡 */
 .acc-slot>div{overflow:hidden;min-height:0}
 /*
+ * 用户实测反馈：「手风琴收起时会卡一下」。
+ *
+ * 根因不是过渡本身，是**收起过程里每一帧都在做的额外工作**：
+ *
+ *   ① grid-template-rows 从 1fr 到 0fr 是一段逐帧重算布局；
+ *   ② 预览内部有 5 个 backdrop-filter（玻璃卡片）+ 一个 blur 光晕，
+ *      高度每变一次，它们背后的采样区域就变一次 → 全都要重新求值；
+ *   ③ 收起结束后 accDispose 立刻 innerHTML=''，节点消失的瞬间
+ *      合成器要丢弃刚建好的图层的纹理，看起来就是「咔」一下。
+ *
+ * 三条对策，代价都是零视觉损失：
+ *
+ *   · contain:layout paint —— 告诉浏览器这个子树和外面互不影响，
+ *     高度变化不必冒泡去重算整张卡片（这是最有效的一条）；
+ *   · will-change:grid-template-rows —— 只在**过渡期间**由 JS 加上，
+ *     过渡结束就摘掉（见 accExpand / accCollapse）。常驻会让浏览器
+ *     为一个 0 高度的元素永久保留合成层，反而更费。
+ *   · 收起后不清空结构，只把它留在 0 高度状态（见 accCollapse 的注释）。
+ */
+.acc-slot{contain:layout paint}
+/*
+ * 过渡期间才挂 will-change：由 app.js 在 accExpand/accCollapse 里加，
+ * 在过渡结束的回调里摘。CSS 这里只声明「有 .acc-busy 时启用」，
+ * 避免常驻合成层。
+ */
+.acc-slot.acc-busy{will-change:grid-template-rows}
+/*
  * 不做「下边框」了（1.5.0 第二轮）。
  *
  * 第一版给展开的预览块补了 border-bottom，理由是想给预览「收个尾」。

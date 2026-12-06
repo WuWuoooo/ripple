@@ -20,7 +20,9 @@ The single source of truth for the version number is `version.json` in the root 
 - Fixed a **template-string lexer bug** in `scripts/strip-comments.js`: a template nested inside a template ended the string early, so every later comment silently survived stripping (which surfaced as a false failure in an unrelated test)
 - **Fixed all 16 findings of the Hy4 Flash code review** (3 high / 7 medium / 6 low). Three of them were the "the guard itself is not guarding" kind, caught **before release**: the reply-bar nickname being translated as UI copy with the UI in English (the 5th recurrence of the hand-written i18n list — now fixed at the root with "declare the source when writing" plus a meta-test), two assertions that structurally could never go red (a regex with one escape too many / deleting the server-side validation left everything green), and the stripper silently keeping comments after a template containing a quoted backtick
 - Unified the 140-character cap to **code points** across all four targets (Android used to cap at the 70th emoji), and fixed the desktop's custom page size silently falling back to 20, replies for the old song landing in the new panel after a track change, and the normalize panel falsely reporting "active"
-- Added 57 regression tests (496 total), **37 of them mutation-checked** (reverting to the old code must go red); the 6 accordion, 7 liquid-glass and 9 review mutations were each verified
+- Fixed the **reply bar's Cancel button doing nothing**: the click delegation lives on `#cmtBody`, but the button sits in its **sibling** `#cmtReplyBar`, so that `closest()` was dead code
+- Fixed the **accordion stuttering when collapsing**: `.acc-slot` now uses `contain:layout paint` to isolate reflow, `will-change` is only set during the transition, and the structure is **kept** after collapsing (it used to `innerHTML=''` the moment the transition ended, so the compositor dropped its layer texture — a visible "click")
+- Added 60 regression tests (499 total), **39 of them mutation-checked** (reverting to the old code must go red); the 6 accordion, 7 liquid-glass, 9 review and 2 third-round mutations were each verified
 
 ---
 
@@ -407,6 +409,67 @@ version of this assertion did exactly that and went red on the spot).
 | L-2 drop `prune()` from `scan()` | red | 1 red |
 | Move the detail block back under the 1.4.6 summary (reproduce the ordering bug) | red | 1 red |
 
+#### Third round of real-device feedback (reported by the user on 2026-12-06)
+
+**① The reply bar's Cancel button did nothing**
+
+Not a broken button — **the event delegation was attached to the wrong node**. The comment
+area's click delegation lives on `#cmtBody` (the list is redrawn wholesale, so delegation is the
+only option); but the Cancel button lives in `#cmtReplyBar`, which is a **sibling** of `#cmtBody`
+(`index.html:862` is the empty `<div id="cmtBody">`, `:870` is the bar). The event bubbles
+`#cmtReplyBar -> .cmt-wrap -> ...` and never reaches `#cmtBody`, so that
+`closest('#cmtReplyCancel')` branch never ran — dead code.
+
+Fix: the button is static (present in index.html, not redrawn with the list), so it gets its own
+click listener guarded by `_bound`; the dead branch inside the `#cmtBody` delegation is deleted
+(leaving it would suggest the case is already handled).
+
+Guards: ① `#cmtReplyCancel` must have its own `addEventListener('click')`;
+② `bindCmtFloor()`'s delegation must **not** contain `closest('#cmtReplyCancel')` any more.
+Mutation: delete the standalone binding -> red.
+
+**② The accordion stuttered when collapsing**
+
+Not the transition being slow, but extra work on every frame plus a spike at the end:
+
+1. `grid-template-rows` going from `1fr` to `0fr` re-runs layout every frame;
+2. the preview holds 5 `backdrop-filter`s (the glass card) plus a blurred glow, and every height
+   change shifts the sampling area behind them, so they all get re-evaluated;
+3. **the worst part**: `accDispose()` fired the moment the transition ended (cancel the animation
+   + `innerHTML=''`). The browser had just computed the sampling regions for those filters, and the
+   node was then deleted wholesale -> the compositor drops the layer texture and has to rebuild the
+   parent next frame — visually a "click".
+
+Three countermeasures (no visual loss):
+
+- `.acc-slot{contain:layout paint}` — tells the browser this subtree is independent, so a height
+  change does not bubble into a full re-layout of the card (the most effective one);
+- `will-change:grid-template-rows` is enabled **only during the transition** via an `.acc-busy`
+  class, removed when it ends. Leaving it on would reserve a compositing layer for a 0-height
+  element forever, which costs more;
+- **the structure is no longer cleared when collapsing.** Clearing was a false requirement: with
+  `grid-template-rows` already at `0fr` and the parent `overflow:hidden` + `contain:paint`, nothing
+  inside is visible and the browser will not paint it. Keeping it has three benefits: ① no DOM
+  mutation at the end of the transition; ② no rebuild the next time it expands; ③ transient inner
+  state (where the box animation is) survives. The cost is 5 hidden divs per opened accordion.
+
+Related change: `accRender` gained a "reuse if the structure already exists" branch — since
+collapsing keeps the structure, rebuilding on the next expand would waste a layout and restart the
+box animation. Reuse runs `accUpdate()` to refresh values (the user may have moved a slider while
+it was collapsed).
+
+Guards: ① `.acc-slot` must have `contain:layout paint`; ② `will-change` must not be permanent,
+only on `.acc-slot.acc-busy`; ③ both `accExpand`/`accCollapse` must add and remove `acc-busy`;
+④ `accCollapse` must no longer contain a synchronous `innerHTML=''` or call `accDispose`.
+Mutation: drop `contain` -> red.
+
+> I tripped over my own comment while writing these assertions: `accCollapse`'s doc comment
+> literally says "it used to call accDispose (cancel the animation + innerHTML='')" to explain why
+> it changed, and the assertion scanned the function body directly — so it matched the text
+> **inside the comment** and reported a false failure. The fix is to strip comments before
+> asserting. "A comment explains the change, the guard forgets to strip comments" has now happened
+> more than once in this repository.
+
 #### A repository-documentation structure bug fixed along the way
 
 The user pointed out that `## 1.5.0 details` sat **below** `## 1.4.6 — Twenty-third Version`,
@@ -423,7 +486,7 @@ Mutation: move the detail block back -> red.
 
 ---
 
-**JS tests 439 -> 496** (+57; 53 in the new `tests/release-1.5.0.test.js`, the other 8 in
+**JS tests 439 -> 499** (+60; 56 in the new `tests/release-1.5.0.test.js`, the other 8 in
 `tests/i18n-skip-sel.test.js` and 2 in `tests/release-notes.test.js`), Rust unit tests stay at
 38. Three were mutation-checked:
 

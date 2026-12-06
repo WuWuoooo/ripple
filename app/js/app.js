@@ -5708,12 +5708,28 @@
         setCmtReplyTarget(bReply.dataset.reply, bReply.dataset.user);
         return;
       }
-      const bCancel = e.target.closest('#cmtReplyCancel');
-      if (bCancel) {
+    });
+    /*
+     * 用户实测反馈：「回复的取消点了没反应」
+     *
+     * 根因是**委托挂错了节点**：上面这条 click 委托挂在 #cmtBody 上，
+     * 而「取消」按钮在 #cmtReplyBar 里 —— 两者是**兄弟**节点
+     * （#cmtReplyBar 是评论列表下面的提示条，不在列表内部）。
+     * 事件从按钮冒泡上来经过的是 #cmtReplyBar → .cmt-wrap → …，
+     * 永远到不了 #cmtBody，所以那段 `closest('#cmtReplyCancel')`
+     * 一次都不会执行（死代码，点上去毫无反应）。
+     *
+     * 修法：按钮是静态节点（index.html 里就存在，不会随列表重画），
+     * 直接单独绑定即可，不需要委托；用 _bound 防重复绑。
+     */
+    const cancelBtn = $('#cmtReplyCancel');
+    if (cancelBtn && !cancelBtn._bound) {
+      cancelBtn._bound = true;
+      cancelBtn.addEventListener('click', (e) => {
         e.preventDefault();
         setCmtReplyTarget(null);
-      }
-    });
+      });
+    }
   }
 
   /** 给「加载更多」绑事件（每次重画底部都要重绑，因为节点是新建的） */
@@ -8479,6 +8495,20 @@
         accUpdate(key, slot);
         return;
       }
+      /*
+       * 1.5.0 第三轮（用户实测「收起时会卡一下」的连带改动）：
+       * 收起后不再清空结构，所以再次展开时 slot 里**已经有内容了** ——
+       * 这时不该重建（重建 = 白扔一次布局 + 重新初始化方块动画）。
+       * 只在真的空的时候才建。
+       *
+       * 注意「就地更新」不能省：收起期间用户可能改过滑块，值已经变了，
+       * 复用的旧结构必须刷一遍才和当前设置一致。
+       */
+      if (slot.firstChild) {
+        accUpdate(key, slot);
+        accExpand(slot);
+        return;
+      }
       slot.innerHTML = accordionHtml(key);
       accBindDemo(key, slot);
       accExpand(slot);
@@ -8496,7 +8526,13 @@
     clearTimeout(slot._accT);
     if (slot.classList.contains('open')) return;
     void slot.offsetWidth;
+    slot.classList.add('acc-busy');
     slot.classList.add('open');
+    clearTimeout(slot._accBusyT);
+    slot._accBusyT = setTimeout(() => {
+      slot._accBusyT = 0;
+      slot.classList.remove('acc-busy');
+    }, accDurMs() + 40);
   }
 
   /**
@@ -8507,15 +8543,41 @@
    */
   function accCollapse(slot) {
     clearTimeout(slot._accT);
+    slot.classList.add('acc-busy');
     slot.classList.remove('open');
-    if (!slot.firstChild) return;
-    slot._accT = setTimeout(() => { slot._accT = 0; accDispose(slot); }, accDurMs() + 80);
+    /*
+     * 用户实测反馈：「手风琴收起时会卡一下」。
+     *
+     * 原来收起过渡一结束就 accDispose（cancel 动画 + innerHTML=''）。
+     * 那一下的问题不是慢，是**时机**：过渡刚跑完，浏览器刚把内部那批
+     * backdrop-filter 采样区算好，紧接着节点被整体删掉 → 合成器丢弃
+     * 图层纹理、下一帧要重建父级 —— 视觉上就是「咔」一下。
+     *
+     * 而且清空结构本来就是个假需求：slot 此时 grid-template-rows 已经是
+     * 0fr、外层又 overflow:hidden + contain:paint，内部的东西一点都不可见，
+     * 浏览器也不会为它做绘制。留着它反而有三个好处：
+     *   ① 收起结束瞬间没有 DOM 突变，不会卡；
+     *   ② 再次展开时不用重建结构（accRender 的 fresh 分支会跳过），
+     *      展开也更快；
+     *   ③ 内部 transient 状态（方块动画播到哪）得以保留。
+     *
+     * 只在**切换语言 / 设置项销毁**这种真的需要丢弃时才 accDispose。
+     * 代价：每个开过的手风琴会留一份隐藏 DOM（5 个 div，可忽略）。
+     */
+    clearTimeout(slot._accBusyT);
+    slot._accBusyT = setTimeout(() => {
+      slot._accBusyT = 0;
+      slot.classList.remove('acc-busy');
+    }, accDurMs() + 40);
   }
 
   /** 丢掉槽位里的预览：先停动画、撤定时器，再清节点 */
   function accDispose(slot) {
     clearTimeout(slot._accT);
     slot._accT = 0;
+    clearTimeout(slot._accBusyT);
+    slot._accBusyT = 0;
+    slot.classList.remove('acc-busy');
     const a = slot._accAnim;
     if (a) { try { a.cancel(); } catch (e) { /* 已结束的动画再 cancel 无害 */ } }
     slot._accAnim = null;

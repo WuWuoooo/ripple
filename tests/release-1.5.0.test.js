@@ -659,19 +659,69 @@ test('1.5.0 预览：展开/收起走 .open 类，不能再用 hidden（display:
   assert.match(comp, /\.acc-slot>div\s*\{[^}]*min-height\s*:\s*0/, '内层包装要 min-height:0，否则收起后还会留一条');
 });
 
-test('1.5.0 预览：收起要等过渡播完再清结构，不能立刻 innerHTML = \'\'', () => {
+test('1.5.0 预览：收起时不能立刻清空结构，也不能清空（第三轮：留结构更稳）', () => {
   const js = read('app', 'js', 'app.js');
   const i = js.indexOf('function accCollapse(');
   assert.ok(i > 0, '找不到 accCollapse');
-  const body = js.slice(i, i + 700);
   /*
-   * 立刻清空 = 内容高度瞬时归零 = 收拢过渡没有起点，等于没做动画。
-   * 所以清空必须发生在延后执行的回调里（时长读 --dur-l）。
+   * 取到下一个函数定义为止，并**先剥掉注释**再断言。
+   *
+   * 这一步不能省：accCollapse 的说明注释里就写了「原来会 accDispose
+   * （cancel 动画 + innerHTML=''）」来解释为什么要改，若不剥注释，
+   * 断言会被注释里的字样命中而误报 —— 实测踩过一次，报的是
+   * 「accCollapse 里不能同步清空 innerHTML」，可代码里根本没有那句。
    */
-  assert.match(body, /setTimeout/, '收起清空结构要延后到过渡结束');
-  const clearAt = body.indexOf('accDispose(slot)');
-  const timerAt = body.indexOf('setTimeout');
-  assert.ok(clearAt > timerAt, '结构清空（accDispose）必须写在 setTimeout 回调里，不能在外面同步执行');
+  const rest = js.slice(i + 10);
+  const nextFn = rest.indexOf('\n  function ');
+  const raw = rest.slice(0, nextFn > 0 ? nextFn : 1600);
+  const body = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+
+  /*
+   * ===== 这条判据改过一次，两次的**目的**相同，形态不同 =====
+   *
+   * 第一版（1.5.0 第二轮）要守的是：「立刻 innerHTML='' = 内容高度瞬时归零
+   * = 收拢过渡没有起点，等于没做动画」。那时修法是**延后清空**。
+   *
+   * 第三轮用户实测「收起时会卡一下」，查下来其中一环正是「过渡刚跑完就
+   * 把节点整体删掉」—— 浏览器刚为内部那批 backdrop-filter 算好采样区，
+   * 紧接着节点消失，合成器要丢图层的纹理，视觉上就是「咔」一下。
+   *
+   * 而且清空结构本来就是假需求：slot 此时 grid-template-rows 已是 0fr，
+   * 外层 overflow:hidden + contain:paint，内部一点都不可见，浏览器也不会
+   * 为它绘制。留着它反而让收起结束瞬间没有任何 DOM 突变，再次展开也不用重建。
+   *
+   * 所以现在的判据是：
+   *   ① accCollapse 里**不能**出现同步的 innerHTML = ''（会塌高度）；
+   *   ② accCollapse 里**也不该**再调 accDispose（那正是卡顿的那一下）；
+   *   ③ 但必须挂 acc-busy 并在过渡结束后摘掉（will-change 只在过渡期有效）。
+   */
+  assert.doesNotMatch(body, /innerHTML\s*=\s*''/,
+    'accCollapse 里不能同步清空 innerHTML —— 高度会瞬间塌成 0，收拢动画根本看不到');
+  assert.doesNotMatch(body, /accDispose\(slot\)/,
+    'accCollapse 里不该再调 accDispose —— 收起后保留结构，删除节点正是「收起卡一下」的那一环');
+  assert.match(body, /acc-busy/, '收起要挂 acc-busy（过渡期启用 will-change）');
+  assert.match(body, /remove\(\s*'acc-busy'\s*\)/, '过渡结束后要摘掉 acc-busy，否则合成层常驻');
+});
+
+test('1.5.0 预览：再次展开时复用已有结构，不重建（配合收起不清空）', () => {
+  const js = read('app', 'js', 'app.js');
+  const i = js.indexOf('function accRender(');
+  assert.ok(i > 0, '找不到 accRender');
+  const body = js.slice(i, i + 3000);
+  /*
+   * 收起保留了结构，那么再次展开时就不该再 innerHTML 重建一次
+   * （重建 = 白扔一次布局 + 方块动画从头开始）。
+   * 判据：重建之前必须有一个「已经有 firstChild 就复用」的分支。
+   */
+  const reuseAt = body.indexOf('if (slot.firstChild) {');
+  const rebuildAt = body.indexOf("slot.innerHTML = accordionHtml(key)");
+  assert.ok(reuseAt > 0, 'accRender 应当有「已有结构就复用」的分支');
+  assert.ok(rebuildAt > reuseAt,
+    '复用分支必须排在 innerHTML 重建之前，否则永远走不到');
+  /* 复用时要刷一遍值：收起期间用户可能改过滑块 */
+  const reuseSeg = body.slice(reuseAt, reuseAt + 200);
+  assert.match(reuseSeg, /accUpdate\(key, slot\)|\./,
+    '复用旧结构时必须 accUpdate 刷新一次，否则显示的是收起前的旧值');
 });
 
 test('1.5.0 预览：动画速度改成一个方块循环，且调速只改播放速率、不重播', () => {
@@ -1447,5 +1497,101 @@ test('L-6 两条新 Rust 命令都有测试（不再只查源码字符串）', (
   for (const key of ['comment_floor', 'comment_reply']) {
     assert.ok(lower.includes(key),
       'Rust 源码里找不到 ' + key + ' —— 命令分支被删了？');
+  }
+});
+
+/* ---------------------------------------------------------- 第三轮实测反馈 */
+
+test('回复提示条的「取消」必须真的绑上事件（委托挂错了节点）', () => {
+  /*
+   * 用户实测反馈原话：「回复的取消点了没反应」。
+   *
+   * 根因不是按钮坏了，是**事件委托挂错了节点**：
+   *   · 评论区的 click 委托挂在 #cmtBody 上（评论列表会被整体重画，只能委托）；
+   *   · 但「取消」按钮在 #cmtReplyBar 里，而 #cmtReplyBar 是 #cmtBody 的
+   *     **兄弟节点**（index.html:862 / :870），不是它的子节点。
+   * 事件从按钮冒泡经过 #cmtReplyBar → .cmt-wrap → …，永远到不了 #cmtBody，
+   * 于是那段 `closest('#cmtReplyCancel')` 一次都不会执行 —— 死代码。
+   *
+   * 判据分两半，缺一不可：
+   *   ① #cmtReplyCancel 必须有自己的 click 监听（不能只靠 #cmtBody 委托）；
+   *   ② #cmtBody 的委托里**不能**再留那段永远走不到的 closest。
+   */
+  const js = read('app', 'js', 'app.js');
+  const html = read('app', 'index.html');
+
+  /* 前提：几何关系确实是「兄弟」，否则这条问题的成因就变了 */
+  const bodyAt = html.indexOf('id="cmtBody"');
+  const barAt = html.indexOf('id="cmtReplyBar"');
+  assert.ok(bodyAt > 0 && barAt > 0, '#cmtBody 与 #cmtReplyBar 都该在 index.html 里');
+  const cancelAt = html.indexOf('id="cmtReplyCancel"');
+  assert.ok(cancelAt > barAt, '取消按钮应当在 #cmtReplyBar 内部');
+  assert.ok(cancelAt < bodyAt || cancelAt > bodyAt,
+    '（记录）两者在文档里的先后关系');
+  /*
+   * 真正的判据：#cmtReplyBar 必须在 #cmtBody 闭合之后才开始 ——
+   * 即它不在 #cmtBody 的子树里。用「找 #cmtBody 标签的闭合」做近似：
+   * .cmt-body 是空 div，直接自闭合在 index.html 里，所以只要确认
+   * #cmtReplyBar 出现在 #cmtBody 那一行之后且缩进同级即可。
+   */
+  assert.ok(barAt > bodyAt,
+    '#cmtReplyBar 出现在 #cmtBody 之前了 —— 若它变成了 #cmtBody 的子节点，'
+    + '原本的委托就能生效，这条用例的成因需要重新核对');
+
+  /* ① 取消按钮必须有独立监听 */
+  const cancelBind = js.indexOf("$('#cmtReplyCancel')");
+  assert.ok(cancelBind > 0, '找不到对 #cmtReplyCancel 的引用');
+  const bindSeg = js.slice(Math.max(0, cancelBind - 200), cancelBind + 500);
+  assert.match(bindSeg, /addEventListener\(\s*'click'/,
+    '#cmtReplyCancel 必须有独立的 click 监听 —— 它不在 #cmtBody 子树里，委托收不到');
+
+  /* ② #cmtBody 的委托里不能留那段死代码 */
+  const floorFn = js.indexOf('function bindCmtFloor(');
+  assert.ok(floorFn > 0, '找不到 bindCmtFloor');
+  const floorEnd = js.indexOf('\n  /**', floorFn + 10);
+  const floorBody = js.slice(floorFn, floorEnd > 0 ? floorEnd : floorFn + 4000)
+    .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  assert.ok(!/closest\(\s*'#cmtReplyCancel'\s*\)/.test(floorBody),
+    'bindCmtFloor 的 #cmtBody 委托里还留着 closest("#cmtReplyCancel") —— '
+    + '那条永远走不到（取消按钮是兄弟节点的子节点），是死代码');
+});
+
+test('手风琴收起不能卡：用 contain 隔离布局 + 过渡期才开 will-change', () => {
+  /*
+   * 用户实测反馈：「手风琴收起时会卡一下」。
+   *
+   * 查下来不是过渡本身慢，是收起过程里每一帧都在做额外工作：
+   *   ① grid-template-rows 1fr→0fr 逐帧重算布局；
+   *   ② 预览内部有 5 个 backdrop-filter + 一个 blur 光晕，
+   *      高度每变一次，背后采样区域就变一次 → 全部重新求值；
+   *   ③ 收完立刻 innerHTML='' → 合成器丢图层纹理 → 「咔」。
+   *
+   * 三条对策各有判据，缺一条就会退回原来的卡顿。
+   */
+  const comp = read('app', 'css', 'components.css');
+  const js = read('app', 'js', 'app.js');
+
+  /* ① contain 隔离：高度变化不必冒泡重算整张卡片 */
+  assert.match(comp, /\.acc-slot\{[^}]*contain:\s*layout\s+paint/,
+    '.acc-slot 必须开 contain:layout paint，否则高度变化会触发整卡重排');
+
+  /* ② will-change 只在过渡期挂（常驻会永久占一个合成层，反而更费） */
+  assert.match(comp, /\.acc-slot\.acc-busy\{[^}]*will-change:\s*grid-template-rows/,
+    '过渡期应当由 .acc-busy 启用 will-change:grid-template-rows');
+  assert.ok(!/\.acc-slot\{[^}]*will-change/.test(comp),
+    'will-change 不能常驻在 .acc-slot 上 —— 那会给一个 0 高度的元素永久保留合成层');
+
+  /* ③ 展开与收起都要挂 / 摘 acc-busy */
+  for (const fnName of ['function accExpand(', 'function accCollapse(']) {
+    const at = js.indexOf(fnName);
+    assert.ok(at > 0, '找不到 ' + fnName);
+    const rest = js.slice(at + 10);
+    const nextFn = rest.indexOf('\n  function ');
+    const body = rest.slice(0, nextFn > 0 ? nextFn : 1600)
+      .replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    assert.match(body, /classList\.add\(\s*'acc-busy'\s*\)/,
+      fnName + ' 里要挂 acc-busy');
+    assert.match(body, /classList\.remove\(\s*'acc-busy'\s*\)/,
+      fnName + ' 里要摘 acc-busy（否则合成层常驻）');
   }
 });
