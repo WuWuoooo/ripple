@@ -3229,6 +3229,31 @@
     }, 1000);
   }
 
+  /*
+   * ===== 歌词「滑动即清晰」（1.5.0）=====
+   *
+   * 类挂在滚动容器 #npLyric 上（CSS 里写作 .lyric.lyr-focus）。
+   * 延时摘除而不是立刻摘：手指刚离开时用户往往还在看那几行，
+   * 立刻恢复模糊会让刚找到的句子当场变糊 —— 那正是他要避免的。
+   * 900ms 与 scheduleLyricReattach 的 1000ms 错开一点点，
+   * 让「先恢复清晰度、再决定是否回跟」的顺序稳定，两个定时器不会抢。
+   */
+  let _lyricFocusTimer = null;
+  function lyricFocusOn(box) {
+    if (!box) return;
+    clearTimeout(_lyricFocusTimer);
+    box.classList.add('lyr-focus');
+  }
+  function lyricFocusOff(box) {
+    if (!box) return;
+    clearTimeout(_lyricFocusTimer);
+    _lyricFocusTimer = setTimeout(() => {
+      /* 手指又按回来了就别摘 —— 连续翻看时不该闪一下 */
+      if (_lyricTouch) return;
+      box.classList.remove('lyr-focus');
+    }, 900);
+  }
+
   function bindLyricScroll() {
     const box = $('#npLyric');
     if (!box || box._boundLyricScroll) return;
@@ -3252,13 +3277,25 @@
         lyricFollow = false;
         box.classList.add('free');
       }
+      /*
+       * 1.5.0：手指一碰就整篇清晰。
+       *
+       * 与上面 lyricFollow 的判定**同时**发生，但两者是独立的事：
+       *   · lyricFollow=false 表示「别再自动把滚动拉回当前句」；
+       *   · lyr-focus 表示「现在不要模糊，用户要看清楚」。
+       * 不合并成一个状态：用户在跟唱时轻点一下（不滑动）也希望能看清，
+       * 而那种轻点不该影响自动跟随的逻辑（松手 1 秒后就回跟了）。
+       */
+      lyricFocusOn(box);
     }, { passive: true });
     box.addEventListener('touchend', () => {
       _lyricTouch = false;
+      lyricFocusOff(box);
       scheduleLyricReattach(box);
     }, { passive: true });
     box.addEventListener('touchcancel', () => {
       _lyricTouch = false;
+      lyricFocusOff(box);
       scheduleLyricReattach(box);
     }, { passive: true });
 
@@ -4375,8 +4412,10 @@
     body.innerHTML = `
       <div class="eq-note${usable ? '' : ' warn'}" id="eqNote">
         ${usable
-          ? '均衡器作用于本地 / 同源音源（走 WebAudio 滤波链）'
-          : '当前音源是在线流：音频 CDN 不允许跨域读取，均衡器对它不生效。<br>换成「从手机导入」的本地歌曲即可听到效果。'}
+          ? TT('均衡器已生效（走 WebAudio 滤波链）')
+          : (Player.track && Player.track.source === 'online'
+            ? TT('这首歌的音频源还不支持读取，均衡器暂时对它不生效。<br>换一首、或换成「从手机导入」的本地歌曲即可听到效果。')
+            : TT('均衡器作用于本地 / 同源音源（走 WebAudio 滤波链）'))}
       </div>
       <div class="eq-presets" id="eqPresets">
         ${EQ_PRESETS_UI.map(([k, n]) =>
@@ -5235,6 +5274,13 @@
      * 表现是点一下加载出上一首歌的评论，或直接跳到第 N 页。
      */
     _cmtPage = { key: '', offset: 0, total: 0, loading: false };
+    /*
+     * 1.5.0：重开面板 / 换歌时必须清掉回复目标与楼层状态。
+     * 不清的后果：上一首歌点过「回复 @某人」，切歌后打开新面板，
+     * 输入框仍然处在「回复上一首某条评论」的状态，一发送就挂错楼层。
+     */
+    _cmtFloor = { key: '', open: '', busy: false };
+    setCmtReplyTarget(null);
     openComments();
 
     let data;
@@ -5285,14 +5331,44 @@
       if (v < 10000) return String(v);
       return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
     };
-    const line = (c) => `<div class="cmt">
+    /*
+     * 1.5.0：一条主评论 = 本体 + 可展开的楼层。
+     *
+     * replyCount 来自上游每条的 showFloorComment.replyCount（实测可用）；
+     * 主评论接口**不带**回复内容（showFloorComment.comments 恒为 null），
+     * 所以要展开时才另打 comment_floor。
+     *
+     * data-cid / data-rc 挂在容器上，事件委托在 bindCmtFloor() 里统一处理 ——
+     * 列表会被整体重画（首屏 / 加载更多 / 切歌），逐个绑事件必然漏绑。
+     *
+     * ⚠️ 上面几个字段名刻意**不加反引号**：本仓的注释剥离器
+     * （scripts/strip-comments.js）是零依赖词法器，它把行内反引号当作
+     * 模板字符串的起止 —— 在注释里写 `foo.bar` 会让它错判字符串边界，
+     * 把后面一大段真代码当字符串吞掉，于是后续注释不再被剥离，
+     * undeclared-calls 那条测试就会误报「renderNPOpt 又出现了」。
+     * 这是本轮实测踩到的（439 条里红了一条），别改回去。
+     */
+    const line = (c) => {
+      const rc = Number(c.replyCount) || 0;
+      return `<div class="cmt" data-cid="${esc(String(c.id))}">
         <div class="ava"><img src="${safeCover(c.avatar)}" alt="" loading="lazy"></div>
         <div class="bd">
           <b>${esc(c.user)}</b>
           <p>${esc(c.content)}</p>
           <small>${esc(TT('{n} 赞', { n: fmtN(c.liked) }))}</small>
+          <div class="cmt-acts">
+            ${rc > 0
+              ? `<button type="button" class="cmt-floor-btn" data-floor="${esc(String(c.id))}" data-rc="${rc}">
+                   ${esc(TT('查看 {n} 条回复', { n: fmtN(rc) }))}
+                 </button>`
+              : ''}
+            <button type="button" class="cmt-reply-btn" data-reply="${esc(String(c.id))}"
+                    data-user="${esc(c.user)}">${esc(TT('回复'))}</button>
+          </div>
+          <div class="cmt-floor" data-floorbox="${esc(String(c.id))}" hidden></div>
         </div>
       </div>`;
+    };
     const hot = data.hot.length
       ? `<div class="cmt-hd">${esc(TT('精彩评论 · {n}', { n: data.hot.length }))}</div>${data.hot.map(line).join('')}`
       : '';
@@ -5443,6 +5519,180 @@
     bindCmtMore();
   }
 
+  /*
+   * ===== 查看回复 / 回复（1.5.0）=====
+   *
+   * 两条路：
+   *   · 「查看 N 条回复」→ 展开该主评论下面的楼层（懒加载，点一次取一页）
+   *   · 「回复」→ 把回复目标写进底部输入框，发送时走 comment_reply
+   *
+   * 状态刻意集中在一个对象里，和学习过的 _cmtPage 同一个理由：
+   * 它们必须一起变（换歌/重开面板时全部归零），散着写必然漂移。
+   */
+  let _cmtFloor = { key: '', open: '', busy: false };
+  let _cmtReplyTo = null;   // { cid, user }：当前回复目标；null = 发主评论
+
+  /** 楼层里的一条（比主评论多一个「回复 @某人」） */
+  function cmtFloorLine(c) {
+    const isEn = !!(window.I18n && window.I18n.lang === 'en');
+    const fmtN = (n) => {
+      const v = Number(n) || 0;
+      if (v < 10000) return String(v);
+      return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
+    };
+    return `<div class="cmt cmt-sub">
+        <div class="ava"><img src="${safeCover(c.avatar)}" alt="" loading="lazy"></div>
+        <div class="bd">
+          <b>${esc(c.user)}</b>
+          <p>${c.replyTo ? `<span class="cmt-at">${esc(TT('回复 @{u}', { u: c.replyTo }))}</span>` : ''}${esc(c.content)}</p>
+          <small>${esc(TT('{n} 赞', { n: fmtN(c.liked) }))}</small>
+          <div class="cmt-acts">
+            <button type="button" class="cmt-reply-btn" data-reply="${esc(String(c.id))}"
+                    data-user="${esc(c.user)}">${esc(TT('回复'))}</button>
+          </div>
+        </div>
+      </div>`;
+  }
+
+  /** 展开/收起某个主评论的楼层 */
+  async function toggleCmtFloor(cid, rc) {
+    const box = $(`[data-floorbox="${cid}"]`);
+    const btn = $(`[data-floor="${cid}"]`);
+    if (!box || !btn) return;
+
+    /* 已经展开 → 收起（不需要请求） */
+    if (!box.hidden) {
+      box.hidden = true;
+      box.innerHTML = '';
+      btn.textContent = TT('查看 {n} 条回复', { n: String(rc) });
+      if (_cmtFloor.open === cid) _cmtFloor.open = '';
+      return;
+    }
+
+    const t = Player.track;
+    if (!t || t.source !== 'online') return;
+    const wantId = t.id;
+    btn.disabled = true;
+    const oldText = btn.textContent;
+    btn.textContent = TT('读取中…', {});
+
+    let page;
+    try {
+      page = await Netease.commentReplies(t.neId, cid, 20, '-1');
+    } catch (e) {
+      Log.err('CMMT', e, 'floor ' + cid);
+      btn.disabled = false;
+      btn.textContent = oldText;
+      toast('回复读取失败', e.message, 'warn');
+      return;
+    }
+    btn.disabled = false;
+
+    /*
+     * 回来先核对还是不是这首歌、这个面板 —— 与主评论同一套防串歌守卫。
+     * 期间用户可能切歌或收起面板，这时结果一律丢弃。
+     */
+    if (!Player.track || Player.track.id !== wantId) return;
+    if (!box.isConnected) return;
+
+    const items = page.list || [];
+    if (!items.length) {
+      btn.textContent = TT('暂无可见回复', {});
+      btn.disabled = true;
+      return;
+    }
+    box.innerHTML = items.map(cmtFloorLine).join('')
+      + (page.hasMore
+        ? `<button type="button" class="cmt-floor-more" data-floormore="${esc(cid)}"
+             data-time="${esc(page.time)}">${esc(TT('查看更多回复', {}))}</button>`
+        : '');
+    box.hidden = false;
+    _cmtFloor = { key: wantId, open: cid, busy: false };
+    btn.textContent = TT('收起回复', {});
+  }
+
+  /** 楼层里的「查看更多回复」 */
+  async function moreCmtFloor(cid, time, el) {
+    const t = Player.track;
+    if (!t || t.source !== 'online') return;
+    const box = $(`[data-floorbox="${cid}"]`);
+    if (!box) return;
+    if (el.disabled) return;
+    el.disabled = true;
+    const oldText = el.textContent;
+    el.textContent = TT('加载中…', {});
+    let page;
+    try {
+      page = await Netease.commentReplies(t.neId, cid, 20, time);
+    } catch (e) {
+      el.disabled = false;
+      el.textContent = oldText;
+      toast('回复读取失败', e.message, 'warn');
+      return;
+    }
+    const items = page.list || [];
+    const wrap = document.createElement('div');
+    wrap.innerHTML = items.map(cmtFloorLine).join('');
+    while (wrap.firstChild) box.insertBefore(wrap.firstChild, el);
+    if (page.hasMore) {
+      el.dataset.time = page.time;
+      el.disabled = false;
+      el.textContent = oldText;
+    } else {
+      el.remove();
+    }
+  }
+
+  /** 点「回复」：把目标写进输入框，并把占位符换成「回复 @某人」 */
+  function setCmtReplyTarget(cid, user) {
+    _cmtReplyTo = cid ? { cid: String(cid), user: String(user || '') } : null;
+    const inp = $('#cmtInput');
+    const bar = $('#cmtReplyBar');
+    if (bar) {
+      bar.hidden = !_cmtReplyTo;
+      const who = $('#cmtReplyUser');
+      if (who) who.textContent = _cmtReplyTo ? _cmtReplyTo.user : '';
+    }
+    if (inp) {
+      inp.placeholder = _cmtReplyTo
+        ? TT('回复 @{u}…', { u: _cmtReplyTo.user })
+        : TT('说点什么…（登录后可发）', {});
+      try { inp.focus(); } catch (e) {}
+    }
+  }
+
+  /** 评论区的楼层/回复事件委托（列表会被整体重画，只能委托） */
+  function bindCmtFloor() {
+    const body = $('#cmtBody');
+    if (!body || body._boundFloor) return;
+    body._boundFloor = true;
+    body.addEventListener('click', (e) => {
+      const bFloor = e.target.closest('[data-floor]');
+      if (bFloor) {
+        e.preventDefault();
+        toggleCmtFloor(bFloor.dataset.floor, bFloor.dataset.rc);
+        return;
+      }
+      const bMore = e.target.closest('[data-floormore]');
+      if (bMore) {
+        e.preventDefault();
+        moreCmtFloor(bMore.dataset.floormore, bMore.dataset.time, bMore);
+        return;
+      }
+      const bReply = e.target.closest('[data-reply]');
+      if (bReply) {
+        e.preventDefault();
+        setCmtReplyTarget(bReply.dataset.reply, bReply.dataset.user);
+        return;
+      }
+      const bCancel = e.target.closest('#cmtReplyCancel');
+      if (bCancel) {
+        e.preventDefault();
+        setCmtReplyTarget(null);
+      }
+    });
+  }
+
   /** 给「加载更多」绑事件（每次重画底部都要重绑，因为节点是新建的） */
   function bindCmtMore() {
     const btn = $('#cmtMore');
@@ -5489,9 +5739,23 @@
      * 简介区先放占位，等接口回来再填。
      * 用 data 属性标记而不是 id，因为这个 panel 可能被重复打开。
      */
-    const skeleton = (key) => `<div class="td-sec" data-sec="${key}" hidden>
-        <div class="td-h" data-h></div>
-        <p class="td-p" data-body data-i18n-skip></p>
+    /*
+     * 1.5.0：详情区的骨架屏。
+     *
+     * 以前这里是 `<div hidden>`：点开面板到接口回来之间，详情区是**一片空白**
+     * —— 用户看不出「正在加载」还是「这首没有简介」。1.4.1 年代这么做是
+     * 有理由的（怕骨架闪一下），但专辑/歌手两个请求各几百毫秒，
+     * 空白比闪一下难看得多。
+     *
+     * 现在两段骨架各带 `data-sk` 标记：数据到了就整体换掉（见 fillDetailSec），
+     * 失败也换掉（换成错误文案），所以不会永远停在骨架状态。
+     */
+    const skLine = (w) => `<i class="sk-line" style="width:${w}"></i>`;
+    const skeleton = (key, title) => `<div class="td-sec" data-sec="${key}">
+        <div class="td-h" data-h>${esc(title)}</div>
+        <p class="td-p" data-body data-i18n-skip data-sk>
+          ${skLine('100%')}${skLine('92%')}${skLine('76%')}
+        </p>
         <p class="td-muted" data-err hidden></p>
       </div>`;
 
@@ -5518,8 +5782,8 @@
         </div>
       </div>
       ${t.album || online ? `<div class="td-album">${t.album && t.album !== t.title ? `<b data-i18n-skip>${esc(t.album)}</b>` : ''}<span data-album-sub data-i18n-skip></span></div>` : ''}
-      ${skeleton('album')}
-      ${skeleton('artist')}
+      ${skeleton('album', '专辑简介')}
+      ${skeleton('artist', '歌手简介')}
       <details class="td-raw">
         <summary>技术信息</summary>
         <div class="detail-list">
@@ -5614,6 +5878,16 @@
    */
   function setMaybeRemoteText(el, text, isRemote) {
     if (!el) return;
+    /*
+     * 1.5.0：写真实内容前先摘掉骨架标记。
+     *
+     * 骨架是靠 `data-sk` 属性 + 里面那几根 .sk-line 表达的；如果只改
+     * textContent 而不摘属性，那几根灰条会被一并清掉（textContent 赋值会
+     * 移除所有子节点），看起来「好像没问题」—— 但 `data-sk` 属性还留着，
+     * 一旦别处按它做判断（或以后加了骨架的样式门控）就会误判成「还在加载」。
+     * 所以显式摘掉，让「有 data-sk = 还在加载」这条不变式始终成立。
+     */
+    if (el.hasAttribute('data-sk')) el.removeAttribute('data-sk');
     if (isRemote) {
       el.setAttribute('data-i18n-skip', '');
       el.textContent = text;
@@ -6425,11 +6699,18 @@
      */
     if (row) row.style.opacity = usable ? '' : '0.55';
     if (sub) {
+      /*
+       * 1.5.0：在线流不再是「一定不行」。
+       *
+       * 旧文案断言「CDN 不允许跨域读取」，而本轮实测 30/30 抽样都返回 ACAO，
+       * 且真 Chrome 里能接进音频图。所以现在按**实际能不能接**来说话，
+       * 而不是按音源类型一刀切 —— 后者会让用户明明听到了效果、界面却说没有。
+       */
       sub.textContent = !S().normalize
-        ? '仅对本地/同源音源生效（在线流跨域不可测）'
+        ? TT('按实测响度拉平（本地/同源，以及支持跨域读取的在线音源）')
         : (usable
-          ? '已启用 · 正在按实测响度拉平'
-          : '当前是在线流，对它不生效（CDN 不允许跨域读取）');
+          ? TT('已启用 · 正在按实测响度拉平')
+          : TT('正在确认这首歌的音频源能否读取…'));
     }
   }
 
@@ -7362,6 +7643,8 @@
     $('#npQueueClose').addEventListener('click', closeQueue);
 
     // 评论（下方弹出）
+    /* 1.5.0：楼层与回复的事件委托（只需绑一次，节点重画不影响） */
+    bindCmtFloor();
     $('#cmtMask').addEventListener('click', closeComments);
     $('#cmtClose').addEventListener('click', closeComments);
 
@@ -7378,20 +7661,32 @@
         }
         const text = _cmtIn.value.trim();
         if (!text) return;
+        /*
+         * 1.5.0：同一个输入框承担两件事 —— 发主评论 / 回复某条。
+         * 判据只看 _cmtReplyTo 是否为空，不看 UI 上的占位符文字
+         * （占位符会被 i18n 重写，拿它当状态会出错）。
+         */
+        const target = _cmtReplyTo;
         _cmtBtn.disabled = true;
-        _cmtBtn.textContent = '发送中';
+        _cmtBtn.textContent = TT('发送中', {}) || '发送中';
         try {
-          await Netease.addComment(t.neId, text);
+          if (target && target.cid) {
+            await Netease.replyComment(t.neId, target.cid, text);
+            toast('回复已发布', target.user ? '回复 @' + target.user : '', 'check');
+          } else {
+            await Netease.addComment(t.neId, text);
+            toast('评论已发布', '', 'check');
+          }
           _cmtIn.value = '';
-          toast('评论已发布', '', 'check');
+          setCmtReplyTarget(null);
           // 重新拉一次，让刚发的评论立刻出现（接口有延迟就等它自己刷）
           showComments();
         } catch (e) {
-          toast('发表失败', e.message || '', 'warn');
-          if (e.needLogin) Log.add('CMT', 'need login to post');
+          toast(target ? '回复失败' : '发表失败', e.message || '', 'warn');
+          if (e.needLogin) Log.add('CMT', 'need login to reply/post');
         } finally {
           _cmtBtn.disabled = false;
-          _cmtBtn.textContent = '发送';
+          _cmtBtn.textContent = TT('发送', {}) || '发送';
         }
       };
       _cmtBtn.addEventListener('click', doSendComment);
@@ -7575,6 +7870,8 @@
       try { applyLyricBlur(); } catch (e) { Log.err('PERF', e, 'applyLyricBlur'); }
       try { syncSettingsUI(); } catch (e) { Log.err('PERF', e, 'syncSettingsUI'); }
     });
+    /* 1.5.0：设置项手风琴预览（玻璃/动画/密度/字号/偏移） */
+    try { bindAccordion(); } catch (e) { Log.err('SET', e, 'bindAccordion'); }
     $$('[data-set]').forEach((el) => {
       if (el.classList.contains('sw')) {
         el.addEventListener('click', () => {
@@ -7586,6 +7883,11 @@
           if (el.getAttribute('role') === 'switch') el.setAttribute('aria-checked', v ? 'true' : 'false');
           applyVars();
           onSettingChange(k, v);
+          /* 1.5.0：列表密度是开关不是滑块，同样要刷新预览 */
+          if (ACCORDION_KEYS.indexOf(k) >= 0) {
+            _accOpen = k;
+            accRender();
+          }
         });
       } else if (el.tagName === 'INPUT') {
         /*
@@ -7601,6 +7903,16 @@
           paintSlider(el, true);
           applyVars();
           onSettingChange(k, v);
+          /*
+           * 1.5.0：这五项在拖动时把预览**实时**重画。
+           * 只重画当前打开的那个 slot，不整页刷新 —— accRender 内部按
+           * _accOpen 逐项处理，未打开的直接 return（innerHTML 不重建），
+           * 所以这里整调一次是安全的，代价只有当前那块。
+           */
+          if (ACCORDION_KEYS.indexOf(k) >= 0) {
+            if (_accOpen !== k) { _accOpen = k; }
+            accRender();
+          }
         });
         el.addEventListener('change', () => {
           const k = el.dataset.set;
@@ -7946,6 +8258,188 @@
    * 设置变化 → 立刻反映到界面/播放器，不需要重进软件。
    * `settled` 为真表示这次是「松手/确定」，可以做一些比较贵的操作（整体重排）。
    */
+  /*
+   * ================= 设置项手风琴预览（1.5.0）=================
+   *
+   * 需求：调「玻璃强度 / 动画速度 / 列表密度 / 歌词字号 / 歌词偏移」这五项时，
+   * 下方展开一块**预览**，让用户当场看到效果；点别处收起。
+   *
+   * ## 为什么不复用真实界面当预览
+   *
+   * 这五项的效果都作用在真实界面上（玻璃是全局 backdrop-filter、
+   * 密度是 .row 内边距、歌词字号在播放页）—— 用户此刻在「设置」页，
+   * 看不到那些界面。所以必须**就地**造一小块样例。
+   *
+   * ## 为什么用「一块」而不是每项一块
+   *
+   * 五项都各自展开的话，设置页会同时挂五个预览，滚动位置一跳一跳；
+   * 而且它们共用同一个「点别处收起」的手势，多开会让"收起哪个"变得含糊。
+   * 所以：同一时刻只开一块，切换到另一项时旧的自然关闭。
+   *
+   * ## 关键约束
+   *
+   *  · 预览里的元素**不能**带 data-set —— 否则会被上面的绑定当成真的设置控件。
+   *  · 预览必须无条件反映**当前真实设置值**，不能自己存一份状态
+   *    （存一份必然和真实值漂移，那就是"预览看着对、实际不对"）。
+   */
+  const ACCORDION_KEYS = ['glassBlur', 'animSpeed', 'compactList', 'lyricSize', 'lyricOffset'];
+  let _accOpen = '';
+
+  /** 每项预览的样例 HTML —— 全部用 CSS 变量/类，跟着真实设置走 */
+  function accordionHtml(k) {
+    const s = S();
+    if (k === 'glassBlur') {
+      return `<div class="acc-demo acc-glass">
+          <div class="acc-glass-bg"></div>
+          <div class="acc-glass-card glass">玻璃卡片</div>
+          <span class="acc-hint">${esc(TT('拖动滑块看这张卡片的通透度变化', { }))}</span>
+        </div>`;
+    }
+    if (k === 'animSpeed') {
+      return `<div class="acc-demo acc-anim">
+          <div class="acc-anim-row">
+            <span class="acc-anim-dot"></span>
+            <span class="acc-anim-tx">动画速度 ${(+s.animSpeed).toFixed(1)}×</span>
+          </div>
+          <button type="button" class="acc-anim-btn" id="accAnimPlay">${esc(TT('重播动效', { }))}</button>
+          <span class="acc-hint">${esc(TT('所有界面动效的时长都按这个倍数缩放', { }))}</span>
+        </div>`;
+    }
+    if (k === 'compactList') {
+      /* 用两行假列表直接对比密度：紧凑与否差别就在内边距 */
+      const compact = !!s.compactList;
+      return `<div class="acc-demo acc-density${compact ? ' is-compact' : ''}">
+          ${[1, 2, 3].map((i) => `<div class="acc-row">
+            <span class="acc-row-i">${i}</span>
+            <div class="acc-row-tx"><b>示例歌曲 ${i}</b><span>示例歌手 · 03:2${i}</span></div>
+          </div>`).join('')}
+          <span class="acc-hint">${esc(compact ? TT('当前：紧凑', { }) : TT('当前：标准', { }))}</span>
+        </div>`;
+    }
+    if (k === 'lyricSize') {
+      return `<div class="acc-demo acc-lyric">
+          <div class="acc-lyric-box">
+            <div class="acc-lyr on" data-acc="cur">当这句是正在唱的一句</div>
+            <div class="acc-lyr">下一句会比它小一号</div>
+            <div class="acc-lyr dim">再下一句更小</div>
+          </div>
+          <span class="acc-hint">${esc(TT('{n} px · 播放页三行歌词就是这么大', { n: String(s.lyricSize) }))}</span>
+        </div>`;
+    }
+    /* lyricOffset */
+    return `<div class="acc-demo acc-offset">
+        <div class="acc-off-tl">
+          <div class="acc-off-line" data-acc-line></div>
+          <div class="acc-off-now" data-acc-now></div>
+        </div>
+        <span class="acc-hint">${esc(TT('白线 = 歌词时间轴，蓝线 = 播放进度；偏移 {(x)} 会整体前后挪',
+          { x: (s.lyricOffset > 0 ? '+' : '') + (+s.lyricOffset).toFixed(1) + 's' }))}</span>
+      </div>`;
+  }
+
+  /** 打开某一项的预览；重复点同一项就收起（手风琴语义） */
+  function accToggle(k) {
+    if (ACCORDION_KEYS.indexOf(k) < 0) return;
+    _accOpen = (_accOpen === k) ? '' : k;
+    accRender();
+  }
+
+  function accClose() {
+    if (!_accOpen) return;
+    _accOpen = '';
+    accRender();
+  }
+
+  /** 把预览 DOM 同步到当前状态（每次打开或设置变化时调） */
+  function accRender() {
+    ACCORDION_KEYS.forEach((k) => {
+      const row = $(`[data-set="${k}"]`);
+      const host = row && row.closest('.set-row');
+      if (!host) return;
+      /* 预览插在这一行**之后**（同一张卡片内），卡片没就退到父节点 */
+      let slot = host.nextElementSibling;
+      const isSlot = slot && slot.classList && slot.classList.contains('acc-slot')
+        && slot.dataset.accFor === k;
+      if (!isSlot) {
+        /* 先把这一项可能残留的旧 slot 清掉（防止重建时堆叠） */
+        const old = host.parentNode && host.parentNode.querySelector(`.acc-slot[data-acc-for="${k}"]`);
+        if (old) old.remove();
+        slot = document.createElement('div');
+        slot.className = 'acc-slot';
+        slot.dataset.accFor = k;
+        host.parentNode.insertBefore(slot, host.nextSibling);
+      }
+      const open = _accOpen === k;
+      slot.hidden = !open;
+      if (!open) { slot.innerHTML = ''; return; }
+      slot.innerHTML = accordionHtml(k);
+      accBindDemo(k, slot);
+    });
+  }
+
+  /** 预览内部的交互（重播动效 / 偏移标尺重画） */
+  function accBindDemo(k, slot) {
+    if (k === 'animSpeed') {
+      const btn = $('#accAnimPlay', slot);
+      if (btn) {
+        btn.addEventListener('click', () => {
+          const row = $('.acc-anim-row', slot);
+          if (!row) return;
+          /* 重新触发一次 CSS 动画：摘类 → 强制回流 → 加类 */
+          row.classList.remove('play');
+          void row.offsetWidth;
+          row.classList.add('play');
+        });
+      }
+      return;
+    }
+    if (k === 'lyricOffset') {
+      const line = $('[data-acc-line]', slot);
+      const now = $('[data-acc-now]', slot);
+      if (!line || !now) return;
+      /*
+       * 偏移可视化的坐标映射：范围是 -2..+2 秒，映射到容器宽度的 10%~90%。
+       * 白线（歌词时间轴）居中不动，蓝线（播放进度）按偏移左右移动 ——
+       * 这比「两条线一起动」更容易理解：偏移说的是"歌词相对音频早/晚多少"。
+       */
+      const off = Math.max(-2, Math.min(2, Number(S().lyricOffset) || 0));
+      const p = 50 + (off / 2) * 40;
+      now.style.left = p + '%';
+    }
+  }
+
+  /** 绑定：滑块所在行点一下 = 展开预览；点其它地方 = 收起 */
+  function bindAccordion() {
+    /* 行级点击：点这一行的 tx 区域展开（滑块本身仍由原逻辑处理） */
+    ACCORDION_KEYS.forEach((k) => {
+      const row = $(`[data-set="${k}"]`);
+      const host = row && row.closest('.set-row');
+      if (!host || host._accBound) return;
+      host._accBound = true;
+      host.addEventListener('click', (e) => {
+        /* 点在滑块上：不切换展开状态（用户是在调值，展开由下面兜住） */
+        if (e.target.closest('input[type="range"]')) return;
+        accToggle(k);
+      });
+    });
+    /*
+     * 全局「点别处收起」。
+     * 用 pointerdown 而不是 click：click 要等抬手，用户已经在别处操作了
+     * 预览还挂着；pointerdown 一按下就收起，观感上"跟着手指走"。
+     * 判定在捕获阶段做，这样即使目标元素调了 stopPropagation 也能收到。
+     */
+    document.addEventListener('pointerdown', (e) => {
+      if (!_accOpen) return;
+      const t = e.target;
+      if (!t || !t.closest) return;
+      if (t.closest('.acc-slot')) return;                       // 点在预览里
+      const row = $(`[data-set="${_accOpen}"]`);
+      const host = row && row.closest('.set-row');
+      if (host && host.contains(t)) return;                     // 点在它自己的行上
+      accClose();
+    }, true);
+  }
+
   function onSettingChange(k, v, settled) {
     /*
      * E-06（审查报告，1.3.4）：记录「用户明确动过 sbFill 这个开关」。

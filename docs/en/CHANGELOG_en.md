@@ -8,6 +8,19 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.5.0 — Twenty-fourth Version
+
+- Comments can now **show replies**: tap "View N replies" to expand the thread in place, with paging
+- Comments can now **reply to a specific comment**: the bottom input switches into reply mode and the reply is attached to that thread
+- The song-detail summary area now uses a **skeleton screen**: a visible placeholder while loading instead of a blank block
+- Lyrics **clear up as soon as you scroll**: touching the lyric area removes the blur, and it fades back about 0.9 s after you let go
+- Adjusting "glass strength / animation speed / list density / lyric font size / lyric offset" in Settings now expands an **accordion preview** below it, which closes when you tap elsewhere
+- **The equalizer now works on online songs**: it probes the real response headers to see whether the audio source allows cross-origin reads, wires it into WebAudio when it does, and falls back to a direct connection when it does not
+- Fixed a **template-string lexer bug** in `scripts/strip-comments.js`: a template nested inside a template ended the string early, so every later comment silently survived stripping (which surfaced as a false failure in an unrelated test)
+- Added 21 regression tests (460 total), one of them specifically for that lexer bug
+
+---
+
 ## 1.4.6 — Twenty-third Version
 
 - Fixed a desktop layout bug that **only shows up through specific entry points**: after the window is dragged narrower the rail does not collapse and the heading runs into the cover art (three trigger paths reproduced; the earlier check tested cold start only and wrongly concluded "cannot reproduce")
@@ -17,6 +30,201 @@ The single source of truth for the version number is `version.json` in the root 
 - Added a **network media self-check**: it only warns "check your proxy" after 6 covers have failed, once per session; a single failure stays silent (a false alarm is worse than silence)
 - Fixed 5 deb packaging metadata defects: empty `Categories`, the invalid `256x256@2` icon directory, `Description (none)`, missing `Homepage`/`Section`, and no `postinst`
 - Added 17 regression tests (439 total), 3 of them **real-browser geometry tests** — closing the "zero coverage of the desktop UI layer" hole
+
+---
+
+## 1.5.0 details (technical record)
+
+> **Three of this release's six requirements overturned conclusions written into the repository**,
+> so the focus here is not "what was built" but "**how it was proven to hold now**" — otherwise the
+> next round will change it back to match the old comments.
+
+### 1. The equalizer now works on online songs (overturning an old constraint)
+
+`player.js` used to say:
+
+> Online streams go through elA directly (the audio CDN sends no CORS headers, so wiring it into the
+> graph is judged tainted and goes silent), so adjusting the EQ while an online song plays is
+> inaudible — this is not a bug, it is a platform limit.
+
+That was true when written, but the code treated it as a **permanent constraint**. Measured on
+2026-12-06:
+
+| Sample | CDN host | `Access-Control-Allow-Origin` |
+|---|---|---|
+| id=33894312 | m10.music.126.net | `*` |
+| id=1330348068 | m801.music.126.net | `*` |
+| id=569213220 | m801.music.126.net | `*` |
+| 30-song bulk | 6 different CDN nodes | **30/30 all `*`** |
+
+Requests with `Range: bytes=0-1023` return `206 Partial Content` and still carry `ACAO: *`. Wired
+into `createMediaElementSource` with `crossOrigin='anonymous'` in real Chrome the result was
+`RMS=0.1147 / peak=0.338 / duration=267.25s / readyState=4 / ctxState=running` — **it makes sound and
+there is real signal in the graph**.
+
+**But the criterion must not become "NetEase is fine".** If the upstream ever stops sending ACAO,
+the whole song goes silent: not an error, just a moving progress bar with no sound. So it is a
+**probe plus rollback**:
+
+```
+_probeCors(src)     one Range: bytes=0-1 request, only looks for the ACAO header
+                    -> the result is cached per CDN host
+tryOnlineGraph()    probe passes -> _upgradeElAForGraph() (reload with CORS enabled)
+                    -> failure
+_rollbackElA()      drop crossOrigin, reload, restore the playback position
+                    (better no effect than no sound)
+```
+
+Three places that must be right, each of which alone produces "the song plays but there is no sound":
+
+1. **`crossOrigin` is only read when loading starts.** Adding it after `src` is set does not
+   renegotiate, so `createMediaElementSource` gets a tainted, silent output. In `load()`,
+   `_applyOnlineCrossOrigin()` must run **before** `el.src = track.src`.
+2. **Once `createMediaElementSource` succeeds the element's output is taken over**; without a
+   destination it is permanently silent. So build the graph by connecting the chain to the
+   destination first, then take over the input, and on failure connect the already-taken-over node
+   straight to the destination to keep sound alive.
+3. **Switching tracks must clear the probe result.** The result belongs to the previous song;
+   without clearing, the new song reports "equalizer active" while the user hears no change.
+
+The panel copy was also changed from "definitely does not work on online streams" to speaking from
+the actual probe result — otherwise the user hears an effect while the UI says there is none, which
+is worse than saying nothing.
+
+### 2. Viewing replies / replying to comments (the endpoint was found by probing)
+
+Each top-level comment carries `showFloorComment.replyCount` but **not the reply bodies**
+(`showFloorComment.comments` is always `null`), so replies need a second request. The path is
+unusual — tried one by one, only the first works:
+
+| Upstream path | Result |
+|---|---|
+| `resource/comment/floor/get` | **code 200, "success", 12 items** |
+| `v1/resource/comment/floor/get` | 404 |
+| `v1/resource/comments/<tid>/comments` | 404 |
+| `v1/resource/comments/hug/list` | 404 |
+| `v1/resource/comment/floor` | 404 |
+| `v1/comment/floor` | 404 |
+
+**Note the missing `v1/` prefix** — every other command has one. This is deliberate and documented,
+because the consistency checker compares "command name -> upstream path" across three platforms and
+this is the kind of thing a later contributor would "unify" into a tidier-looking path that 404s.
+
+The response has `data.comments` for the replies, `data.hasMore` (a boolean, more reliable than the
+estimated total on the main endpoint) and `data.time` as the next-page cursor.
+
+Replying goes through `v1/resource/comments/reply` (logged out returns 301, proving the path
+exists). It **must not degrade into `comment_add`** — that posts a new top-level comment instead of
+attaching to the thread.
+
+Two front-end guards that are easy to miss:
+
+- After the replies arrive, re-check "is this still the same song, is this node still attached" —
+  the same class of error as L-17 on main comments (a stale request polluting a new panel).
+- The reply target must be **reset when the panel opens**. Otherwise a reply target from the
+  previous song survives a track change and the reply lands in the wrong thread — another case of
+  cross-song pollution.
+
+### 3. Song detail skeleton screen
+
+Previously `<div class="td-sec" hidden>`: a **blank area** between opening the panel and the response
+arriving. That was deliberate back in 1.4.1 (to avoid a flash of skeleton) but the album and artist
+requests each take hundreds of milliseconds, and blank looks far worse than a brief flash — users
+assume the panel is simply empty.
+
+Now it is a visible skeleton (`data-sk` marker plus three `.sk-line` shimmer bars). The key
+invariant: **`data-sk` must be removed when real content is written.** Otherwise "still loading"
+stays true forever, and any style gating on it would permanently cover the body text.
+
+### 4. Lyrics clear up on scroll
+
+Lyric blur is designed for singing along: the current line is sharp and distant ones blur, pulling
+the eye to the current line. But when the user is **actively browsing** it becomes an obstacle — the
+line they want may sit in the blurred zone.
+
+While scrolling, `.lyr-focus` is added to the container and a single `filter:none !important` clears
+every line; it is removed **900 ms** after release. Why the delay: removing it immediately means the
+line the user just scrolled to goes blurry the moment they lift their finger — exactly what they were
+avoiding. 900 ms is deliberately offset from the 1000 ms "restore auto-follow" timer so the two do
+not race.
+
+A class rather than per-line `data-lbd` edits: per-line editing means writing dozens of attributes
+and restoring them all afterwards, and any single failure leaves a dirty "half sharp, half blurred"
+state; a class toggles once and wins on specificity naturally.
+
+### 5. Settings accordion preview
+
+Covers glass strength / animation speed / list density / lyric font size / lyric offset. All five
+affect the real interface, which the user cannot see from the settings page — so a sample must be
+built in place.
+
+Three constraints:
+
+- Only one opens at a time. Five open at once would hang five previews off the settings page and
+  jump the scroll position, and "tap elsewhere to close" becomes ambiguous with several open.
+- Preview elements must **not** carry `data-set`, or the settings binding treats them as real
+  controls and editing the preview changes the setting.
+- The preview always reads `S()` and **never keeps its own state**. A local copy inevitably drifts
+  and the user sees "the preview looks like this, reality does not".
+
+"Tap elsewhere to close" uses `pointerdown` in the capture phase: `click` waits for release (the
+user is already operating elsewhere while the preview still hangs), and the capture phase
+sidesteps `stopPropagation` on the target.
+
+### 6. Fixing the template-string lexer bug in `strip-comments.js` (a bug in the tooling itself)
+
+This was not one of the requirements; it was **caught by the tests while building them**.
+
+After the "show replies" button was added, the `undeclared-calls` test suddenly reported
+"`renderNPOpt` has appeared again in app.js" — about 500 lines away from anything changed this
+round.
+
+The root cause is in the template-string lexer of `scripts/strip-comments.js`:
+
+```js
+// old implementation: a depth counter only
+if (ch === '$' && next === '{') depth++;
+else if (ch === '}' && depth > 0) depth--;
+else if (ch === '`' && depth === 0) break;   // <-- wrong
+```
+
+With a template **nested inside a template**:
+
+```
+`...${cond ? `<button>${x}</button>` : ''}...`
+```
+
+The inner `${x}` raises depth to 2 and `}` brings it back to 1; the inner **closing** backtick
+appears at depth 1 (correctly not treated as an end); but the following `}` drops depth to 0, so
+everything before the outer backtick is treated as still inside the string — whenever the inner
+template contains fewer literal `}` than the `${` it opened, the count reaches zero early and the
+inner closing backtick is mistaken for the outer end, truncating the string there.
+
+Consequence: **every later comment stops being stripped**, silently. Measured, the leftover comment
+blocks went from 0 to 372 and the strip ratio fell from 39% to 29%.
+
+The fix maintains a **mode stack** (`tpl` / `expr`); a backtick only closes the current level when
+the top of the stack is `tpl`. After the fix the ratio returned to 39% (proving a large block really
+had been surviving) and `undeclared-calls` went green again.
+
+Worth listing separately because it shows that **a bug in a test tool can masquerade as a bug in the
+code under test**, and it appears far from its real cause.
+
+---
+
+**JS tests 439 -> 460** (+21, all in the new `tests/release-1.5.0.test.js`), Rust unit tests stay at
+38. Three were mutation-checked:
+
+| Mutation | Expected | Actual |
+|---|---|---|
+| Probe hard-coded to `done(true)` (always passes) | red | stayed green at first -> red only after strengthening |
+| Move the `crossOrigin` call to after `src` is set | red | 3 red |
+| Delete `filter:none` from `.lyr-focus` | red | 3 red |
+
+The first is the most valuable finding of the round: the original assertion only checked "is the
+ACAO header read", while the mutant **still reads it and merely does not use the result**, so the
+test stayed green. Only after strengthening it to "the argument to `done()` must come from that
+header" does it catch the mutation.
 
 ---
 

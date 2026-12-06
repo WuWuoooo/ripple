@@ -953,5 +953,49 @@
       "Online content is copyrighted by NetEase Cloud Music and its rights holders.",
     "图标与示例音频为本项目原创，仅用于演示。":
       "Icons and sample audio are original to this project and used for demonstration only.",
+
+    /* ===== 评论回复（1.5.0）===== */
+    "查看 {n} 条回复": "View {n} replies",
+    "回复": "Reply",
+    "回复读取失败": "Failed to load replies",
+    "暂无可见回复": "No visible replies",
+    "查看更多回复": "View more replies",
+    "收起回复": "Collapse replies",
+    "回复 @{u}…": "Reply to @{u}…",
+    "回复已发布": "Reply posted",
+    "回复失败": "Failed to reply",
+    "取消回复": "Cancel reply",
+    "回复不能为空": "Reply cannot be empty",
+    "回复最多 140 字": "Reply must be 140 characters or fewer",
+    "需要登录后才能回复": "Log in to reply",
+    "回复 @": "Reply to @",
+    "回复 @{u}": "Reply to @{u}",
+
+    /* ===== 设置项预览（1.5.0）===== */
+    "拖动滑块看这张卡片的通透度变化":
+      "Drag the slider to see how translucent this card becomes",
+    "重播动效": "Replay animation",
+    "所有界面动效的时长都按这个倍数缩放":
+      "Every interface animation is scaled by this factor",
+    "玻璃卡片": "Glass card",
+    "当前：紧凑": "Current: compact",
+    "当前：标准": "Current: standard",
+    "当这句是正在唱的一句": "This line is the one currently playing",
+    "下一句会比它小一号": "The next line is one size smaller",
+    "再下一句更小": "The line after that is smaller still",
+    "{n} px · 播放页三行歌词就是这么大":
+      "{n} px · this is how large the three lyric lines on the player page are",
+    "白线 = 歌词时间轴，蓝线 = 播放进度；偏移 {(x)} 会整体前后挪":
+      "White line = lyric timeline, blue line = playback position; an offset of {(x)} shifts it back or forth",
+
+    /* ===== 均衡器对在线流生效（1.5.0）===== */
+    "均衡器已生效（走 WebAudio 滤波链）":
+      "Equalizer active (through the WebAudio filter chain)",
+    "这首歌的音频源还不支持读取，均衡器暂时对它不生效。<br>换一首、或换成「从手机导入」的本地歌曲即可听到效果。":
+      "This song's audio source does not allow reading yet, so the equalizer has no effect on it.<br>Try another song, or a local track imported from your phone.",
+    "按实测响度拉平（本地/同源，以及支持跨域读取的在线音源）":
+      "Levels by measured loudness (local/same-origin, and online sources that allow cross-origin reads)",
+    "正在确认这首歌的音频源能否读取…":
+      "Checking whether this song's audio source can be read…",
   });
 })(window);

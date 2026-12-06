@@ -877,6 +877,16 @@
       <button type="button" class="x" id="cmtClose" aria-label="收起评论">收起</button>
     </div>
     <div class="cmt-body" id="cmtBody"></div>
+    <!--
+      1.5.0：回复目标的提示条。
+      点某条评论的「回复」后出现，写清「回复给谁」并给一个取消入口 ——
+      没有它的话，用户点了回复就再也不知道自己现在是在回复还是在发主评论，
+      只能靠输入框的占位符文字猜（而那串文字会被 i18n 重写）。
+    -->
+    <div class="cmt-replybar" id="cmtReplyBar" hidden>
+      <span class="cmt-replybar-tx">回复 <b id="cmtReplyUser"></b></span>
+      <button type="button" class="cmt-replybar-x" id="cmtReplyCancel" aria-label="取消回复">取消</button>
+    </div>
     <!-- 第 16 条：评论列表下方的发布框 -->
     <div class="cmt-send">
       <input id="cmtInput" class="cmt-in" type="text" maxlength="140"

@@ -760,6 +760,78 @@ final class NeteaseClient {
                 o.put("beforeTime", p.optString("before", "0"));
                 return post("v1/resource/comments/R_SO_4_" + id, o.toString());
             }
+            /*
+             * 1.5.0：一条评论的回复列表（楼层）。
+             *
+             * ⚠️ 上游 path 是 `resource/comment/floor/get` —— **不带 v1/**。
+             * 本机实测其余 6 种写法（v1/resource/comment/floor/get、
+             * v1/resource/comments/<tid>/comments、hug/list 等）全部 404，
+             * 只有这一条回 code 200。三端必须写成一样，别「统一」掉。
+             */
+            case "comment_floor": {
+                String tid = p.optString("threadId").trim();
+                String pcid = p.optString("parentCommentId").trim();
+                String tval = p.optString("time", "-1").trim();
+                if (!tid.matches("^R_SO_4_\\d+$")) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("评论楼层参数不合法", "Invalid comment thread"));
+                    return bad.toString();
+                }
+                if (!pcid.matches("^\\d+$")) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("评论 id 必须是数字", "Comment id must be numeric"));
+                    return bad.toString();
+                }
+                if (!tval.matches("^-?\\d+$")) tval = "-1";
+                JSONObject o = new JSONObject();
+                o.put("threadId", tid);
+                o.put("parentCommentId", pcid);
+                o.put("limit", String.valueOf(p.optInt("limit", 20)));
+                o.put("time", tval);
+                /* 注意：没有 v1/ 前缀 —— 与 server.js / netease.rs 逐字一致 */
+                return post("resource/comment/floor/get", o.toString());
+            }
+            /*
+             * 1.5.0：回复某一条评论。
+             * 与 comment_add 的区别只多一个 commentId —— 但调用 add 只会
+             * 在歌曲下面新发一条主评论，不会挂到指定楼层，所以必须走 reply。
+             */
+            case "comment_reply": {
+                String tid = p.optString("threadId").trim();
+                String cid = p.optString("commentId").trim();
+                String text = p.optString("content").trim();
+                if (!tid.matches("^R_SO_4_\\d+$")) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("评论楼层参数不合法", "Invalid comment thread"));
+                    return bad.toString();
+                }
+                if (!cid.matches("^\\d+$")) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("评论 id 必须是数字", "Comment id must be numeric"));
+                    return bad.toString();
+                }
+                if (text.length() == 0) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("回复不能为空", "Reply must not be empty"));
+                    return bad.toString();
+                }
+                if (text.length() > 140) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("回复最多 140 字", "Reply at most 140 characters"));
+                    return bad.toString();
+                }
+                JSONObject o = new JSONObject();
+                o.put("threadId", tid);
+                o.put("commentId", cid);
+                o.put("content", text);
+                return post("v1/resource/comments/reply", o.toString());
+            }
             // 私人 FM（未登录可用的无限电台兜底）
             case "personal_fm": return post("v1/radio/get", "{}");
             /*

@@ -112,6 +112,8 @@
     lyric: 18000,
     hot_search: 15000,
     comment_add: 15000,   // 写操作：失败要尽快反馈，别让「正在发表…」一直转
+    comment_reply: 15000, // 同上；回复也是写操作
+    comment_floor: 20000, // 楼层列表：一页最多 20 条，但带用户资料，比主评论接口重一点
   };
   const DEFAULT_TIMEOUT = 22000;
   function timeoutOf(cmd) {
@@ -848,12 +850,127 @@
         content: c.content || '',
         liked: c.likedCount || 0,
         time: c.time || 0,
+        /*
+         * 1.5.0：`replyCount` 是「查看回复」按钮的**唯一依据**。
+         *
+         * 它藏在 `showFloorComment.replyCount` 里（实测；顶层的 c.replyCount
+         * 并不存在 —— 一开始按后者取，导致按钮永远不出现）。
+         * 同时把 `showReplyCount` 一起带出来：上游明确给了 false 时
+         * 表示「这条没有可显示的回复」，即使 replyCount 看起来非零也不该给按钮。
+         */
+        replyCount: (c.showFloorComment && Number(c.showFloorComment.replyCount)) || 0,
+        showReply: !!(c.showFloorComment && c.showFloorComment.showReplyCount),
       });
       return {
         total: r.total || 0,
         hot: (r.hotComments || []).map(map),
         list: (r.comments || []).map(map),
       };
+    },
+
+    /**
+     * 1.5.0：一条评论的**回复列表**（楼层）。
+     *
+     * ## 为什么需要单独一个接口
+     *
+     * 主评论接口（`v1/resource/comments/R_SO_4_<id>`）返回的每条评论里带
+     * `showFloorComment.replyCount`，但**不带回复内容**（实测
+     * `showFloorComment.comments` 恒为 null）。所以「查看回复」必须另打一次。
+     *
+     * ## 接口是实测撞出来的，别「统一」成别的形状
+     *
+     * 本机 2026-12-06 逐个试过下面这些，只有第一个能用：
+     *
+     *   resource/comment/floor/get            → code 200，msg「获取成功」，12 条 ✓
+     *   v1/resource/comment/floor/get         → code 404「接口未找到！」
+     *   v1/resource/comments/<tid>/comments   → 404
+     *   v1/resource/comments/hug/list         → 404
+     *   v1/resource/comment/floor             → 404
+     *   v1/comment/floor                      → 404
+     *
+     * ⚠️ 注意它**不带 `v1/` 前缀** —— 其余 20 多条命令全都带，
+     * 唯独这条（以及 comment_add 的写路径）是 `resource/...`。
+     * 一致性检查器里按「命令名 → 上游 path」比对，三端必须写成一样，
+     * 所以这个差异是有意保留的，不是笔误。
+     *
+     * ## 参数
+     *
+     *   threadId         R_SO_4_<songId>
+     *   parentCommentId  主评论的 commentId
+     *   time             分页游标，首屏传 '-1'；再用上一页最后一条的 time
+     *   limit            每页条数
+     *
+     * 返回里的 `hasMore` 是布尔，比主评论接口的 total 更好用（没有估算值问题）。
+     */
+    async commentReplies(songId, parentCommentId, limit = 20, time = '-1') {
+      const r = await this.call('comment_floor', {
+        threadId: 'R_SO_4_' + String(songId),
+        parentCommentId: String(parentCommentId),
+        limit: String(limit),
+        time: String(time == null ? '-1' : time),
+      });
+      const map = (c) => ({
+        id: c.commentId,
+        user: (c.user && c.user.nickname) || '匿名',
+        avatar: cover((c.user && c.user.avatarUrl) || '', 80),
+        content: c.content || '',
+        liked: c.likedCount || 0,
+        time: c.time || 0,
+        /* 回复给谁 —— 楼层里的每条都带，界面上要显示「回复 @某人」 */
+        replyTo: (c.beRepliedUser && c.beRepliedUser.nickname)
+          || (c.beReplied && c.beReplied[0] && c.beReplied[0].user && c.beReplied[0].user.nickname)
+          || '',
+      });
+      const d = r.data || r;
+      const list = (d.comments || []).map(map);
+      return {
+        list: list,
+        hasMore: !!d.hasMore,
+        total: d.totalCount || list.length,
+        /* 下一页游标：最后一条的时间戳（没有就用 0，表示到底） */
+        time: list.length ? String(list[list.length - 1].time || 0) : '0',
+        /* 主评论本身也一起返回了，界面可以用它做楼层标题 */
+        owner: d.ownerComment ? map(d.ownerComment) : null,
+        best: (d.bestComments || []).map(map),
+      };
+    },
+
+    /**
+     * 1.5.0：回复某一条评论。
+     *
+     * 接口实测：`v1/resource/comments/reply`（未登录回 301，说明路径存在且要登录）。
+     * 与 comment_add 的区别只多一个 commentId —— 但**不能**省掉它去调 add：
+     * add 是「给这首歌发一条新评论」，reply 才会挂到指定楼层下面。
+     *
+     * 参数与 add 同源：threadId / commentId / content。
+     */
+    async replyComment(songId, commentId, content) {
+      const text = String(content || '').trim();
+      if (!text) throw new Error('回复不能为空');
+      if (text.length > 140) throw new Error('回复最多 140 字');
+      let r;
+      try {
+        r = await this.call('comment_reply', {
+          threadId: 'R_SO_4_' + String(songId),
+          commentId: String(commentId),
+          content: text,
+        }, { noDedupe: true });
+      } catch (e) {
+        /* 与 addComment 同一套：未登录时上游回 301/250 */
+        if (e && (e.needLogin || /301|250|401/.test(String(e.message)))) {
+          const err = new Error('需要登录后才能回复');
+          err.needLogin = true;
+          throw err;
+        }
+        throw e;
+      }
+      const code = r && (r.code == null ? 200 : Number(r.code));
+      if (code !== 200) {
+        const e = new Error((r && r.message) || (code === 301 || code === 250 ? '需要登录后才能回复' : '回复失败'));
+        if (code === 301 || code === 250 || code === 401) e.needLogin = true;
+        throw e;
+      }
+      return r;
     },
 
     /**

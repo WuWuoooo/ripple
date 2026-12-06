@@ -918,6 +918,82 @@ impl Client {
                 )
             }
 
+            /*
+             * 1.5.0：一条评论的回复列表（楼层）。
+             *
+             * ⚠️ 上游 path 是 `resource/comment/floor/get` —— **不带 v1/**。
+             * 本机实测其余 6 种写法全部 404（详见 app/js/netease.js 的
+             * commentReplies 注释）。三端必须写成一样，别「统一」掉。
+             */
+            "comment_floor" => {
+                let tid = s("threadId");
+                let pcid = s("parentCommentId");
+                // threadId 形如 R_SO_4_<digits>
+                let ok_tid = tid.starts_with("R_SO_4_")
+                    && tid.len() > 7
+                    && tid[7..].bytes().all(|b| b.is_ascii_digit());
+                if !ok_tid {
+                    return Err(i18n::t("comment_floor: threadId 不合法",
+                            "comment_floor: invalid threadId").into());
+                }
+                if pcid.is_empty() || !pcid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(i18n::t("comment_floor: parentCommentId 必须是数字",
+                            "comment_floor: parentCommentId must be numeric").into());
+                }
+                let tval = {
+                    let v = s("time");
+                    let v = if v.is_empty() { "-1".to_string() } else { v };
+                    // 允许负号 + 数字（网易云的游标是 -1 或时间戳）
+                    let body = v.strip_prefix('-').unwrap_or(&v);
+                    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_digit()) {
+                        "-1".to_string()
+                    } else {
+                        v
+                    }
+                };
+                self.post(
+                    "resource/comment/floor/get",
+                    serde_json::json!({
+                        "threadId": tid,
+                        "parentCommentId": pcid,
+                        "limit": i("limit", 20).to_string(),
+                        "time": tval,
+                    }),
+                )
+            }
+
+            /* 1.5.0：回复某一条评论。与 comment_add 只差一个 commentId。 */
+            "comment_reply" => {
+                let tid = s("threadId");
+                let ok_tid = tid.starts_with("R_SO_4_")
+                    && tid.len() > 7
+                    && tid[7..].bytes().all(|b| b.is_ascii_digit());
+                if !ok_tid {
+                    return Err(i18n::t("comment_reply: threadId 不合法",
+                            "comment_reply: invalid threadId").into());
+                }
+                let cid = s("commentId");
+                if cid.is_empty() || !cid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(i18n::t("comment_reply: commentId 必须是数字",
+                            "comment_reply: commentId must be numeric").into());
+                }
+                let txt = s("content").trim().to_string();
+                if txt.is_empty() {
+                    return Err(i18n::t("comment_reply: 内容不能为空",
+                            "comment_reply: content must not be empty").into());
+                }
+                if txt.chars().count() > 140 {
+                    return Err(i18n::t("comment_reply: 最多 140 字",
+                            "comment_reply: at most 140 characters").into());
+                }
+                self.post(
+                    "v1/resource/comments/reply",
+                    serde_json::json!({
+                        "threadId": tid, "commentId": cid, "content": txt,
+                    }),
+                )
+            }
+
             "personal_fm" => self.post("v1/radio/get", Value::Object(Default::default())),
 
             /*

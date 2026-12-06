@@ -1097,6 +1097,38 @@ async function ncmCall(cmd, p = {}) {
         threadId: 'R_SO_4_' + cid2, content: txt,
       });
     }
+    /*
+     * 1.5.0：一条评论的回复列表（楼层）。
+     *
+     * ⚠️ 上游 path 是 `resource/comment/floor/get` —— **不带 v1/**。
+     * 这条与其余命令不同，是实测撞出来的（其余 6 种写法全是 404，
+     * 详见 app/js/netease.js 的 commentReplies 注释）。三端必须一致。
+     */
+    case 'comment_floor': {
+      const tid = String(p.threadId == null ? '' : p.threadId);
+      const pcid = String(p.parentCommentId == null ? '' : p.parentCommentId);
+      if (!/^R_SO_4_\d+$/.test(tid)) throw badRequest('comment_floor: threadId 不合法');
+      if (!/^\d+$/.test(pcid)) throw badRequest('comment_floor: parentCommentId 必须是数字');
+      const t = String(p.time == null ? '-1' : p.time);
+      if (!/^-?\d+$/.test(t)) throw badRequest('comment_floor: time 必须是整数');
+      return ncmPost('resource/comment/floor/get', {
+        threadId: tid, parentCommentId: pcid,
+        limit: String(p.limit || 20), time: t,
+      });
+    }
+    /* 1.5.0：回复某一条评论。与 comment_add 只差一个 commentId。 */
+    case 'comment_reply': {
+      const tid2 = String(p.threadId == null ? '' : p.threadId);
+      if (!/^R_SO_4_\d+$/.test(tid2)) throw badRequest('comment_reply: threadId 不合法');
+      const rcid = String(p.commentId == null ? '' : p.commentId);
+      if (!/^\d+$/.test(rcid)) throw badRequest('comment_reply: commentId 必须是数字');
+      const rtxt = String(p.content == null ? '' : p.content).trim();
+      if (!rtxt) throw badRequest('comment_reply: 内容不能为空');
+      if (rtxt.length > 140) throw badRequest('comment_reply: 最多 140 字');
+      return ncmPost('v1/resource/comments/reply', {
+        threadId: tid2, commentId: rcid, content: rtxt,
+      });
+    }
     case 'comments': {
       /*
        * id 要拼进上游 URL 路径，只允许纯数字。
