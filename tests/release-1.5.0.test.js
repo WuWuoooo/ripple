@@ -1595,3 +1595,53 @@ test('手风琴收起不能卡：用 contain 隔离布局 + 过渡期才开 will
       fnName + ' 里要摘 acc-busy（否则合成层常驻）');
   }
 });
+
+test('L-1 跨端一致：comment_floor 的 time 非法值三端都必须兜底成 -1', () => {
+  /*
+   * 审查 L-1 说的是「三端处理不一」（server 400，Android/Rust 静默回落）。
+   * 我把 server 改成兜底 -1 之后，必须**同时**钉住三端，否则下一个人只改
+   * 其中两端，口径又会分叉 —— 而这类分叉的后果是「网页能翻页、手机不能」，
+   * 极难从现象追到原因。
+   *
+   * 源码级判据（三端各自的特征写法）：
+   *   server.js   —— `const t = /^-?\d+$/.test(rawT) ? rawT : '-1';`
+   *   Java        —— `if (!tval.matches("^-?\\d+$")) tval = "-1";`
+   *   Rust        —— 非法就 `"-1".to_string()`
+   */
+  const srv = read('server.js');
+  const jf = read('android', 'app', 'src', 'main', 'java', 'com', 'ripple', 'app', 'NeteaseClient.java');
+  const rs = read('desktop', 'src-tauri', 'src', 'netease.rs');
+
+  /* server：非法 time 兜底成 -1（而不是 throw） */
+  const floorAt = srv.indexOf('function validateCommentFloor');
+  assert.ok(floorAt > 0, '找不到 validateCommentFloor');
+  const floorEnd = srv.indexOf('function validateCommentReply', floorAt);
+  const floorSeg = srv.slice(floorAt, floorEnd > 0 ? floorEnd : floorAt + 2000);
+  assert.match(floorSeg, /:\s*'-1'/,
+    'server 的 time 非法值必须兜底成 -1（不能 throw badRequest）—— 审查 L-1 的统一口径');
+  assert.ok(!/throw badRequest\([^)]*time/.test(floorSeg),
+    'server 又对非法 time 抛 400 了 —— 与 Android/Rust 的兜底行为不一致');
+
+  /*
+   * Java：非法就赋 -1。
+   * 这里**不用正则**，用纯字符串包含 —— 这段 Java 源码里有 `\d`、`$`、`(`
+   * 等一堆正则元字符，写成 JS 正则需要四层转义，实测写错两次（一次少一层
+   * 反斜杠就永远匹配不上，而失败信息只写「必须回落 -1」，看不出是判据坏了）。
+   * 字符串包含的判据更钝，但错的概率低得多。
+   */
+  /*
+   * 用具名判据而不是整串源码匹配。
+   * 这段 Java 是 `tval.matches("^-?\\d+$")` —— 源码里有反斜杠，
+   * 写成 JS 字符串要再转义一层，实测写成 `includes('...\\d...')`
+   * 会因为「文件里是两个反斜杠、JS 字符串里是一个」而永远匹配不上，
+   * 失败信息还只写「找不到校验」，看起来像产品代码坏了。
+   * 现在拆成三个不含反斜杠的锚点，够判断「还是那个写法」了。
+   */
+  assert.ok(jf.includes('tval.matches('), 'Java 里找不到 time 的数字校验（源码变了？）');
+  assert.ok(jf.includes('tval = "-1";'), 'Java 的 time 非法值必须回落 -1');
+  assert.ok(jf.includes('d+$'), 'Java 的 time 正则应当仍是「数字（可带负号）」');
+
+  /* Rust：非法就 "-1" */
+  assert.match(rs, /"\s*-1\s*"\.to_string\(\)/,
+    'Rust 的 time 非法值必须回落 -1');
+});
