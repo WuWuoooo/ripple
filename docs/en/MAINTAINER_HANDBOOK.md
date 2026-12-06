@@ -487,7 +487,7 @@ versions try to `import` a directory.
 | `lyric-collapse.test.js` | 10 | Collapsed lyric animation is strictly reversible with the expanded state (1.3.8) |
 | `lyric-karaoke-align.test.js` | 3 | Karaoke alignment + cover-size jitter (1.3.8, needs Chrome) |
 | `manifest-consistency.test.js` | 9 | Regressions of the manifest checker itself (including meta-tests) |
-| `release-notes.test.js` | 14 | The Release body generator's 4 hard-failure branches + meta-tests |
+| `release-notes.test.js` | 16 | The Release body generator's 4 hard-failure branches + meta-tests + summary/detail block ordering guard (1.5.0) |
 | `recognize.test.js` | 30 | Identification: capture, fingerprint, fallback chain, parameter validation |
 | `release-1.4.1.test.js` | 19 | 1.4.1 song details / comment pagination / Tauri alignment |
 | `statusbar-lyric.test.js` | 16 | Status-bar lyric display state machine (see §8.9) |
@@ -495,9 +495,9 @@ versions try to `import` a directory.
 | `strip-comments.test.js` | 27 | The comment stripper's three guards + mutation meta-tests (1.4.3) |
 | `bg-idle.test.js` | 20 | Background idle savings + the three refuted judgements (1.4.4) |
 | `css-bg-idle.test.js` | 7 | bg-idle coverage vs. what the CSS actually does (1.4.5, guards the list) |
-| `i18n-skip-sel.test.js` | 6 | i18n pruning list, both the missing and the over-pruned direction (1.4.5) |
+| `i18n-skip-sel.test.js` | 8 | i18n pruning list, both the missing and the over-pruned direction (1.4.5) |
 | `release-1.4.6.test.js` | 14 | Rail following / hero yielding / cover fallback / probe threshold / deb metadata (1.4.6) |
-| `release-1.5.0.test.js` | 21 | Comment threads/replies, detail skeleton, clear-on-scroll lyrics, settings preview, online equalizer, lexer nested templates (1.5.0) |
+| `release-1.5.0.test.js` | 53 | Comment threads/replies, detail skeleton, clear-on-scroll lyrics, settings preview, online equalizer, lexer nested templates (1.5.0) |
 | **`desktop-ui-700.test.js`** | **3** | **Real browser measures the hero heading vs. cover geometry** (1.4.6, needs Chrome) |
 | `real-browser-token.test.js` | 3 | Whether a **real browser** can obtain a token (1.4.5) |
 | `undeclared-calls.test.js` | 3 | `app.js` must not call an undeclared function (1.4.5) |
@@ -841,7 +841,7 @@ It now fails explicitly with `kind='no-data'`.
     during the 1.4.0 retro: mechanically moving one 104-line section into its own file dropped
     `RippleApp`'s members from 24 to **0** and left the page half-dead, while all 256 tests of that
     time stayed **green** — removing the guardrails is far more dangerous than removing the code.)
-11. **No coverage measurement**: 465 + 38 tests (439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1), but no line-coverage metric; it is held up by the culture
+11. **No coverage measurement**: 480 + 38 tests (439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1), but no line-coverage metric; it is held up by the culture
     of "every fix ships with a case that would go red".
 12. **Windows desktop loopback is unverified on hardware** (1.4.0): `audio_capture.rs` explicitly returns
     `Unsupported` on Windows and the frontend's `listen()` falls back to the web-layer microphone by kind

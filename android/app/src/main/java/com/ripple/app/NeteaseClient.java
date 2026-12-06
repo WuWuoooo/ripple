@@ -820,7 +820,14 @@ final class NeteaseClient {
                     bad.put("msg", L10n.t("回复不能为空", "Reply must not be empty"));
                     return bad.toString();
                 }
-                if (text.length() > 140) {
+                /*
+                 * 审查 M-1：按**码点**计数，别用 String.length()。
+                 * length() 数的是 UTF-16 码元，一个 emoji 占 2 个 → 140 个
+                 * emoji 会算成 280 被拦下，用户实际只能发 70 个。
+                 * 同文件 comment_add（1.4.5 M-7）早已改成 codePointCount，
+                 * 这条改回 length() 属于同类回归。三端口径必须一致。
+                 */
+                if (text.codePointCount(0, text.length()) > 140) {
                     JSONObject bad = new JSONObject();
                     bad.put("code", -1);
                     bad.put("msg", L10n.t("回复最多 140 字", "Reply at most 140 characters"));

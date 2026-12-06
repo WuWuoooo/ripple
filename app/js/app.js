@@ -5621,6 +5621,14 @@
     el.disabled = true;
     const oldText = el.textContent;
     el.textContent = TT('加载中…', {});
+    /*
+     * 审查 M-3：发请求前先记住「是给哪首歌的哪个按钮」。
+     *
+     * 同功能的两条路径里，toggleCmtFloor() 有两道守卫（核对曲目 id 与节点
+     * 是否还在），这里原来一道都没有。请求在飞的时候用户切歌或收起面板，
+     * 回来的旧歌回复会被 insertBefore 塞进**新歌**的评论面板。
+     */
+    const wantId = t.id;
     let page;
     try {
       page = await Netease.commentReplies(t.neId, cid, 20, time);
@@ -5630,6 +5638,9 @@
       toast('回复读取失败', e.message, 'warn');
       return;
     }
+    /* 回来后逐项核对：还是这首歌、这个按钮、这个楼层框都还在，否则丢弃 */
+    if (!Player.track || Player.track.id !== wantId) return;
+    if (!el.isConnected || !box.isConnected) return;
     const items = page.list || [];
     const wrap = document.createElement('div');
     wrap.innerHTML = items.map(cmtFloorLine).join('');
@@ -5643,15 +5654,27 @@
     }
   }
 
-  /** 点「回复」：把目标写进输入框，并把占位符换成「回复 @某人」 */
+  /**
+   * 点「回复」：把目标写进输入框，并把占位符换成「回复 @某人」。
+   *
+   * 1.5.0 审查 H-1：昵称必须声明成「远程文本」。
+   *   被回复的用户昵称是**远程数据**，但它装在一个不在 SKIP_SEL 里的裸
+   *   `<b id="cmtReplyUser">` 中 —— 英文界面下昵称若恰好是词典短词
+   *   （「深」「下载」「匿名」…），MutationObserver 的 characterData 通路
+   *   会把它当界面文案翻掉，提示条显示「回复 @Dark」。
+   *   这是 i18n 手写名单第 5 次漏新容器的同一形状。
+   *   治本不是再往 SKIP_SEL 里加一个选择器（下一版还会漏），而是在**写入的
+   *   那一刻**就声明这块内容是远程的 —— setMaybeRemoteText 会自动挂/摘
+   *   data-i18n-skip，它的选择器已经在 SKIP_SEL 里。
+   */
   function setCmtReplyTarget(cid, user) {
     _cmtReplyTo = cid ? { cid: String(cid), user: String(user || '') } : null;
     const inp = $('#cmtInput');
     const bar = $('#cmtReplyBar');
     if (bar) {
       bar.hidden = !_cmtReplyTo;
-      const who = $('#cmtReplyUser');
-      if (who) who.textContent = _cmtReplyTo ? _cmtReplyTo.user : '';
+      setMaybeRemoteText($('#cmtReplyUser'),
+        _cmtReplyTo ? _cmtReplyTo.user : '', !!_cmtReplyTo);
     }
     if (inp) {
       inp.placeholder = _cmtReplyTo
@@ -8304,20 +8327,42 @@
   function accordionHtml(k) {
     const s = S();
     if (k === 'glassBlur') {
+      /*
+       * 玻璃强度预览 = 一块彩色底 + 压在它上面的玻璃按钮（1.5.0 第二轮实机反馈）。
+       *
+       * 演进过程（别再往回改）：
+       *   ① 第一版：整块渐变铺满 + 一张玻璃卡 + 14px 圆角。
+       *      用户说「不要铺满外圈、不要圆角」。
+       *   ② 第二版：去掉圆角、让渐变铺满整条槽位。
+       *      用户又说：不是要铺满外面，**只要玻璃按钮底下那层渐变**就行。
+       * 现在是 ③：渐变悄悄垫在按钮正下方（比按钮略大一圈，形成一圈色晕），
+       * 按钮自己不铺底色、只靠 backdrop-filter 磨砂 ——
+       * 这样「玻璃强度」调大调小时，透过按钮看到的底色模糊程度会真的变。
+       *
+       * 关键：按钮必须真的带 .glass（磨砂由 backdrop-filter 提供），
+       * 而且它**不能有实心背景**，否则磨砂被盖住，滑块就看起来是空实现。
+       */
       return `<div class="acc-demo acc-glass">
-          <div class="acc-glass-bg"></div>
-          <div class="acc-glass-card glass">玻璃卡片</div>
+          <span class="acc-glass-glow" aria-hidden="true"></span>
+          <div class="acc-glass-card">玻璃卡片</div>
           <span class="acc-hint">${esc(TT('拖动滑块看这张卡片的通透度变化', { }))}</span>
         </div>`;
     }
     if (k === 'animSpeed') {
+      /*
+       * 一个方块「弹入 → 停稳 → 弹出」，循环往复（1.5.0 第二轮实测反馈）。
+       *
+       * 第一版是「一个点脉冲两下 + 一个『重播动效』按钮」：想看速度变化
+       * 得先点重播，而重播 = 掐断正在播的、从头再来。
+       * 现在一直循环；调速时改的是**正在播的这一段**的播放速率
+       * （accBoxRate），不掐断、不重播。
+       *
+       * 这里不放「当前 x.x×」的文字：行右侧的 #animSpeedHint 已经写着，
+       * 预览只负责让人**看见**快慢。
+       */
       return `<div class="acc-demo acc-anim">
-          <div class="acc-anim-row">
-            <span class="acc-anim-dot"></span>
-            <span class="acc-anim-tx">动画速度 ${(+s.animSpeed).toFixed(1)}×</span>
-          </div>
-          <button type="button" class="acc-anim-btn" id="accAnimPlay">${esc(TT('重播动效', { }))}</button>
-          <span class="acc-hint">${esc(TT('所有界面动效的时长都按这个倍数缩放', { }))}</span>
+          <div class="acc-anim-track"><div class="acc-anim-box"></div></div>
+          <span class="acc-hint">${esc(TT('方块弹入再弹出一轮的快慢，就是所有界面动效的速度', { }))}</span>
         </div>`;
     }
     if (k === 'compactList') {
@@ -8359,7 +8404,7 @@
     _accOpen = (_accOpen === k) ? '' : k;
     /*
      * 切换时两处都要刷：
-     *   · 旧的如果被收起，得清掉它的结构（否则下次展开不会重播动画）；
+     *   · 旧的收起（accCollapse 会让它先播收拢过渡，收完再清结构）；
      *   · 新展开的那一个用 fresh=true 强制建结构。
      */
     if (was && was !== _accOpen) accRender(was, false);
@@ -8384,10 +8429,23 @@
    *   ① **拖动滑块时入场动画反复重播**。动画挂在 .acc-demo 上，重建 = 新节点
    *      = 动画从头再播一遍。用户按住滑块连续调 20 次，就闪 20 次，
    *      看起来像界面在抽搐。
-   *   ② 重建会丢掉预览内部的瞬时状态（比如「重播动效」刚触发的脉冲）。
+   *   ② 重建会丢掉预览内部的瞬时状态（比如方块动画正播到哪）。
    *
    * 现在：结构只在**首次打开**时挂一次；之后每次变值只改文字 / 类 /
    * 行内样式，不碰节点树 —— 于是动画天然只播一次。
+   *
+   * ===== 展开 / 收起本身也是一段过渡（1.5.0 第二轮实测反馈）=====
+   *
+   * 第一版用 slot.hidden 切换：display:none 没法过渡，逐帧采样槽位高度，
+   * 展开只出现过「0」和「100」两个值 —— 用户说的是「没有过渡动画」。
+   * 现在收起/展开由 .open 类驱动（高度过渡见 CSS 的 .acc-slot），
+   * 这里只负责三件事的时序：
+   *
+   *   · 展开：先建结构，再调 accExpand（中间要强制算一次样式，否则新节点
+   *     直接以终态出现、不产生过渡）；
+   *   · 收起：先摘 .open 让它收拢，**等收完再清空结构**（立刻清空 = 内容没了
+   *     = 高度瞬间塌成 0，收拢动画根本看不到）；
+   *   · 收到一半又展开：accExpand 会取消待清空的定时器。
    *
    * @param {string} k    配置键
    * @param {boolean} fresh 是否强制重建（展开动作传 true）
@@ -8399,58 +8457,155 @@
       const host = row && row.closest('.set-row');
       if (!host) return;
       let slot = host.nextElementSibling;
-      let isSlot = slot && slot.classList && slot.classList.contains('acc-slot')
+      const isSlot = slot && slot.classList && slot.classList.contains('acc-slot')
         && slot.dataset.accFor === key;
       if (!isSlot) {
         const old = host.parentNode && host.parentNode.querySelector(`.acc-slot[data-acc-for="${key}"]`);
-        if (old) old.remove();
+        if (old) { accDispose(old); old.remove(); }
         slot = document.createElement('div');
         slot.className = 'acc-slot';
         slot.dataset.accFor = key;
         host.parentNode.insertBefore(slot, host.nextSibling);
       }
-      const open = _accOpen === key;
-      slot.hidden = !open;
-      if (!open) {
-        /* 收起时清空结构：下次展开才会重播一次入场动画 */
-        if (slot.firstChild) slot.innerHTML = '';
+      if (_accOpen !== key) {
+        accCollapse(slot);
         return;
       }
       /*
-       * 结构还在且没要求重建 → 只做就地更新。
+       * 结构还在、处于展开态、且没要求重建 → 只做就地更新。
        * fresh 用于「刚展开」这一下：那时必须真的建结构（否则是空的）。
        */
-      if (!fresh && slot.firstChild) {
+      if (!fresh && slot.firstChild && slot.classList.contains('open')) {
         accUpdate(key, slot);
         return;
       }
       slot.innerHTML = accordionHtml(key);
       accBindDemo(key, slot);
+      accExpand(slot);
     });
   }
 
   /**
-   * 预览内部的交互（重播动效 / 偏移标尺重画）。
+   * 展开：加 .open，让 CSS 把高度从 0 过渡到内容高。
+   *
+   * 中间那行强制回流不能省：浏览器只在「算过一次样式」之后才把变化当成
+   * 过渡。slot 是刚插进来的新节点，直接带 .open 的话它从第一次计算样式起
+   * 就是展开态 —— 高度瞬间到位，等于没做过渡。
+   */
+  function accExpand(slot) {
+    clearTimeout(slot._accT);
+    if (slot.classList.contains('open')) return;
+    void slot.offsetWidth;
+    slot.classList.add('open');
+  }
+
+  /**
+   * 收起：摘 .open 让它收拢，等收完（时长 = 实际生效的 --dur-l）再清空结构。
+   *
+   * 为什么不立刻清空：结构一没，内容高度立刻变 0，收拢过渡就没有起点了。
+   * 定时器挂在 slot 上，重新展开时由 accExpand 取消。
+   */
+  function accCollapse(slot) {
+    clearTimeout(slot._accT);
+    slot.classList.remove('open');
+    if (!slot.firstChild) return;
+    slot._accT = setTimeout(() => { slot._accT = 0; accDispose(slot); }, accDurMs() + 80);
+  }
+
+  /** 丢掉槽位里的预览：先停动画、撤定时器，再清节点 */
+  function accDispose(slot) {
+    clearTimeout(slot._accT);
+    slot._accT = 0;
+    const a = slot._accAnim;
+    if (a) { try { a.cancel(); } catch (e) { /* 已结束的动画再 cancel 无害 */ } }
+    slot._accAnim = null;
+    slot.innerHTML = '';
+  }
+
+  /**
+   * --dur-l 的实际毫秒数（手风琴展开/收拢用的那一档）。
+   *
+   * 与上面歌词面板的 aniDurationMs 是同一种读法，但没有合并成一个通用函数：
+   * lyric-collapse 测试会把 aniDurationMs **整段摘出来**单独执行，
+   * 给它加一个外部依赖，那条测试的假环境里就找不到那个函数了。
+   *
+   * 「减少动画」时返回 0：responsive.css 在那条媒体查询里把过渡压到 .001ms，
+   * 可变量本身没被覆盖，照读会多等一整个时长才清空。
+   */
+  function accDurMs() {
+    try {
+      if (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches) return 0;
+    } catch (e) { /* matchMedia 不可用（极老内核）：按标称值走 */ }
+    try {
+      const v = getComputedStyle(document.documentElement).getPropertyValue('--dur-l').trim();
+      let ms = 520;
+      if (/ms$/.test(v)) ms = parseFloat(v);
+      else if (/s$/.test(v)) ms = parseFloat(v) * 1000;
+      if (!isFinite(ms) || ms <= 0) return 520;
+      return Math.round(ms);
+    } catch (e) {
+      return 520;
+    }
+  }
+
+  /* 方块动画一轮「弹入 → 停稳 → 弹出」的基准时长（动画速度 1.0× 时） */
+  const ACC_BOX_MS = 1000;
+  /*
+   * 关键帧按比例写，实际时长 = ACC_BOX_MS ÷ 动画速度。
+   *   · 进场那一段用带过冲的缓动（y 超过 1）= 「弹」一下才停稳；
+   *   · 离场那一段先慢后快 = 被弹出去。
+   * 横向 ±100px：轨道半宽 84 + 方块半宽 13 = 97，留 3px 余量保证完全驶出。
+   */
+  const ACC_BOX_KF = [
+    { transform: 'translateX(-100px) scale(.6)', offset: 0, easing: 'cubic-bezier(.2,1.6,.4,1)' },
+    { transform: 'translateX(0) scale(1)', offset: .3, easing: 'linear' },
+    { transform: 'translateX(0) scale(1)', offset: .6, easing: 'cubic-bezier(.6,0,.9,.4)' },
+    { transform: 'translateX(100px) scale(.6)', offset: .9, easing: 'linear' },
+    { transform: 'translateX(100px) scale(.6)', offset: 1 }
+  ];
+
+  /** 让方块开始循环；动画对象挂在 slot 上，收起时由 accDispose 停掉 */
+  function accBoxPlay(slot) {
+    const box = $('.acc-anim-box', slot);
+    if (!box || typeof box.animate !== 'function') return;
+    /* 系统里明确说了「减少动画」就不播（CSS 那层兜底管不到 Web Animations） */
+    try {
+      if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    } catch (e) { /* 不可用时照常播 */ }
+    try {
+      const a = box.animate(ACC_BOX_KF, { duration: ACC_BOX_MS, iterations: Infinity });
+      accBoxRate(a, Number(S().animSpeed) || 1);
+      slot._accAnim = a;
+    } catch (e) {
+      Log.err('SET', e, 'accBoxPlay');
+    }
+  }
+
+  /**
+   * 给**正在播的**动画换速度：不重播、进度不跳。
+   *
+   * 不用改 CSS 的 animation-duration 来做：时长一变，已过去的时间不变，
+   * 进度百分比会原地跳一下（1.0× 调到 2.0× 的瞬间方块从 40% 跳到 20%）。
+   * updatePlaybackRate 是专门为此设计的 —— 当前位置原样保留，只换快慢。
+   */
+  function accBoxRate(a, speed) {
+    const r = Math.max(0.1, Number(speed) || 1);
+    if (typeof a.updatePlaybackRate === 'function') a.updatePlaybackRate(r);
+    else a.playbackRate = r;
+  }
+
+  /**
+   * 预览内部的交互（方块动画启动 / 偏移标尺摆位置）。
    *
    * ⚠️ 这个函数在重写 accRender 时被我连带删掉过一次 ——
    * 表现是 H-2 那条「app.js 里不存在未声明的函数调用」直接红：
    * accRender 里调 accBindDemo，但定义没了，运行时必抛 ReferenceError，
-   * 而且抛在 innerHTML 之后 —— 预览能显示，但「重播动效」按钮点了没反应。
+   * 而且抛在 innerHTML 之后 —— 预览能显示，但里面该动的不会动。
    * 删函数时务必连调用点一起看。
    */
   function accBindDemo(k, slot) {
     if (k === 'animSpeed') {
-      const btn = $('#accAnimPlay', slot);
-      if (btn) {
-        btn.addEventListener('click', () => {
-          const row = $('.acc-anim-row', slot);
-          if (!row) return;
-          /* 重新触发一次 CSS 动画：摘类 → 强制回流 → 加类 */
-          row.classList.remove('play');
-          void row.offsetWidth;
-          row.classList.add('play');
-        });
-      }
+      accBoxPlay(slot);
       return;
     }
     if (k === 'lyricOffset') {
@@ -8478,8 +8633,8 @@
   function accUpdate(k, slot) {
     const s = S();
     if (k === 'animSpeed') {
-      const tx = $('.acc-anim-tx', slot);
-      if (tx) tx.textContent = TT('动画速度 {x}×', { x: (+s.animSpeed).toFixed(1) });
+      /* 只换播放速率：不重建节点、不重播，正在播的那一轮原地变快/变慢 */
+      if (slot._accAnim) accBoxRate(slot._accAnim, +s.animSpeed);
       return;
     }
     if (k === 'compactList') {
@@ -8520,8 +8675,18 @@
       if (!host || host._accBound) return;
       host._accBound = true;
       host.addEventListener('click', (e) => {
-        /* 点在滑块上：不切换展开状态（用户是在调值，展开由下面兜住） */
-        if (e.target.closest('input[type="range"]')) return;
+        /*
+         * 点在这一行**自己的设置控件**上（滑块、开关……凡带 data-set 的）：
+         * 不在这里切换。手风琴该展开还是该更新，由那个控件自己的处理器负责 ——
+         * 它知道这次点击是「调值」还是「切换」。
+         *
+         * ⚠️ 1.5.0 第一版只排除了滑块。于是「列表密度」那一行出了个怪现象：
+         * 点开关 → 开关的处理器把手风琴展开/就地更新 → 同一个点击**冒泡**
+         * 到这里 → 这里又调一次 accToggle → 刚展开的原样收起。
+         * 用 MutationObserver 记下来的顺序就是「插入槽位 → 填入预览 →
+         * 设 hidden → 移除预览」，全在 0.2ms 之内，肉眼看是「点了开关手风琴就收起」。
+         */
+        if (e.target.closest('[data-set]')) return;
         accToggle(k);
       });
     });

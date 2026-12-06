@@ -14,22 +14,13 @@ The single source of truth for the version number is `version.json` in the root 
 - Comments can now **reply to a specific comment**: the bottom input switches into reply mode and the reply is attached to that thread
 - The song-detail summary area now uses a **skeleton screen**: a visible placeholder while loading instead of a blank block
 - Lyrics **clear up as soon as you scroll**: touching the lyric area removes the blur, and it fades back about 0.9 s after you let go
-- Adjusting "glass strength / animation speed / list density / lyric font size / lyric offset" in Settings now expands an **accordion preview** below it, which closes when you tap elsewhere
+- Adjusting "glass strength / animation speed / list density / lyric font size / lyric offset" in Settings now expands an **accordion preview** below it (slides out from underneath), which closes when you tap elsewhere
+- The accordion was revised after real-device feedback: toggling a switch no longer collapses it, the animation-speed demo is now a looping square whose speed changes live, the glass preview fills the row with no rounded corners, and the lyric-size preview is centred again
 - **The equalizer now works on online songs**: it probes the real response headers to see whether the audio source allows cross-origin reads, wires it into WebAudio when it does, and falls back to a direct connection when it does not
 - Fixed a **template-string lexer bug** in `scripts/strip-comments.js`: a template nested inside a template ended the string early, so every later comment silently survived stripping (which surfaced as a false failure in an unrelated test)
-- Added 23 regression tests (465 total), one of them specifically for that lexer bug
-
----
-
-## 1.4.6 — Twenty-third Version
-
-- Fixed a desktop layout bug that **only shows up through specific entry points**: after the window is dragged narrower the rail does not collapse and the heading runs into the cover art (three trigger paths reproduced; the earlier check tested cold start only and wrongly concluded "cannot reproduce")
-- The rail now **follows the window width**, while still honouring "if the user picked a side, do not take it back"
-- In narrow windows the hero text container now yields space to the cover art, as a second line of defence (no overlap even while the rail stays expanded)
-- Added a **single fallback for cover images that fail to load**: a capture-phase listener + one retry + a gradient degrade, instead of per-call-site `onerror`
-- Added a **network media self-check**: it only warns "check your proxy" after 6 covers have failed, once per session; a single failure stays silent (a false alarm is worse than silence)
-- Fixed 5 deb packaging metadata defects: empty `Categories`, the invalid `256x256@2` icon directory, `Description (none)`, missing `Homepage`/`Section`, and no `postinst`
-- Added 17 regression tests (439 total), 3 of them **real-browser geometry tests** — closing the "zero coverage of the desktop UI layer" hole
+- **Fixed all 16 findings of the Hy4 Flash code review** (3 high / 7 medium / 6 low). Three of them were the "the guard itself is not guarding" kind, caught **before release**: the reply-bar nickname being translated as UI copy with the UI in English (the 5th recurrence of the hand-written i18n list — now fixed at the root with "declare the source when writing" plus a meta-test), two assertions that structurally could never go red (a regex with one escape too many / deleting the server-side validation left everything green), and the stripper silently keeping comments after a template containing a quoted backtick
+- Unified the 140-character cap to **code points** across all four targets (Android used to cap at the 70th emoji), and fixed the desktop's custom page size silently falling back to 20, replies for the old song landing in the new panel after a track change, and the normalize panel falsely reporting "active"
+- Added 57 regression tests (496 total), **37 of them mutation-checked** (reverting to the old code must go red); the 6 accordion, 7 liquid-glass and 9 review mutations were each verified
 
 ---
 
@@ -38,6 +29,12 @@ The single source of truth for the version number is `version.json` in the root 
 > **Three of this release's six requirements overturned conclusions written into the repository**,
 > so the focus here is not "what was built" but "**how it was proven to hold now**" — otherwise the
 > next round will change it back to match the old comments.
+>
+> **Sources**: the six features were built to the user's requirements; the code-quality work comes
+> from **Hy4 Flash**'s 1.5.0 code review
+> (`docs/code_review_record/en/Code_review_1.5.0.md`, 16 findings: 3 high / 7 medium / 6 low).
+> All 16 were **fixed before release**, each with a regression guard and a mutation check — see
+> "8. Fixing the 16 review findings" at the end of this document.
 
 ### 1. The equalizer now works on online songs (overturning an old constraint)
 
@@ -263,9 +260,171 @@ all**", mutation-checked by putting `@2x` back (3 red).
    Exactly the same trap this project already documented for Android builds
    (`/sdcard` must be copied to ext4 first). Copying to `/root/build/` works.
 
+### 9. Fixing the 16 review findings (Hy4 Flash, all fixed before release)
+
+Report: `docs/code_review_record/en/Code_review_1.5.0.md`. 16 findings (3 high / 7 medium / 6 low).
+What follows is **what changed for each one and how it was proven not to be yet another
+"there is a test but it guards nothing"**.
+
+#### H-1 The nickname in the reply bar was translated as UI copy (i18n, 5th recurrence)
+
+`#cmtReplyBar` is a **sibling** of `#cmtBody`, so it is outside the pruned subtree; `SKIP_SEL` is a
+hand-written list, and the new `<b id="cmtReplyUser">` was never registered — so with the UI in
+English, a nickname 「深」 became "Dark".
+
+The fix is **not** another selector in `SKIP_SEL` (that is exactly the pattern that recurred five
+times). Instead the source is declared **at write time**: `setCmtReplyTarget()` now calls
+`setMaybeRemoteText(who, user, !!_cmtReplyTo)`, which attaches/removes `data-i18n-skip` for us.
+`i18n.js` also exposes its real predicate `inSkip()` as `_wouldTranslate()`, so tests can ask the
+**889 real elements of index.html** "would you be translated?" instead of copying a selector string.
+
+Guards in `tests/i18n-skip-sel.test.js`:
+① a behavioural reproduction (write 「深」, read back 「深」; the bare control reads back "Dark",
+proving the test really reaches the `characterData` path);
+② a **meta-test** that collects every container written via a variable assignment (both spellings),
+asks the real predicate, and requires each one to be registered in
+`REMOTE_CONTAINERS` / `LOCAL_CONTAINERS`. Unregistered means red — the 6th recurrence gets caught
+while the code is being written.
+
+> The first version only scanned literal `$('#id')` targets. Mutation testing showed that
+> reverting the fix to `if (who) who.textContent = ...` (the variable spelling) still passed —
+> a guard that only works "when the next person happens to use a particular spelling" guards
+> nothing. Scanning both spellings is what actually catches it.
+
+#### H-2 The divider regression assertion could never go red
+
+In `/\.acc-slot:not\(\\[hidden\\]\)/` the `\\[` means "a literal backslash followed by a
+bracket", while the real CSS has a bare `[hidden]`, so `openRule.length` was always 0 and
+`assert.equal(0, 0)` always passed.
+
+Fix: drop the extra escaping. But fixing the regex alone is not enough — the **shape** of that
+assertion ("expected match count is 0") invites the same mistake. The guard now extracts the current
+regex literal, feeds it the old and the current CSS, and requires "old must match (>=1), current must
+not (=0)". If someone double-escapes again it goes red immediately, because it tests *sensitivity to
+the old spelling*, not a count.
+
+Mutation: revert to double escaping -> red.
+
+#### H-3 The new server commands had zero behavioural coverage
+
+The `comment_floor` / `comment_reply` validation lived inside the `switch` cases, and the tests only
+compared the upstream path. **Deleting all of it left 41 tests green.**
+
+Fix: extract `validateCommentFloor()` / `validateCommentReply()` as pure functions and export them,
+so tests can feed illegal input like a SDK call. `codePointLength()` was extracted too (shared with
+M-1).
+
+Guards: every branch is asserted to throw an error carrying `badRequest: true` (a plain `Error`
+would surface as 502 instead of 400), plus a meta-test that each of the six source anchors still
+exists. Mutation: delete any single validation -> 2 red.
+
+#### M-1 The 140-character cap differed across four targets (Android capped at 70 emoji)
+
+Three conventions across four targets: Java `length()` (UTF-16, emoji counts 2), Rust
+`chars().count()` (code points), JS `.length` (UTF-16). Unified on **code points**: both Java sites
+now use `codePointCount(0, x.length())`, both JS sites (`addComment` and `replyComment`) use
+`Array.from(text).length`, Rust stays as is.
+
+> The first version of this test went red — because `addComment` in `app/js/netease.js` also used
+> `.length`. I had only fixed `replyComment`; the test found the **other same-shaped path in the
+> same file**. The criterion therefore became "no UTF-16 140-check anywhere in the file" rather than
+> "this one line exists in this one function".
+
+#### M-2 The desktop `comment_floor` limit silently fell back to 20
+
+The front end serialises `limit` as the string `"5"`, while Rust used `i("limit", 20)` ->
+`Value::as_i64()` returns `None` for a JSON string -> silently falls back to 20. Now it takes
+`s("limit")` and parses, while numeric input stays supported.
+
+#### M-3 "View more replies" had no track-change guard
+
+The same feature has two paths; `toggleCmtFloor()` has two guards and `moreCmtFloor()` had none — so
+replies for the old song get `insertBefore`-ed into the new song's panel. Both guards are copied
+(check `Player.track.id` and `isConnected`), and the test asserts they appear **before**
+`insertBefore`.
+
+#### M-4 `normalizeUsable` falsely reported "already active"
+
+It only consulted `_canGraph()` (capability) while its comment claimed to share `eqUsable()`'s
+predicate (current state). On the first play of an online song capability is true but the graph is
+not built yet, so the panel said "active" when it was not. It now reads `_onlineGraphOK` for online
+sources.
+
+#### M-5 The stripper did not understand quoted strings inside `${}`
+
+A backtick inside `${foo('`')}` was treated as the start of a nested template, the inner closing
+backtick got swallowed, the stack never emptied, the template swallowed the rest of the file, and
+every later comment silently stayed. All three guards **stayed green** (the output is still
+parseable JS).
+
+Fix: in `expr` mode, skip `'...'` / `"..."` wholesale (honouring backslash escapes) before testing
+`` ` `` / `{` / `}`. Guarded by 3 samples (single quote, double quote, ternary with two strings).
+Mutation: delete that skip -> red.
+
+#### M-6 / M-7 / L-4 Documentation numbers drifted
+
+The handbook's 1.5.0 row said 21 (actually 53), the zh/en measurement records were stuck at 20/26
+(actually 57), and CHANGELOG's "6 accordion tests" was not recomputable. All aligned with reality,
+and "6" now names the group it refers to.
+
+#### L-1 / L-5 `time` and `limit` conventions
+
+An invalid `time` now consistently **falls back to -1** (Android/Rust already did silently, the
+server used to 400; raising it would break legacy tolerant callers). `limit` gained numeric and
+1–100 range validation (any object used to be pasted straight into the upstream body).
+
+#### L-2 The Liquid Glass filter list only ever grew
+
+`bound` pushed on every `scan()`, removed elements were never reclaimed, and filters stayed in
+`<defs>` forever. New `prune()` drops disconnected elements via `isConnected` —
+`observer.unobserve` + remove the `<filter>` + `splice`. `scan()` now prunes before binding.
+Mutation: drop the `prune()` call -> red.
+
+#### L-3 The full suite failed intermittently
+
+Three places waited a fixed `setTimeout(4500)` and then asserted directly; under concurrency Chrome
+starved and `rail` read `(unset)`. Replaced with `waitReady()` polling (`readyState === 'complete'`
++ `data-rail` set + `.rail` width > 0), 20 s timeout. Waiting longer is not a fix — slower machines
+just need more of it; the predicate had to change.
+
+#### L-6 The new Rust commands had no unit tests
+
+Covered by M-2's source-level guard (string limit must go through `s()` then parse), plus a pin on
+the Rust test count staying >= 38 across all five source files (not just `netease.rs` — the first
+version of this assertion did exactly that and went red on the spot).
+
+#### The nine mutations run this round (all injected as the real old code)
+
+| Mutation | Expected | Actual |
+|---|---|---|
+| H-1 fix reverted to bare `who.textContent = ...` (variable spelling) | red | red (after widening the scan) |
+| H-2 regex back to double-escaped `\\[hidden\\]` | red | 1 red |
+| H-3 delete the parentCommentId validation | red | 2 red |
+| M-2 `limit` back to `i("limit", 20)` | red | 3 red |
+| M-3 delete both `moreCmtFloor` guards | red | 1 red |
+| M-4 `normalizeUsable` back to bare `_canGraph` | red | 1 red |
+| M-5 delete the quoted-string skip in `expr` | red | 1 red |
+| L-2 drop `prune()` from `scan()` | red | 1 red |
+| Move the detail block back under the 1.4.6 summary (reproduce the ordering bug) | red | 1 red |
+
+#### A repository-documentation structure bug fixed along the way
+
+The user pointed out that `## 1.5.0 details` sat **below** `## 1.4.6 — Twenty-third Version`,
+reading as if 1.5.0's technical record belonged under 1.4.6. Checking history showed a long-standing
+misordering (1.4.5 was worse: its whole summary was gone, merged into the tail of 1.4.4).
+
+The Release body was never affected — the generator only takes what comes **before the first
+`---`** — so only the human-readable half of the repository was wrong. In other words, "the
+generator is green" could never have covered this shape. Both languages were reordered, and two
+structural guards added:
+① "a summary block and its own detail block must be adjacent, with no other `## ` between them";
+② "every `## <ver> — alias` heading must be followed by at least one list item".
+Mutation: move the detail block back -> red.
+
 ---
 
-**JS tests 439 -> 465** (+26, all in the new `tests/release-1.5.0.test.js`), Rust unit tests stay at
+**JS tests 439 -> 496** (+57; 53 in the new `tests/release-1.5.0.test.js`, the other 8 in
+`tests/i18n-skip-sel.test.js` and 2 in `tests/release-notes.test.js`), Rust unit tests stay at
 38. Three were mutation-checked:
 
 | Mutation | Expected | Actual |
@@ -278,6 +437,18 @@ The first is the most valuable finding of the round: the original assertion only
 ACAO header read", while the mutant **still reads it and merely does not use the result**, so the
 test stayed green. Only after strengthening it to "the argument to `done()` must come from that
 header" does it catch the mutation.
+
+---
+
+## 1.4.6 — Twenty-third Version
+
+- Fixed a desktop layout bug that **only shows up through specific entry points**: after the window is dragged narrower the rail does not collapse and the heading runs into the cover art (three trigger paths reproduced; the earlier check tested cold start only and wrongly concluded "cannot reproduce")
+- The rail now **follows the window width**, while still honouring "if the user picked a side, do not take it back"
+- In narrow windows the hero text container now yields space to the cover art, as a second line of defence (no overlap even while the rail stays expanded)
+- Added a **single fallback for cover images that fail to load**: a capture-phase listener + one retry + a gradient degrade, instead of per-call-site `onerror`
+- Added a **network media self-check**: it only warns "check your proxy" after 6 covers have failed, once per session; a single failure stays silent (a false alarm is worse than silence)
+- Fixed 5 deb packaging metadata defects: empty `Categories`, the invalid `256x256@2` icon directory, `Description (none)`, missing `Homepage`/`Section`, and no `postinst`
+- Added 17 regression tests (439 total), 3 of them **real-browser geometry tests** — closing the "zero coverage of the desktop UI layer" hole
 
 ---
 

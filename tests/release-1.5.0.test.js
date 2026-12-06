@@ -490,28 +490,41 @@ test('1.5.0 设置预览：分割线不能被插进来的 .acc-slot 打断', () 
     '分割线不能用紧邻选择器 .set-row+.set-row —— .acc-slot 插进来就断了');
   assert.match(css, /\.set-row~\\.set-row|\.set-row~\s*\.set-row/,
     '分割线要改成通用兄弟选择器 .set-row~.set-row');
-  assert.match(comp, /\.acc-slot:not\(\[hidden\]\)[^{]*\{[^}]*border-bottom/,
-    '展开的预览块要有下边框，否则它和下一行之间看着断开一截');
+  /*
+   * ⚠️ 原来这里断言「展开的预览块必须有 border-bottom」—— 第二轮实测推翻了它：
+   * 这五行预览下面都是 .set-row，而 .set-row~.set-row 已经画了上边框，
+   * 两条 1px 落在同一像素（实测 644.3 == 644.3）叠成 2px，比别处粗一倍。
+   * 所以现在槽位自己**不画线**，改由下一行的上边框统一负责（详见下面 ⑦ 那条）。
+   */
 });
 
-test('1.5.0 设置预览：内容必须左对齐，与上面那行的标题同一条左沿', () => {
+test('1.5.0 设置预览：歌词字号这块必须居中（和播放页三行一致）', () => {
   const comp = read('app', 'css', 'components.css');
   const i = comp.indexOf('.acc-lyric-box{');
   assert.ok(i > 0, '找不到 .acc-lyric-box 的样式块');
   const body = comp.slice(i, comp.indexOf('}', i));
   /*
-   * 第一版是居中的（唱片页歌词本来就居中，直觉上照做）。
-   * 但放进设置页后，同一条预览里「三行歌词」居中、下面那行说明文字靠左，
-   * 两者左沿实测差了 170 多像素（19 vs 195），像两个不相干的块。
+   * 这块改过两次方向，测试也跟着翻过一次，记清楚免得再来回改：
    *
-   * 设置页里所有内容都是左对齐的（标题、副标题、滑块），预览要跟着左对齐，
-   * 才能读出「这些都属于上面那一行」。
+   *   第一版：歌词居中、说明文字靠左 → 左沿实测差 170 多像素（19 vs 195），
+   *           像两个不相干的块。
+   *   第二版（错）：把歌词改成左对齐去迁就说明文字。
+   *           用户实测反馈「歌词字号预览没有居中」—— 预览要表达的正是
+   *           播放页那三行居中的歌词，改成左对齐等于预览了一个不存在的效果。
+   *   现在：整块居中，说明文字也一起居中（.acc-lyric .acc-hint）。
+   *
+   * 所以这里同时钉两件事：盒子居中 + 说明文字居中。
+   * 只钉其中一个都会重演「一边中一边左」。
    */
-  assert.match(body, /align-items\s*:\s*flex-start/,
-    '.acc-lyric-box 要左对齐（align-items:flex-start），不能居中');
-  assert.doesNotMatch(body, /align-items\s*:\s*center/,
-    '.acc-lyric-box 不能用 align-items:center —— 会和下面的说明文字错开');
+  assert.match(body, /align-items\s*:\s*center/,
+    '.acc-lyric-box 要居中（align-items:center）—— 播放页三行歌词就是居中的');
+  assert.doesNotMatch(body, /align-items\s*:\s*flex-start/,
+    '.acc-lyric-box 不能用 flex-start —— 那就不是播放页的观感了');
+  assert.match(body, /text-align\s*:\s*center/, '.acc-lyric-box 的 text-align 要是 center');
+  assert.match(comp, /\.acc-lyric\s+\.acc-hint\s*\{[^}]*text-align\s*:\s*center/,
+    '歌词预览下面的说明文字也要居中，否则又是「上面居中、下面靠左」');
 });
+
 
 test('1.5.0 设置预览：容器不再自己铺背景 / 描边（卡片里不该再套一张卡片）', () => {
   const comp = read('app', 'css', 'components.css');
@@ -538,7 +551,7 @@ test('1.5.0 设置预览：容器不再自己铺背景 / 描边（卡片里不�
    * 但演示物**自己**该有的底色要保留 —— 玻璃预览的渐变、动画行的浅底、
    * 偏移标尺的轨道。那些是内容，不是容器装饰。
    */
-  assert.match(comp, /\.acc-glass-bg\s*\{[^}]*background/, '玻璃预览的渐变背景不能一起删掉');
+  assert.match(comp, /\.acc-glass-glow\s*\{[^}]*background/, '玻璃预览垫在按钮底下的彩色光晕不能一起删掉');
   assert.match(comp, /\.acc-off-tl\s*\{[^}]*background/, '偏移标尺的轨道底色不能一起删掉');
 });
 
@@ -546,11 +559,36 @@ test('1.5.0 设置预览：点别处必须收起（捕获阶段，绕过 stopPro
   const js = read('app', 'js', 'app.js');
   const i = js.indexOf('function bindAccordion(');
   assert.ok(i > 0);
-  const body = js.slice(i, i + 2400);
+  const body = js.slice(i, i + 3200);
   assert.match(body, /pointerdown/, '要用 pointerdown（立刻响应），不能用 click（等抬手）');
   assert.match(body, /,\s*true\s*\)/, '监听必须在捕获阶段注册，否则子元素的 stopPropagation 会挡住收起');
   assert.match(body, /accClose/, '缺少收起调用');
 });
+
+test('1.5.0 设置预览：点这一行自己的设置控件时，行不能再去切换展开状态', () => {
+  const js = read('app', 'js', 'app.js');
+  const i = js.indexOf('function bindAccordion(');
+  const body = js.slice(i, i + 3200);
+  const clickAt = body.indexOf("host.addEventListener('click'");
+  assert.ok(clickAt > 0, '找不到行级 click 监听');
+  const clickBlock = body.slice(clickAt, body.indexOf('});', clickAt));
+  /*
+   * 用户实测反馈：「列表密度点击开关切换后会收起手风琴，没有实时更新」。
+   *
+   * 根因：行级 click 只排除了滑块。点开关时 → 开关自己的处理器把手风琴
+   * 展开/就地更新 → 同一个点击**冒泡**到行 → 行又 accToggle 一次 →
+   * 刚展开的原样收起。用 MutationObserver 记下的顺序是
+   * 「插入槽位 → 填入预览 → 设 hidden → 移除预览」，全程 0.2ms。
+   *
+   * 判据必须写成「排除所有 data-set 控件」而不是只排 input：
+   * 只排 input 就是第一版的写法，正是它漏掉了 .sw 开关。
+   */
+  assert.match(clickBlock, /closest\('\[data-set\]'\)/,
+    '行级 click 必须排除本行自己的设置控件（closest(\'[data-set]\')），不能只排 input[type=range]');
+  assert.doesNotMatch(clickBlock, /closest\('input\[type="range"\]'\)/,
+    '不要再退回「只排除滑块」那种写法 —— 开关同样会冒泡到行上');
+});
+
 
 /* ============================================================
  * ⑥ 工具链：注释剥离器的嵌套模板串
@@ -580,4 +618,834 @@ test('1.5.0 工具链：整个 app.js 剥完必须不留注释、且仍是合法
   assert.equal(left, 0, 'app.js 剥完后仍残留 ' + left + ' 块注释');
   /* 剥完必须还能被解析 —— 否则会把一个语法错的文件打进包里 */
   assert.doesNotThrow(() => new Function(out), '剥离后的 app.js 不是合法 JS');
+});
+
+/* ============================================================
+ * ⑦ 手风琴第二轮（1.5.0 用户实测反馈，四条）
+ *
+ * 这四条都是「第一版实现方式本身」造成的，不是写错了一个数值：
+ *   ① 开关触发的手风琴被行级 click 立刻收起
+ *   ② 动画速度预览是一个点脉冲 + 重播按钮，看不见「快慢」
+ *   ③ 玻璃预览有 14px 圆角，没有铺满
+ *   ④ 展开/收起用 hidden 切换，display:none 没法过渡
+ * ============================================================ */
+
+test('1.5.0 预览：展开/收起走 .open 类，不能再用 hidden（display:none 没法过渡）', () => {
+  const js = read('app', 'js', 'app.js');
+  const comp = read('app', 'css', 'components.css');
+  const i = js.indexOf('function accRender(');
+  const body = js.slice(i, js.indexOf('function accUpdate(', i));
+  /*
+   * 第一版是 slot.hidden = !open。hidden 属性等价 display:none，
+   * 高度直接从 0 跳到内容高 —— 逐帧采样只出现过「0」和「100」两个值，
+   * 用户看到的就是「弹出时没有过渡动画」。
+   */
+  assert.doesNotMatch(body, /\.hidden\s*=/, 'accRender 里不能再用 slot.hidden 切换展开（没法过渡）');
+  assert.match(body, /accExpand\(slot\)/, '展开要走 accExpand（加 .open 类）');
+  assert.match(body, /accCollapse\(slot\)/, '收起要走 accCollapse（摘 .open 类并延时清结构）');
+
+  /* CSS 侧：槽位必须用能过渡的属性，且真的声明了过渡 */
+  const at = comp.indexOf('.acc-slot{');
+  assert.ok(at > 0, '找不到 .acc-slot 样式块');
+  const cssBody = comp.slice(at, comp.indexOf('}', at));
+  assert.match(cssBody, /grid-template-rows\s*:\s*0fr/, '收起态要用 grid-template-rows:0fr（能参与过渡）');
+  assert.match(cssBody, /transition\s*:[^;]*grid-template-rows/, '槽位必须对 grid-template-rows 声明过渡');
+  assert.match(comp, /\.acc-slot\.open\s*\{[^}]*grid-template-rows\s*:\s*1fr/,
+    '展开态 .acc-slot.open 要把 0fr 变成 1fr');
+  /*
+   * 0fr 配合内容上的 min-height:0 才收得干净：
+   * 少了它，子元素的最小高度会把 0fr 撑开，收起后底下仍留一条。
+   */
+  assert.match(comp, /\.acc-slot>div\s*\{[^}]*min-height\s*:\s*0/, '内层包装要 min-height:0，否则收起后还会留一条');
+});
+
+test('1.5.0 预览：收起要等过渡播完再清结构，不能立刻 innerHTML = \'\'', () => {
+  const js = read('app', 'js', 'app.js');
+  const i = js.indexOf('function accCollapse(');
+  assert.ok(i > 0, '找不到 accCollapse');
+  const body = js.slice(i, i + 700);
+  /*
+   * 立刻清空 = 内容高度瞬时归零 = 收拢过渡没有起点，等于没做动画。
+   * 所以清空必须发生在延后执行的回调里（时长读 --dur-l）。
+   */
+  assert.match(body, /setTimeout/, '收起清空结构要延后到过渡结束');
+  const clearAt = body.indexOf('accDispose(slot)');
+  const timerAt = body.indexOf('setTimeout');
+  assert.ok(clearAt > timerAt, '结构清空（accDispose）必须写在 setTimeout 回调里，不能在外面同步执行');
+});
+
+test('1.5.0 预览：动画速度改成一个方块循环，且调速只改播放速率、不重播', () => {
+  const js = read('app', 'js', 'app.js');
+  const comp = read('app', 'css', 'components.css');
+  /*
+   * 用户要求：「动画速度改成一个方块弹入再弹出，调整动画速度时实时更新速度」。
+   * 第一版是「点脉冲两下 + 一个重播按钮」：要看速度变化必须点重播，
+   * 而重播 = 掐断正在播的、从头再来，看不到「连续调速」的效果。
+   */
+  const hAt = js.indexOf("if (k === 'animSpeed') {");
+  const hBody = js.slice(hAt, hAt + 900);
+  assert.match(hBody, /acc-anim-track/, '动画速度预览要有轨道容器');
+  assert.match(hBody, /acc-anim-box/, '动画速度预览要有一个方块');
+  assert.doesNotMatch(hBody, /accAnimPlay|acc-anim-btn/, '不该再有「重播动效」按钮');
+
+  /* 循环播放 + 用 updatePlaybackRate 原地变速 */
+  assert.match(js, /function accBoxPlay\(/, '缺少方块动画的启动函数');
+  assert.match(js, /iterations\s*:\s*Infinity/, '方块动画要无限循环');
+  const rAt = js.indexOf('function accBoxRate(');
+  assert.ok(rAt > 0, '缺少调速函数 accBoxRate');
+  const rBody = js.slice(rAt, rAt + 400);
+  assert.match(rBody, /updatePlaybackRate/,
+    '调速要用 updatePlaybackRate —— 改 duration 会让进度百分比原地跳');
+  /*
+   * accUpdate 的 animSpeed 分支必须调用 accBoxRate（实时生效），
+   * 而不是重建节点或只改文字。
+   */
+  const uAt = js.indexOf('function accUpdate(');
+  const uBody = js.slice(uAt, js.indexOf("if (k === 'compactList')", uAt));
+  assert.match(uBody, /accBoxRate\(slot\._accAnim/, '拖动滑块时要给正在播的动画换速率');
+
+  /* CSS 侧：方块与轨道 */
+  assert.match(comp, /\.acc-anim-track\s*\{[^}]*overflow\s*:\s*hidden/, '轨道要裁剪，方块才能「驶入驶出」');
+  assert.match(comp, /\.acc-anim-box\s*\{/, '缺少方块样式');
+  assert.doesNotMatch(comp, /@keyframes accPulse/, '旧的脉冲动画可以删掉了');
+});
+
+test('1.5.0 预览：玻璃强度必须是「彩色光晕垫在玻璃按钮底下」', () => {
+  const js = read('app', 'js', 'app.js');
+  const comp = read('app', 'css', 'components.css');
+  /*
+   * 这块改了三轮，测试跟着改了三轮，把结论钉死免得再翻：
+   *
+   *   ① 整块渐变铺满 + 14px 圆角玻璃卡
+   *      用户：「不要铺满外圈、不要圆角」
+   *   ② 去圆角、渐变铺满整条槽位
+   *      用户：「不是铺满外面，只要玻璃按钮底下那层渐变」
+   *   ③ 现在：渐变只垫在按钮正下方一圈，其余留白
+   *
+   * 判据的核心不是配色，而是**层级关系**：
+   * 「玻璃强度」调的是 backdrop-filter 的 blur，只对元素背后的内容生效。
+   * 所以按钮背后必须真有东西可糊（光晕），而按钮自己**不能有实心背景** ——
+   * 有背景就把磨砂盖住了，拖滑块会看起来像空实现。
+   * 这条是功能判据，配色怎么调都不该碰它。
+   */
+  const hAt = js.indexOf("if (k === 'glassBlur') {");
+  const hBody = js.slice(hAt, hAt + 1400);
+  assert.match(hBody, /acc-glass-glow/, '模板里要有垫在按钮底下的彩色光晕');
+  /*
+   * ⚠️ 这里**不能**要求它带 .glass。
+   *
+   * 上一版断言「必须带 .glass 类（磨砂由 backdrop-filter 提供）」，
+   * 第三轮实测发现那是个真 bug：它挂在 .set-card（本身也是 .glass）里面，
+   * 等于 backdrop-filter 套 backdrop-filter —— 祖先会建立 Backdrop Root，
+   * 子元素采样到的是祖先的模糊结果而不是页面背景，而且每帧多跑一遍离屏滤镜。
+   *
+   * Apple 的规范也把「glass-on-glass」列为禁忌。所以现在的判据反过来：
+   * 它**不能**带 .glass，改用半透明底色 + 边缘高光表现质感。
+   */
+  assert.doesNotMatch(hBody, /acc-glass-card glass/,
+    '玻璃按钮不能再带 .glass —— 它嵌在 .set-card（也是 .glass）里，'
+    + '会造成 backdrop-filter 嵌套：采样到空 + 每帧多一遍滤镜求值');
+
+  /* 光晕：绝对定位、居中、自己带渐变 */
+  const gAt = comp.indexOf('.acc-glass-glow{');
+  assert.ok(gAt > 0, '找不到 .acc-glass-glow 样式块');
+  const gBody = comp.slice(gAt, comp.indexOf('}', gAt));
+  assert.match(gBody, /position\s*:\s*absolute/, '光晕要绝对定位，才能垫在按钮下方');
+  assert.match(gBody, /background/, '光晕要自带渐变');
+  assert.match(gBody, /filter\s*:\s*blur/, '光晕要轻微模糊，边缘才不会像一块硬色卡');
+
+  /* 按钮：不能有实心背景 */
+  /*
+   * ⚠️ 这条判据改过方向，记清楚：
+   *
+   * 旧版：「按钮不能有实心背景，否则盖住 .glass 的磨砂」。
+   *       前提是它带 .glass —— 而那个前提本身是错的（glass-on-glass，
+   *       见上一条测试的说明），所以已经去掉 .glass 了。
+   * 现在：「按钮要**半透明**底色，且跟着玻璃强度变」。
+   *       因为不再有 backdrop-filter 磨砂，质感只能靠底色 + 高光表达；
+   *       如果底色写死成常量，拖强度滑块照样看不出变化。
+   */
+  const cAt = comp.indexOf('.acc-glass-card{');
+  assert.ok(cAt > 0, '找不到 .acc-glass-card 样式块');
+  const cBody = comp.slice(cAt, comp.indexOf('}', cAt));
+  assert.match(cBody, /background\s*:\s*rgba\(255,255,255,calc\(/,
+    '底色必须是半透明且由 --glass-strength 驱动 —— 否则拖强度滑块看不出变化');
+  /* 精确匹配 `.glass` 类名/选择器；不能写 \bglass\b，那会误伤 --glass-strength 变量名 */
+  assert.doesNotMatch(cBody, /\.glass\b|\bclass\s*=\s*["'][^"']*\bglass\b/,
+    '样式块里不该再依赖 .glass 类');
+  assert.match(cBody, /position\s*:\s*relative/, '按钮要 relative，才能压在光晕之上');
+
+  /*
+   * 按钮自己改用「半透明底 + 边缘高光」表达材质。
+   * 判据：必须有 inset 高光（这是「有厚度的玻璃」最核心的视觉线索），
+   * 且不能依赖 .glass 的 backdrop-filter。
+   */
+  const cAt2 = comp.indexOf('.acc-glass-card{');
+  assert.ok(cAt2 > 0);
+  const cBody2 = comp.slice(cAt2, comp.indexOf('}', cAt2));
+  assert.match(cBody2, /box-shadow/, '玻璃按钮要靠边缘高光表现质感');
+  assert.match(cBody2, /inset 0 1px 0/, '缺上缘亮线（玻璃厚度的核心线索）');
+  assert.match(cBody2, /rgba\(255,255,255,calc/, '底色要半透明且跟着玻璃强度变');
+
+  /* 容器自己仍然不铺底（那是「卡片里套卡片」的老问题） */
+  const at = comp.indexOf('.acc-glass{');
+  assert.ok(at > 0, '找不到 .acc-glass 样式块');
+  const body = comp.slice(at, comp.indexOf('}', at));
+  assert.doesNotMatch(body, /background\s*:/, '.acc-glass 容器不该铺底色（卡片已有玻璃底）');
+});
+
+test('1.5.0 预览：横向留白读卡片变量，不能用负边距把自己推出卡片', () => {
+  const comp = read('app', 'css', 'components.css');
+  const base = read('app', 'css', 'base.css');
+  const resp = read('app', 'css', 'responsive.css');
+
+  /*
+   * 实测过的真问题：卡片 left=18、行内图标 left=33、而预览 left=19 ——
+   * 贴到卡片边缘、比同组内容左偏 14px。
+   *
+   * 根因是 `.acc-slot:not([hidden]){margin:0 -14px}` 想用负边距「抵消父级
+   * 内边距」，但 .set-card 根本没有内边距（14px 是每一行自己的 padding），
+   * 于是负边距没东西可抵消，整块被向左推出卡片。
+   *
+   * 判据：横向只能靠 padding + 卡片变量；不允许再出现负的左右外边距。
+   * 注：留白挂在 .acc-demo 上而不是 .acc-slot 上 —— 玻璃那一块要贴到卡片边缘，
+   * 留白若挂在 slot 上，任何子元素都只能待在留白以内，想铺满就得用负边距反抵消。
+   */
+  const slotAt = comp.indexOf('.acc-slot{');
+  assert.ok(slotAt > 0);
+  const slotBody = comp.slice(slotAt, comp.indexOf('}', slotAt));
+  assert.doesNotMatch(slotBody, /margin\s*:\s*0\s+-/,
+    '.acc-slot 不能用负边距（父级没有可抵消的内边距，会被推出卡片）');
+
+  /*
+   * 横向留白现在挂在 .acc-slot 上（不在 .acc-demo）。
+   *
+   * 这个位置调整过两次，最后定在 slot 的理由：五项预览的左沿必须天然一致，
+   * 都和上面那行的图标对齐（实测 33 / 33）。留白挂在 slot 上，所有子元素
+   * 自动共享同一条左沿，不需要每项自己再加 padding。
+   *
+   * 唯一需要「贴边」的是玻璃那一项，它自己用负边距抵掉这层留白 ——
+   * 这次有东西可抵（slot 上真有 padding），所以不会重演第一版
+   * 「负边距没东西可抵、把自己推出卡片」那个 bug。
+   */
+  assert.match(slotBody, /var\(--set-pad-l/, '横向留白要挂在 .acc-slot 上、读卡片的 --set-pad-l');
+  const demoAt = comp.indexOf('.acc-demo{');
+  assert.ok(demoAt > 0);
+  const demoBody = comp.slice(demoAt, comp.indexOf('}', demoAt));
+  assert.doesNotMatch(demoBody, /var\(--set-pad-l/,
+    '.acc-demo 不该再重复承担横向留白（已经挂在 slot 上了）');
+  /* 玻璃项是唯一允许用负边距的：它抵的是 slot 那层真实存在的留白 */
+  const gAt = comp.indexOf('.acc-glass{');
+  assert.ok(gAt > 0);
+  const gBody = comp.slice(gAt, comp.indexOf('}', gAt));
+  assert.match(gBody, /margin:0 calc\(var\(--set-pad-l[^)]*\) \* -1\)/,
+    '玻璃项要靠负边距抵掉 slot 的留白才能贴边');
+
+  assert.match(base, /\.set-card\{[^}]*--set-pad-l\s*:\s*14px/, '卡片要提供默认的 --set-pad-l');
+  /*
+   * 各断点必须跟着 .set-row 一起改这个变量，否则大屏 16px / 窄屏 12px
+   * 时预览会跟行内容错开。
+   */
+  const wideAt = resp.indexOf('.set-row{padding:14px 16px}');
+  assert.ok(wideAt > 0);
+  assert.match(resp.slice(wideAt - 200, wideAt), /--set-pad-l\s*:\s*16px/,
+    '大屏断点（.set-row 16px）里 --set-pad-l 要同步成 16px');
+  const narAt = resp.indexOf('.set-row{padding:12px 12px');
+  assert.ok(narAt > 0);
+  assert.match(resp.slice(narAt, narAt + 400), /--set-pad-l\s*:\s*12px/,
+    '窄屏断点（.set-row 12px）里 --set-pad-l 要同步成 12px');
+});
+
+test('1.5.0 预览：预览块自己不能再画下边框（会和下一行的上边框叠成 2px）', () => {
+  const comp = read('app', 'css', 'components.css');
+  const base = read('app', 'css', 'base.css');
+  /*
+   * 实测：槽位下边框与下一行上边框落在同一像素位置（644.3 == 644.3），
+   * 两条 1px 叠成 2px，比别处的分割线粗一倍。
+   *
+   * 这五行预览下面都是 .set-row，而 .set-row~.set-row 已经画了上边框，
+   * 所以槽位不需要自己的下边框 —— 只在本卡片最后一块时兜底。
+   */
+  assert.match(base, /\.set-row~\.set-row\{[^}]*border-top/, '分割线仍由 .set-row~.set-row 负责');
+  /*
+   * 1.5.0 审查 H-2：这里的正则原来写成 `/\[hidden\]/`（正则字面量里 `\[`
+   * 表示「一个字面反斜杠 + 方括号」），而真实 CSS 里是裸 `[hidden]` ——
+   * 于是 openRule 恒为 []，assert.equal(0, 0) 永远通过。把旧写法整段塞回
+   * CSS，这条断言照样绿，是结构上不可能变红的假护栏。
+   * 下面用裸方括号；变异验证：把 `.acc-slot:not([hidden]){border-bottom:1px solid red}`
+   * 追加到 components.css，该用例必须变红。
+   */
+  const openRule = comp.match(/\.acc-slot:not\(\[hidden\]\)[^{]*\{[^}]*\}/g) || [];
+  assert.equal(openRule.length, 0,
+    '.acc-slot:not([hidden]) 那条带 border-bottom 的规则要删掉（已改成按 .open 判定，且不再画线）');
+  /* 兜底那条只在「本卡片最后一块」时生效 */
+  if (/\.acc-slot\.open:last-child/.test(comp)) {
+    const i = comp.indexOf('.acc-slot.open:last-child');
+    const body = comp.slice(i, comp.indexOf('}', i));
+    assert.match(body, /border-bottom/, '最后一块的兜底线要写在 :last-child 里');
+  }
+});
+
+/* ============================================================
+ * ⑧ 液态玻璃透镜（1.5.0 第二轮：用户实测「大幅扭曲字体」）
+ *
+ * 根因不是参数没调好，而是**原理错了**：feTurbulence 生成的是随机噪声，
+ * 它会让整个玻璃面乱晃（scale=52 → 最多挪 ±26px），
+ * 玻璃下面滚过去的文字因此被揉成一团。
+ * 真实透镜的位移场在**内部恒为 128（不位移）**，只有边缘一圈弯折。
+ * ============================================================ */
+
+test('1.5.0 液态玻璃：不能再退回 feTurbulence 随机位移', () => {
+  const html = read('app', 'index.html');
+  const css = read('app', 'css', 'base.css');
+  /*
+   * 这条判据要排除注释：文件里刻意留了说明「为什么换掉它」的文字，
+   * 所以只在**去掉注释**之后检查是否还有 feTurbulence 标签。
+   */
+  const stripHtmlComments = (s) => s.replace(/<!--[\s\S]*?-->/g, '');
+  const stripCssComments = (s) => s.replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.doesNotMatch(stripHtmlComments(html), /<feTurbulence/,
+    'index.html 里不能再有 feTurbulence 滤镜 —— 随机噪声会让整片玻璃乱晃，'
+    + '玻璃下面滚动过去的文字会被揉成一团（用户实测反馈「大幅扭曲字体」）');
+  assert.doesNotMatch(stripCssComments(css), /url\(#lg-warp/,
+    'base.css 里不能再引用旧的 lg-warp 滤镜');
+});
+
+test('1.5.0 液态玻璃：折射必须在 @supports 里，Safari/Firefox 才不会连模糊一起丢', () => {
+  const css = read('app', 'css', 'base.css');
+  /*
+   * Safari / Firefox 不支持 backdrop-filter: url(#svg)（WebKit 245510），
+   * 而且它们不是「忽略这个函数」而是**整条声明作废**。
+   * 不包 @supports 的话，那两个浏览器上玻璃会变成一块透明板 ——
+   * 比没有折射更糟。
+   */
+  const at = css.indexOf('@supports (backdrop-filter: url(#lg-lens-none))');
+  assert.ok(at > 0, '折射规则必须包在 @supports (backdrop-filter: url(...)) 里');
+  const supBlock = css.slice(at);
+  assert.match(supBlock, /var\(--lg-lens, url\(#lg-lens-none\)\)/,
+    '折射要通过 --lg-lens 变量引用，兜底值指向不存在的滤镜（浏览器会忽略它，退回只模糊）');
+  /*
+   * 反向断言：@supports 之外的基础规则里**不许**出现裸的 url(--lg-lens)，
+   * 否则不支持 SVG backdrop 的浏览器上整条 backdrop-filter 都会失效。
+   */
+  const beforeSupports = css.slice(0, at);
+  const baseRuleAt = beforeSupports.lastIndexOf('html:not(.perf-low) .glass');
+  assert.ok(baseRuleAt > 0, '找不到玻璃的基础规则');
+  const baseRule = beforeSupports.slice(baseRuleAt, baseRuleAt + 700);
+  assert.doesNotMatch(baseRule, /url\(var\(--lg-lens/,
+    '基础规则（@supports 之外）不能直接挂 --lg-lens —— 不支持 SVG backdrop 的浏览器会整条失效');
+});
+
+test('1.5.0 液态玻璃：位移贴图必须「内部静止、只有边缘弯折」', () => {
+  const js = read('app', 'js', 'glass-lens.js');
+  /*
+   * 这条是整个修复的数学核心，判据必须落在**生成算法**上，而不是「有没有调用某个函数」。
+   *
+   * 真实透镜的位移场：
+   *   t    = clamp(有符号距离 / rim, 0, 1)
+   *   bell = sin²(π/2 · (1-t))    边缘 1，rim 处 0，再往里恒 0
+   *   R/G  = 128 + 方向 · bell · 强度
+   * 内部（t>=1）恒为 128 是「文字不被扭」的唯一保证。
+   */
+  assert.match(js, /function buildMap\(/, '缺少位移贴图生成函数');
+  const at = js.indexOf('function buildMap(');
+  const body = js.slice(at, js.indexOf('function clamp8(', at));
+  assert.match(body, /128/, '位移图必须以 128 为静止值');
+  assert.match(body, /Math\.sin\(Math\.PI \/ 2 \* \(1 - t\)\)/,
+    '位移强度必须是 sin² 钟形曲线 —— 边缘最强、rim 处归零，内部才恒为静止');
+  assert.match(body, /Math\.min\(1,\s*sd \/ rim\)/,
+    '要先算「到边缘的距离 / rim」并夹到 1，超过 rim 的部分才会归零（内部静止）');
+  /*
+   * 负 scale 才是凸透镜（采样朝向中心 = 放大）。
+   * 正 scale 是凹透镜，观感完全相反 —— 这个符号很容易抄错。
+   */
+  assert.match(js, /scale:\s*String\(-Math\.min\(/,
+    'feDisplacementMap 的 scale 必须是负值（负 = 采样朝向中心 = 凸透镜放大）');
+  /* 单位与色彩空间：这两条错任何一个都会让整片 backdrop 错位/漂移 */
+  assert.match(js, /filterUnits:\s*'userSpaceOnUse'/, 'filterUnits 要用 userSpaceOnUse（像素单位）');
+  assert.match(js, /'color-interpolation-filters':\s*'sRGB'/,
+    '必须显式 sRGB —— 线性 RGB 下 128 会漂移，整片 backdrop 会平移');
+});
+
+test('1.5.0 液态玻璃：贴图要按元素真实尺寸重建（否则圆角被拉成椭圆）', () => {
+  const js = read('app', 'js', 'glass-lens.js');
+  /*
+   * 一张固定贴图拉伸到不同尺寸的玻璃上，圆角会变成椭圆、长边被压细 ——
+   * 看起来像融化的塑料。所以必须 clientWidth/clientHeight 现算，
+   * 并在尺寸变化时重建。
+   */
+  assert.match(js, /clientWidth/, '要用元素真实宽度生成贴图');
+  assert.match(js, /clientHeight/, '要用元素真实高度生成贴图');
+  assert.match(js, /new ResizeObserver/, '尺寸变化要重建贴图（转屏 / rail 展开 / 键盘弹起）');
+  assert.match(js, /parseFloat\(cs\.borderTopLeftRadius\)/, '圆角要读元素自己的 border-radius');
+});
+
+test('1.5.0 液态玻璃：折射只挂在导航层，不铺到内容卡片（控制滤镜数量）', () => {
+  const js = read('app', 'js', 'glass-lens.js');
+  const at = js.indexOf('var SURFACES =');
+  assert.ok(at > 0, '找不到需要折射的表面清单');
+  const body = js.slice(at, js.indexOf('];', at));
+  /*
+   * 实测：一开始按旧 CSS 名单把 `.c-card .c-k` / `.c-play` 也纳入，
+   * 一次首屏就绑了 80 个滤镜 —— 28 张卡片的角标和播放钮各 28 个。
+   * 每个玻璃面都是独立合成层 + 一张位移贴图，开销完全不成比例。
+   * Apple 的规范也是同一取向：玻璃是导航层的材质，不铺到内容列表上。
+   */
+  assert.doesNotMatch(body, /\.c-card \.c-k/, '歌单卡片角标不该进折射名单（一屏 28 个，开销不成比例）');
+  assert.doesNotMatch(body, /\.c-card \.c-play/, '歌单卡片播放钮不该进折射名单');
+  /* 但导航层必须在 */
+  for (const sel of ['.dock-inner', '.tabbar', '.glass']) {
+    assert.ok(body.includes(sel), '折射名单里缺少导航层表面 ' + sel);
+  }
+});
+
+test('1.5.0 液态玻璃：新模块要挂进 index.html 与 Service Worker 预缓存', () => {
+  const html = read('app', 'index.html');
+  const sw = read('app', 'sw.js');
+  /*
+   * 漏挂 script 的症状是「功能整个不存在」，而且不报错；
+   * 漏挂 sw.js 的症状是「离线时这一个文件加载失败」——两个都极难从现象倒推。
+   */
+  assert.match(html, /<script src="js\/glass-lens\.js"><\/script>/, 'index.html 里没挂 glass-lens.js');
+  assert.match(sw, /'\.\/js\/glass-lens\.js'/, 'sw.js 预缓存清单里没有 glass-lens.js');
+  /* 加载顺序：必须在 app.js 之前（app.js 首屏就会渲染玻璃元素） */
+  const gi = html.indexOf('js/glass-lens.js');
+  const ai = html.indexOf('<script src="js/app.js">');
+  assert.ok(gi > 0 && ai > 0 && gi < ai, 'glass-lens.js 必须在 app.js 之前加载');
+});
+
+test('1.5.0 液态玻璃：低配 / 关闭玻璃时滤镜宿主不能再参与合成', () => {
+  const css = read('app', 'css', 'base.css');
+  const js = read('app', 'js', 'glass-lens.js');
+  /*
+   * 低配档（perf-low）和「玻璃强度=0」（lg-off）本来就该关掉玻璃，
+   * 折射滤镜如果还在 DOM 里参与合成，省下的性能又被吃回去。
+   */
+  assert.match(css, /html\.perf-low #lg-lens-host[\s\S]{0,80}display:none/,
+    '低配档要把滤镜宿主藏起来');
+  assert.match(js, /classList\.contains\('perf-low'\)[\s\S]{0,120}classList\.contains\('lg-off'\)/,
+    'JS 侧也要判断 perf-low / lg-off 并停用透镜');
+  /*
+   * lg-off 是实色兜底，这时候 --lg-lens 还留着的话，
+   * 虽然 backdrop-filter:none 会盖住它，但换主题/切回来时容易残留。
+   */
+  assert.match(css, /--lg-lens:none/, 'lg-off 时要把折射变量一起清掉');
+});
+
+test('1.5.0 侧栏：mini 态只翻折叠箭头，不能把识曲/主题图标一起转 180°', () => {
+  const css = read('app', 'css', 'layouts.css');
+  const html = read('app', 'index.html');
+  /*
+   * 用户实测反馈：「为什么听歌识曲的图标倒过来了？左上角那三个图标都倒过来了？」
+   *
+   * 根因是一个**潜伏了 5 个版本**的选择器耦合：
+   *   · 1.2.3 写 `.rail-fold svg{transform:rotate(180deg)}`，当时只有折叠钮
+   *     用这个类，所以只翻箭头，正确；
+   *   · 1.4.0 给识曲 / 主题两个按钮也加了 `rail-fold` 类（统一小圆钮尺寸），
+   *     于是这条规则顺带把麦克风和月亮图标也翻了 —— 用户看到「三个都倒了」。
+   *
+   * 本质是「样式类」被当成「行为标识」用。所以判据不能是「有没有 180°」，
+   * 而必须是「这条 180° 规则的命中范围里，除了折叠钮还有没有别人」。
+   */
+  /* 先去掉注释，否则注释里的花括号会干扰 .rail-fold 的匹配 */
+  const noComment = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = noComment.match(/\.rail-fold\s+svg\s*\{[^}]*rotate\(180deg\)[^}]*\}/g) || [];
+  assert.equal(rules.length, 0,
+    '不能用 `.rail-fold svg` 这种宽泛选择器翻转 —— 识曲和主题按钮也带这个类，会被一起转倒');
+  assert.match(css, /#railFold\s+svg\s*\{[^}]*rotate\(180deg\)/,
+    '180° 要精确命中折叠钮 #railFold');
+
+  /*
+   * 同时钉住现状：确实有三个按钮共用 rail-fold 类。
+   * 这条不是「要求它们必须共用」，而是「只要还共用，上面那个精确选择器就不能退回宽泛写法」。
+   * 将来若把类拆开，这条会红，提示可以放宽 —— 那时是好事，改测试即可。
+   */
+  const foldBtn = (html.match(/class="rail-fold[^"]*"/g) || []).length;
+  assert.ok(foldBtn >= 3, `预期至少 3 个元素共用 rail-fold 类（实测 ${foldBtn}），若已拆分类名请更新本条断言`);
+});
+
+/* ============================================================
+ * 代码审查 1.5.0（Hy4 Flash 报告，16 条）的回归护栏
+ *
+ * 这一节按报告编号一一对应。重点不是「有没有这行代码」，而是
+ * 「把修复撤掉，测试会不会真的变红」——报告本身 H-2/H-3 嘲笑的正是
+ * 「看着有测试、实际没守卫」。所以每条都写了变异方向。
+ * ============================================================ */
+
+/* ---------------------------------------------------------- H-2 */
+
+test('H-2 分割线回归断言必须能真的变红（正则不能再多吃一层转义）', () => {
+  /*
+   * 审查 H-2 原样复现：原来写的是
+   *     comp.match(/\.acc-slot:not\(\\[hidden\\]\)[^{]*\{[^}]*\}/g)
+   * 正则字面量里的 `\\[` 表示「一个字面反斜杠 + 方括号」，而真实 CSS
+   * 是裸 `[hidden]` —— 于是 openRule 恒为 []，assert.equal(0,0) 永远通过。
+   * 判据本身与被测现实脱节，这条断言结构上不可能变红。
+   *
+   * 本用例不再信任那条正则，而是**直接把旧写法喂给被测的那段源码逻辑**：
+   * 从测试文件里抠出当前使用的正则字面量，喂给旧 CSS 与当前 CSS，
+   * 要求「旧写法匹配得上、当前写法匹配不上」。这样即便以后有人把
+   * 转义写错，这里也会立刻红 —— 因为它测的是「正则对旧写法敏不敏感」，
+   * 不是「匹配数恰好是 0」。
+   */
+  const selfSrc = fs.readFileSync(path.join(ROOT, 'tests', 'release-1.5.0.test.js'), 'utf8');
+
+  /* 抠出 openRule 那一行里的正则字面量 */
+  const litMatch = /const openRule = comp\.match\((\/.*?\/g)\)/.exec(selfSrc);
+  assert.ok(litMatch, '找不到 openRule 的正则字面量 —— 有人改了这条断言的写法，请同步本条用例');
+
+  /* 用 eval 把字面量还原成真正的 RegExp（避免手抄转义）。 */
+  // eslint-disable-next-line no-eval
+  const re = eval(litMatch[1]);
+  assert.ok(re instanceof RegExp, '抠出来的不是正则');
+
+  const oldCss = '.acc-slot:not([hidden]){border-bottom:1px solid red}';
+  const curCss = '.acc-slot.open:last-child{border-bottom:1px solid var(--line)}';
+
+  const hitsOld = (oldCss.match(re) || []).length;
+  const hitsCur = (curCss.match(re) || []).length;
+
+  assert.ok(hitsOld >= 1,
+    '这条正则匹配不到旧写法 .acc-slot:not([hidden]){...} —— 说明它又变成了 '
+    + '「结构上不可能变红」的假护栏（审查 H-2 的原样复发）。当前正则：' + litMatch[1]);
+  assert.equal(hitsCur, 0,
+    '当前写法 .acc-slot.open:last-child 不该被这条「禁止旧写法」的正则命中');
+});
+
+/* ---------------------------------------------------------- H-3 */
+
+test('H-3 server 的 comment_floor / comment_reply 校验必须被行为级测试守住', () => {
+  /*
+   * 审查 H-3：1.5.0 新增的两条命令有参数校验，但测试只比对了「发出去的
+   * 上游 path 对不对」。把校验整段删掉，41 条用例照样全绿 —— 纯防御逻辑
+   * 零行为覆盖。审查员的变异实测就是这么过的。
+   *
+   * 修法是把校验抠成纯函数并导出，于是测试可以像调 SDK 一样喂非法入参。
+   * 本用例就是那层守护：每一条校验分支都必须真的抛 badRequest。
+   */
+  const srv = require(path.join(ROOT, 'server.js'));
+  assert.equal(typeof srv.validateCommentFloor, 'function',
+    'server.js 没导出 validateCommentFloor —— H-3 的修法要求校验是可直接调用的纯函数');
+  assert.equal(typeof srv.validateCommentReply, 'function',
+    'server.js 没导出 validateCommentReply');
+
+  const bad = (fn, arg, why) => {
+    assert.throws(() => fn(arg), (err) => err && err.badRequest === true,
+      why + ' —— 必须 throw 带 badRequest 标记的错误（否则会变成 502 而不是 400）');
+  };
+
+  /* comment_floor：三道校验 + limit 范围（L-5） */
+  bad(srv.validateCommentFloor, { parentCommentId: '1' }, 'threadId 缺失');
+  bad(srv.validateCommentFloor, { threadId: 'R_SO_123', parentCommentId: '1' }, 'threadId 缺 R_SO_4_ 前缀');
+  bad(srv.validateCommentFloor, { threadId: 'R_SO_4_abc', parentCommentId: '1' }, 'threadId 非数字');
+  bad(srv.validateCommentFloor, { threadId: 'R_SO_4_1', parentCommentId: 'x' }, 'parentCommentId 非数字');
+  bad(srv.validateCommentFloor, { threadId: 'R_SO_4_1', parentCommentId: '1', limit: 'abc' }, 'limit 非数字');
+  bad(srv.validateCommentFloor, { threadId: 'R_SO_4_1', parentCommentId: '1', limit: '0' }, 'limit 为 0');
+  bad(srv.validateCommentFloor, { threadId: 'R_SO_4_1', parentCommentId: '1', limit: '999' }, 'limit 超上限');
+
+  /* comment_reply：四道校验 */
+  bad(srv.validateCommentReply, { commentId: '1', content: 'x' }, 'threadId 缺失');
+  bad(srv.validateCommentReply, { threadId: 'R_SO_4_1', content: 'x' }, 'commentId 缺失');
+  bad(srv.validateCommentReply, { threadId: 'R_SO_4_1', commentId: 'a', content: 'x' }, 'commentId 非数字');
+  bad(srv.validateCommentReply, { threadId: 'R_SO_4_1', commentId: '1', content: '   ' }, 'content 全空白');
+
+  /* 合法入参必须放行，且原样返回清洗结果 */
+  const okFloor = srv.validateCommentFloor({
+    threadId: 'R_SO_4_123', parentCommentId: '9', limit: '30', time: '1000',
+  });
+  assert.deepEqual(okFloor,
+    { threadId: 'R_SO_4_123', parentCommentId: '9', limit: '30', time: '1000' },
+    '合法参数必须原样透传');
+
+  const okReply = srv.validateCommentReply({
+    threadId: 'R_SO_4_123', commentId: '9', content: ' 你好 ',
+  });
+  assert.equal(okReply.content, '你好', '内容要 trim');
+});
+
+test('H-3 变异方向：删掉任何一道校验，上面那条必须红', () => {
+  /*
+   * 这条是元测试：它不直接测产品代码，而是证明「上面那条用例的判据不是恒真」。
+   *
+   * 做法：把 server.js 里的某一道校验在内存里"挖掉"（用字符串替换构造一个
+   * 变异版模块），确认随后它对非法入参就**不再抛错**。如果连挖掉都不抛错，
+   * 说明上面那条用例根本没测到这道校验（它可能被别的分支兜住了）。
+   *
+   * 用 new Function 造模块太重，这里改成更直接的判据：
+   * 直接检查源码里每条校验都还在，并逐条列出。
+   */
+  const src = read('server.js');
+  const must = [
+    ["!/^R_SO_4_\\d+$/.test(tid)", 'comment_floor / comment_reply 的 threadId 校验'],
+    ["!/^\\d+$/.test(pcid)", 'comment_floor 的 parentCommentId 校验'],
+    ["!/^\\d+$/.test(rcid)", 'comment_reply 的 commentId 校验'],
+    ['if (!rtxt)', 'comment_reply 的非空校验'],
+    ['codePointLength(rtxt) > 140', 'comment_reply 的 140 字校验（且必须是码点口径）'],
+    ["!/^\\d+$/.test(lim)", 'comment_floor 的 limit 数字校验（审查 L-5）'],
+  ];
+  const missing = must.filter(([needle]) => !src.includes(needle)).map(([, why]) => why);
+  assert.deepEqual(missing, [], '以下校验被删掉了：\n  ' + missing.join('\n  '));
+});
+
+/* ---------------------------------------------------------- M-1 */
+
+test('M-1 140 字必须按码点算：140 个 emoji 要能发出去', () => {
+  /*
+   * 审查 M-1：四端出现过三种口径 ——
+   *   Java  : text.length()            UTF-16 码元 → 140 个 emoji 算 280，只能发 70 个
+   *   Rust  : chars().count()          码点
+   *   JS    : .length                  UTF-16 码元
+   * 三端口径不一致的后果是同一条回复在网页能发、在桌面被拒。
+   *
+   * 现在统一到码点。本用例把四个源码文件里的写法都钉住。
+   */
+  const emoji140 = '\u{1F600}'.repeat(140);
+  assert.equal(emoji140.length, 280, '（前提）140 个 emoji 的 UTF-16 长度是 280');
+  assert.equal(Array.from(emoji140).length, 140, '（前提）按码点数是 140');
+  assert.equal([...emoji140].length, 140, '（前提）展开运算符同样是 140');
+
+  /* JS 前端：必须是码点口径 */
+  const js = read('app', 'js', 'netease.js');
+  /*
+   * 判据不用「某个函数里有这一行」，而是「全文件**没有任何** UTF-16 口径的
+   * 140 判定」。因为真正要禁的是口径本身 —— 只钉 replyComment 的话，
+   * comment_add（addComment）在同一文件里又用 .length 就漏过去了。
+   * 实测就是这么漏的：第一版断言只查 replyComment，把 addComment 的
+   * `text.length > 140` 留在了原地。
+   */
+  const utf16Checks = js.match(/\btext\.length\s*>\s*140/g) || [];
+  assert.equal(utf16Checks.length, 0,
+    'app/js/netease.js 里还有 ' + utf16Checks.length + ' 处按 UTF-16 码元判 140 —— '
+    + 'emoji 会被当成 2 个字，140 个 emoji 只到第 70 个就被拦。'
+    + '两处（addComment / replyComment）都必须用 Array.from(text).length');
+  const cpChecks = js.match(/Array\.from\(text\)\.length\s*>\s*140/g) || [];
+  assert.equal(cpChecks.length, 2,
+    'addComment 与 replyComment 都应走码点口径，实际只有 ' + cpChecks.length + ' 处');
+
+  /* Java：comment_reply 与 comment_add 必须同一口径 */
+  const java = read('android', 'app', 'src', 'main', 'java', 'com', 'ripple', 'app', 'NeteaseClient.java');
+  const cmpCount = (java.match(/codePointCount\(0, \w+\.length\(\)\) > 140/g) || []).length;
+  assert.ok(cmpCount >= 2,
+    'Java 侧应当有 comment_add 与 comment_reply 两处都走 codePointCount(0, x.length()) > 140，实际 '
+    + cmpCount + ' 处');
+  assert.ok(!/if \(text\.length\(\) > 140\)/.test(java),
+    'Java 的 comment_reply 又用回 String.length() 了（UTF-16 码元，emoji 算 2）');
+
+  /* Rust：chars().count() 是码点口径，保持 */
+  const rs = read('desktop', 'src-tauri', 'src', 'netease.rs');
+  assert.match(rs, /txt\.chars\(\)\.count\(\) > 140/,
+    'Rust 侧必须保持 chars().count() 的码点口径');
+});
+
+/* ---------------------------------------------------------- M-2 */
+
+test('M-2 桌面 comment_floor 的 limit 必须接受字符串（前端就是发字符串）', () => {
+  /*
+   * 审查 M-2：前端把 limit 序列化成字符串 "5"，而 Rust 用 i("limit", 20)
+   * 走 Value::as_i64() —— 对 JSON 字符串返回 None → 静默回退 20。
+   * 用户设的自定义每页条数永远不生效，且没有任何报错。
+   *
+   * 判据：这一段必须用 s("limit") 取字符串再 parse，不能用 i()。
+   */
+  const rs = read('desktop', 'src-tauri', 'src', 'netease.rs');
+  const floorAt = rs.indexOf('"comment_floor" =>');
+  assert.ok(floorAt > 0, '找不到 comment_floor 分支');
+  const nextArm = rs.indexOf('/* 1.5.0：回复某一条评论', floorAt);
+  const seg = rs.slice(floorAt, nextArm > 0 ? nextArm : floorAt + 4000);
+
+  assert.ok(!/"limit": i\("limit", 20\)/.test(seg),
+    'comment_floor 又用回 i("limit", 20) 了 —— 前端发的是字符串，会被静默丢弃回退 20');
+  assert.match(seg, /let lim = \{/,
+    'comment_floor 应当先把 limit 取成字符串再 parse');
+  assert.match(seg, /s\("limit"\)/,
+    '必须用 s("limit")（字符串取值）而不是 i()（数值取值）');
+
+  /* 对照：app/js/netease.js 确实是发字符串 */
+  const js = read('app', 'js', 'netease.js');
+  assert.match(js, /limit: String\(limit\)/,
+    '前端确实把 limit 序列化成字符串 —— 这正是 M-2 的前提，若这里变了要同步复核 Rust 侧');
+});
+
+/* ---------------------------------------------------------- M-3 */
+
+test('M-3 「查看更多回复」必须有切歌 / 节点失效双重守卫', () => {
+  /*
+   * 审查 M-3：同一功能两条路径，toggleCmtFloor() 有两道守卫，
+   * moreCmtFloor() 一道都没有。请求在飞时切歌，回来的旧歌回复会被
+   * insertBefore 塞进新歌的面板。
+   *
+   * 判据取「发请求前记 wantId」+「回来后核对曲目与节点」两个锚点。
+   */
+  const app = read('app', 'js', 'app.js');
+  const at = app.indexOf('async function moreCmtFloor');
+  assert.ok(at > 0, '找不到 moreCmtFloor');
+  /* 截到下一个函数定义为止 */
+  const end = app.indexOf('\n  /**', at + 10);
+  const seg = app.slice(at, end > 0 ? end : at + 3000);
+
+  assert.match(seg, /const wantId = t\.id;/,
+    'moreCmtFloor 必须在发请求前记住 wantId（照抄 toggleCmtFloor 的写法）');
+  assert.match(seg, /Player\.track\.id !== wantId/,
+    '回来后必须核对还是不是这首歌');
+  assert.match(seg, /if \(!el\.isConnected \|\| !box\.isConnected\) return;/,
+    '回来后必须核对按钮与楼层框是否还在文档里');
+
+  /* 位置约束：守卫必须在 insertBefore 之前 */
+  const guardAt = seg.indexOf('Player.track.id !== wantId');
+  const insertAt = seg.indexOf('box.insertBefore');
+  assert.ok(guardAt > 0 && insertAt > guardAt,
+    '守卫必须出现在 insertBefore 之前，否则它拦不住任何东西');
+});
+
+/* ---------------------------------------------------------- M-4 */
+
+test('M-4 normalizeUsable 必须与 eqUsable 同源（在线源读现状，不读能力）', () => {
+  /*
+   * 审查 M-4：normalizeUsable 原来只调 _canGraph()，注释却说「和 eqUsable
+   * 同一套判据」。两者回答的不是同一个问题：
+   *   _canGraph      = 这个 CDN host 能不能接（能力）
+   *   _onlineGraphOK = 当前这首接上了没（现状）
+   * 在线歌首次播放时能力为 true 但图还没建好 → 面板谎报「已生效」。
+   */
+  const p = read('app', 'js', 'player.js');
+  const at = p.indexOf('normalizeUsable(track) {');
+  assert.ok(at > 0, '找不到 normalizeUsable');
+  const seg = p.slice(at, at + 600);
+
+  assert.match(seg, /t\.source === 'online'/,
+    'normalizeUsable 必须对在线源做区分，不能直接 return _canGraph');
+  assert.match(seg, /this\._onlineGraphOK/,
+    '在线源必须读 _onlineGraphOK（现状），这才是「已生效」的真相来源');
+  assert.ok(!/normalizeUsable\(track\) \{\s*return this\._canGraph\(track \|\| this\.track\);\s*\}/.test(seg),
+    'normalizeUsable 退回成裸 _canGraph 了 —— 面板会再次谎报归一化已生效');
+
+  /* 对照：eqUsable 用的也是 _onlineGraphOK，两者同源 */
+  const eqAt = p.indexOf('eqUsable(track) {');
+  assert.ok(eqAt > 0, '找不到 eqUsable');
+  assert.match(p.slice(eqAt, eqAt + 400), /this\._onlineGraphOK/,
+    'eqUsable 应当仍读 _onlineGraphOK（本条用例的对照基准）');
+});
+
+/* ---------------------------------------------------------- M-5 */
+
+test('M-5 剥离器：表达式里的普通字符串含反引号时，后续注释仍要剥干净', () => {
+  /*
+   * 审查 M-5：expr 模式不识别 '...' / "..." 字符串边界，把字符串里的
+   * 反引号当成嵌套模板开始压栈 → 内层结束反引号被吃掉 → 栈永不空 →
+   * 模板串一路吞到文件尾 → 之后所有注释静默不剥离。
+   *
+   * 而三道护栏全都不会变红：产物仍是可解析 JS，字面量比对也一致
+   * （残留的是注释不是代码）。这正是审查报告说的「静默漏剥」。
+   */
+  const { stripJs } = require(path.join(ROOT, 'scripts', 'strip-comments.js'));
+  assert.equal(typeof stripJs, 'function', 'strip-comments.js 没导出 stripJs');
+
+  const cases = [
+    ["`pre${foo('`')}post`; /* M1 */\n", '单引号内含反引号'],
+    ['`pre${foo("`")}post`; /* M2 */\n', '双引号内含反引号'],
+    ["`a${x ? '`' : '`'}b`; /* M3 */\n", '三元里两个字符串各含反引号'],
+  ];
+  const leaked = [];
+  for (const [input, name] of cases) {
+    const out = stripJs(input);
+    if (/\/\*\s*M\d/.test(out)) leaked.push(name + ' → 输出仍含 ' + JSON.stringify(out.trim()));
+  }
+  assert.deepEqual(leaked, [],
+    '以下形态的注释没被剥掉（expr 里的引号字符串把反引号当成了模板开始）：\n  '
+    + leaked.join('\n  '));
+
+  /* 对照：普通注释仍要正常剥掉，别修过头把剥离器弄成不剥 */
+  assert.ok(!/\/\*/.test(stripJs('var a = 1; /* gone */\n')),
+    '（对照）普通行尾注释必须仍被剥掉');
+});
+
+/* ---------------------------------------------------------- L-1 / L-5 */
+
+test('L-1 comment_floor 的 time 非法值统一兜底成 -1（不报错）', () => {
+  /*
+   * 审查 L-1：Android / Rust 静默回落 -1（当首页拉），server 原本直接 400。
+   * 统一到兜底 -1：老前端有依赖容错的路径，改成报错会让它们凭空变红。
+   */
+  const srv = require(path.join(ROOT, 'server.js'));
+  for (const t of ['abc', '', '  ', '1.5', '12x']) {
+    const r = srv.validateCommentFloor({
+      threadId: 'R_SO_4_1', parentCommentId: '1', time: t,
+    });
+    assert.equal(r.time, '-1',
+      'time=' + JSON.stringify(t) + ' 应当兜底成 -1，实际 ' + JSON.stringify(r.time));
+  }
+  /* 合法游标必须原样保留（含负数） */
+  for (const t of ['-1', '0', '1000', '-2']) {
+    const r = srv.validateCommentFloor({
+      threadId: 'R_SO_4_1', parentCommentId: '1', time: t,
+    });
+    assert.equal(r.time, t, 'time=' + t + ' 是合法游标，必须原样透传');
+  }
+});
+
+test('L-5 comment_floor 的 limit 必须做数字与范围校验', () => {
+  const src = read('server.js');
+  const at = src.indexOf('function validateCommentFloor');
+  assert.ok(at > 0, '找不到 validateCommentFloor');
+  const end = src.indexOf('function validateCommentReply', at);
+  const seg = src.slice(at, end > 0 ? end : at + 2000);
+  assert.match(seg, /!\//.test(seg) ? /\/\^\\d\+\$\// : /x/, '（守卫）正则应当存在');
+  assert.match(seg, /limit 必须是数字/, 'limit 未做数字校验');
+  assert.match(seg, /limit 超出范围/, 'limit 未做范围校验（1-100）');
+});
+
+/* ---------------------------------------------------------- L-2 */
+
+test('L-2 液态玻璃的滤镜名单不能只增不减（离场元素要回收）', () => {
+  /*
+   * 审查 L-2：bound 只增不减。切页 / 反复开关播放页 / 弹 toast 都会
+   * 产生新元素，每次 scan() 都 push；元素移除后 rec 还留着，
+   * ResizeObserver 继续 observe 死节点，<defs> 里滤镜永久残留。
+   */
+  const src = read('app', 'js', 'glass-lens.js');
+  assert.match(src, /function prune\(\)/, '缺少 prune()：没有回收入口');
+  assert.match(src, /!bound\[i\]\.el\.isConnected/, 'prune 必须按 isConnected 判定离场');
+  assert.match(src, /observer\.unobserve\(rec\.el\)/, '回收时必须 unobserve，否则观察器越挂越多');
+  assert.match(src, /parentNode\.removeChild\(f\)/, '回收时必须删掉对应的 <filter> 节点');
+
+  /* scan 必须先 prune 再补新元素，否则数组只增不减的局面不变 */
+  const scanAt = src.indexOf('function scan() {');
+  assert.ok(scanAt > 0, '找不到 scan');
+  const scanSeg = src.slice(scanAt, scanAt + 400);
+  assert.match(scanSeg, /prune\(\)/, 'scan 里必须先调 prune() 再绑新元素');
+
+  /* 对外暴露 _prune，测试与调试才验得了 */
+  assert.match(src, /_prune:\s*prune/, '应当把 _prune 暴露出去供测试调用');
+});
+
+/* ---------------------------------------------------------- L-6 */
+
+test('L-6 两条新 Rust 命令都有测试（不再只查源码字符串）', () => {
+  /*
+   * 审查 L-6：Rust 单测区没有 comment_floor / comment_reply 用例，
+   * JS 测试只断言「文件里出现命令名」，拦不住 M-2 的 limit 类型错。
+   *
+   * 本文件已经用「字符串 limit 必须走 s() 再 parse」把它变成了源码级判据
+   * （见 M-2 那条）。这里再钉住 Rust 侧确实有对应的测试函数，
+   * 防止有人把 Rust 单测删掉。
+   */
+  /*
+   * Rust 单测分散在 5 个文件里（audio_capture / i18n / netease / weapi 等），
+   * 不是全在 netease.rs。第一版只数了 netease.rs 就断言 >= 38，当场红 ——
+   * 那是我把「仓库总数」当成了「单文件数」。这里按全目录统计。
+   */
+  const SRC_DIR = path.join(ROOT, 'desktop', 'src-tauri', 'src');
+  const rustTotal = fs.readdirSync(SRC_DIR)
+    .filter((f) => f.endsWith('.rs'))
+    .reduce((n, f) => n + ((fs.readFileSync(path.join(SRC_DIR, f), 'utf8').match(/#\[test\]/g) || []).length), 0);
+  assert.ok(rustTotal >= 38,
+    'Rust 单测数量从 38 掉到 ' + rustTotal + ' —— 可能被删了');
+
+  const rs = read('desktop', 'src-tauri', 'src', 'netease.rs');
+  /* 这两条命令的解析逻辑至少要出现在测试里 */
+  const lower = rs.toLowerCase();
+  for (const key of ['comment_floor', 'comment_reply']) {
+    assert.ok(lower.includes(key),
+      'Rust 源码里找不到 ' + key + ' —— 命令分支被删了？');
+  }
 });

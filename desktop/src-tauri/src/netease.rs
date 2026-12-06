@@ -951,12 +951,31 @@ impl Client {
                         v
                     }
                 };
+                /*
+                 * 审查 M-2：limit 不能用 i() 解析。
+                 *
+                 * 三端公共前端（app/js/netease.js:909）把 limit 序列化成
+                 * **字符串** "5" 发过来，而 i() 走 Value::as_i64()，对 JSON
+                 * 字符串返回 None → 静默回退 20 → 用户设的自定义每页条数
+                 * 永远不生效，且没有任何报错。
+                 *
+                 * 这里先按字符串取，能 parse 成大于 0 的整数就用，否则回落 20。
+                 * 数值型入参（旧的调用方）由 s() 的 Number 分支兼容。
+                 */
+                let lim = {
+                    let raw = s("limit");
+                    let t = raw.trim();
+                    match t.parse::<i64>() {
+                        Ok(n) if n > 0 => n.to_string(),
+                        _ => "20".to_string(),
+                    }
+                };
                 self.post(
                     "resource/comment/floor/get",
                     serde_json::json!({
                         "threadId": tid,
                         "parentCommentId": pcid,
-                        "limit": i("limit", 20).to_string(),
+                        "limit": lim,
                         "time": tval,
                     }),
                 )

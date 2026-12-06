@@ -947,7 +947,10 @@
     async replyComment(songId, commentId, content) {
       const text = String(content || '').trim();
       if (!text) throw new Error('回复不能为空');
-      if (text.length > 140) throw new Error('回复最多 140 字');
+      /* 审查 M-1：按码点算（emoji 算 1 个字），与 Java codePointCount /
+       * Rust chars().count() 一致。用 .length 的话一个 emoji 占 2 个码元，
+       * 140 个 emoji 会被误判成 280 字拦下。 */
+      if (Array.from(text).length > 140) throw new Error('回复最多 140 字');
       let r;
       try {
         r = await this.call('comment_reply', {
@@ -981,7 +984,8 @@
     async addComment(songId, content) {
       const text = String(content || '').trim();
       if (!text) throw new Error('评论不能为空');
-      if (text.length > 140) throw new Error('评论最多 140 字');
+      /* 审查 M-1：与 replyComment 同一口径（码点），emoji 算 1 个字 */
+      if (Array.from(text).length > 140) throw new Error('评论最多 140 字');
       /*
        * noDedupe：发评论是"必须逐次送达"的写操作。
        * 而且 _callOnce 对非 200/800/801/802 已经先抛错了，

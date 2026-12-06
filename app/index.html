@@ -123,43 +123,27 @@
   <symbol id="i-qr" viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><rect x="10" y="10" width="4" height="4" fill="currentColor"/></symbol>
 
   <!--
-    ============ 液态玻璃：折射滤镜 ============
-    这是「真液态玻璃」和「普通毛玻璃」的区别所在。
+    ============ 液态玻璃：折射滤镜的宿主 ============
 
-    普通毛玻璃只做 backdrop-filter:blur() —— 背后的内容是**均匀模糊**的，
-    看起来像一块磨砂塑料。而 iOS 26 的 Liquid Glass 关键特征是
-    **边缘折射**：玻璃有厚度，靠近边缘的背景会被弯曲、错位，
-    中间区域则相对清晰（不是整体糊成一片）。
+    这里**不再写死滤镜**。原因：位移贴图必须按每个元素的真实尺寸生成，
+    一张固定贴图被拉伸到不同尺寸的玻璃上，圆角会被拉成椭圆、
+    长边变细 —— 看起来像融化的塑料。
 
-    实现原理：backdrop-filter 除了 blur()/saturate() 这些函数，
-    还接受 url(#filterId) —— 指向一个 SVG 滤镜。
-    在 SVG 里用 feTurbulence 生成噪声、feDisplacementMap 按噪声位移像素，
-    就能让背后的内容真的「扭一下」，而不是单纯模糊。
+    旧方案用的是 feTurbulence 随机噪声 + feDisplacementMap scale=52，
+    它的问题不是「参数没调好」，而是**原理不对**：
+    随机噪声会让整个玻璃面乱晃（最多 ±26px），玻璃下面滚过去的文字
+    会被揉成一团 —— 用户报的「液态玻璃大幅扭曲字体」就是它。
 
-    warp-lg：大尺寸元素（底部 dock、tab 栏、设置卡片）
-    warp-sm：小尺寸元素（按钮、角标）—— 噪声频率更高，位移更小，
-             否则小元素上会被扭成噪点。
+    现在由 js/glass-lens.js 按元素尺寸现算 SDF 贴图并注入到这里。
 
-    baseFrequency 控制纹理疏密：值越小，起伏越宽缓（更像玻璃的曲面）。
-    scale 控制位移幅度（px）：越大越夸张，太大就变成哈哈镜。
+    ⚠️ 顺带修正了旧注释的一个错误认识：
+    「feTurbulence 生成噪声再位移 = 玻璃曲面」是错的。真实透镜的位移场
+    在**内部恒为 0**，只有边缘一圈按钟形曲线弯折。噪声做不到这一点。
     -->
-  <filter id="lg-warp" x="0" y="0" width="100%" height="100%"
-          filterUnits="objectBoundingBox" primitiveUnits="userSpaceOnUse">
-    <feTurbulence type="fractalNoise" baseFrequency="0.0032 0.0058"
-                  numOctaves="2" seed="17" result="noise"/>
-    <feGaussianBlur in="noise" stdDeviation="1.6" result="softNoise"/>
-    <feDisplacementMap in="SourceGraphic" in2="softNoise" scale="52"
-                       xChannelSelector="R" yChannelSelector="G"/>
-  </filter>
-  <filter id="lg-warp-sm" x="0" y="0" width="100%" height="100%"
-          filterUnits="objectBoundingBox" primitiveUnits="userSpaceOnUse">
-    <feTurbulence type="fractalNoise" baseFrequency="0.008 0.012"
-                  numOctaves="1" seed="29" result="noise"/>
-    <feGaussianBlur in="noise" stdDeviation="0.9" result="softNoise"/>
-    <feDisplacementMap in="SourceGraphic" in2="softNoise" scale="26"
-                       xChannelSelector="R" yChannelSelector="G"/>
-  </filter>
-</svg>
+  <svg id="lg-lens-fallback" width="0" height="0" aria-hidden="true" focusable="false"
+       style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none">
+    <defs></defs>
+  </svg>
 
 <div class="ambient"><i></i><i></i><i></i></div>
 <div class="grain"></div>
@@ -999,6 +983,9 @@
 -->
 <script src="js/i18n.js"></script>
 <script src="js/lang/en.js"></script>
+<!-- 液态玻璃透镜：必须在 app.js 之前加载（app.js 首屏就会渲染玻璃元素），
+     但它自己会等 DOMContentLoaded 再扫描，所以顺序上不依赖 app.js -->
+<script src="js/glass-lens.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>

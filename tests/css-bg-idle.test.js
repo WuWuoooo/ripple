@@ -7,7 +7,7 @@
  * **手写选择器清单**决定要关掉哪些 backdrop-filter。审查的 M-4 实测出
  * 三处漏项，其中两处是常驻 DOM：
  *
- *   · .tb-btn        顶栏 4 个圆按钮（带 url(#lg-warp-sm) 折射滤镜）
+ *   · .tb-btn        顶栏 4 个圆按钮（带 var(--lg-lens) 边缘折射）
  *   · .rail         平板/桌面侧栏（min-width:700px 档）
  *   · .modal-wrap   弹窗遮罩 blur(6px)
  *

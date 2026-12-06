@@ -216,9 +216,21 @@ stack is `tpl`.
 
 ## Tests and mutation checks
 
-**465 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
+**496 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
 
-26 new tests, 6 of them mutation-checked:
+**57** new tests (53 in `tests/release-1.5.0.test.js`, 8 more added to `tests/i18n-skip-sel.test.js`
+and `tests/release-notes.test.js` while fixing the review), **37** of them mutation-checked
+(9 in the first round + 3 for the accordion transition + 8 for Liquid Glass; the row-by-row
+table lives in the CHANGELOG). By feature: 8 accordion "settings preview" tests + 6 accordion
+"preview block" tests + 7 Liquid Glass tests, the rest covering comment threads/replies, the
+detail skeleton, clear-on-scroll lyrics, the online equalizer and the lexer's nested templates.
+
+> Fixed 2026-12-06: this used to say "26 new tests, 6 of them mutation-checked", an early draft
+> number from the 1.5.0 wrap-up (20 -> 26 -> 41 in the end). Only the CHANGELOG was updated at
+> the time, so the measurement records drifted -- and the zh/en copies drifted to *different*
+> draft stages. They now agree.
+
+The three most valuable rows from the first round of nine:
 
 | Mutation | Expected | Actual |
 |---|---|---|

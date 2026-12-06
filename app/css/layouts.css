@@ -340,4 +340,22 @@ html[data-rail="mini"] .rail-acct .who{display:none}
 html[data-rail="mini"] .rail-brand{justify-content:center;padding:0}
 html[data-rail="mini"] .rail-nav a{justify-content:center;padding:0}
 html[data-rail="mini"] .rail-acct{justify-content:center;padding:8px 0}
-html[data-rail="mini"] .rail-fold svg{transform:rotate(180deg)}
+/*
+ * ===== 只翻「折叠箭头」，不要用类名一网打尽 =====
+ *
+ * 这里踩过一个潜伏 5 个版本的 bug：
+ *
+ *   · 1.2.3 写下这条规则时，`.rail-fold` 只有折叠钮在用，
+ *     所以 `.rail-fold svg{rotate(180deg)}` 只翻那个箭头，是对的。
+ *   · 1.4.0 为了让识曲 / 主题两个小按钮和折叠钮尺寸统一，
+ *     给它们也加上了 `rail-fold` 类（见 index.html 的 rail-foldrow）。
+ *     于是这条规则顺带把**听歌识曲的麦克风图标、主题的月亮图标**
+ *     也翻成了 180°——用户实测反馈「左上角那三个图标都倒过来了」。
+ *
+ * 根因是「样式类」和「行为标识」被当成同一个东西用：
+ * `rail-fold` 既表示「这类小圆按钮的尺寸」，又被拿来表示「这个按钮会折叠」。
+ * 修法不是调整旋转角度，而是让选择器精确到**折叠那一个**：
+ * 用 id 之外的 `data-*` 语义标记更容易读，但这里按钮本来就有 id，
+ * 直接用它最省事、也不会被未来的类名复用带偏。
+ */
+html[data-rail="mini"] #railFold svg{transform:rotate(180deg)}

@@ -170,6 +170,44 @@ async function openChrome(profileDir) {
         { width: w, height: h, deviceScaleFactor: 1, mobile: false });
       await new Promise((r) => setTimeout(r, 900));
     },
+    /**
+     * 等到「界面真的就绪」而不是死等一个毫秒数。
+     *
+     * 审查 L-3：原来三处都是 `setTimeout(4500)` 之后直接断言。
+     * 并发跑全量时 Chrome 抢不到 CPU，4.5s 过去了页面可能还没把
+     * data-rail 算出来 → rail 读到 '(unset)' → 偶发红。单跑永远绿，
+     * 因为资源充足。死等时长是治不住的（机器越慢越久），必须改判据。
+     *
+     * 就绪判据取三件事同时成立：
+     *   ① document.readyState === 'complete'
+     *   ② data-rail 已经有值（启动判定跑过了）
+     *   ③ .rail 的实际宽度 > 0（CSS 变量已生效，不是 0 宽）
+     * 轮询而不是 sleep；超时后返回最后一次结果，让断言自己去报。
+     */
+    async waitReady(maxMs, until) {
+      const limit = maxMs || 20000;
+      const t0 = Date.now();
+      let last = null;
+      while (Date.now() - t0 < limit) {
+        last = await ev(`(function(){
+          var r = document.documentElement;
+          var rail = document.querySelector('.rail');
+          var w = rail ? Math.round(rail.getBoundingClientRect().width) : 0;
+          return {
+            readyState: document.readyState,
+            rail: r.dataset.rail || '',
+            railW: w,
+            hasHero: !!document.querySelector('.hero'),
+          };
+        })()`);
+        if (last && last.readyState === 'complete' && last.rail && last.railW > 0
+            && last.hasHero && (!until || until(last))) {
+          return last;
+        }
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      return last;
+    },
     close() {
       try { chrome.kill('SIGKILL'); } catch (e) {}
     },
@@ -228,7 +266,10 @@ test('700×480：从宽窗拖窄后，hero 标题不得压住封面', { skip: SK
   try {
     await br.setSize(1180, 760);
     await br.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/' });
-    await new Promise((r) => setTimeout(r, 4500));
+    /* L-3：轮询到界面真的就绪，不再死等 4500ms */
+    const rdy = await br.waitReady(20000);
+    assert.ok(rdy && rdy.rail && rdy.railW > 0,
+      '界面 20 秒内没就绪（rail 仍是 unset 或 0 宽）：' + JSON.stringify(rdy));
 
     /* 先确认宽窗下是 full（否则后面「拖窄」这一步就没有意义了） */
     const wide = await br.ev(MEASURE);
@@ -278,7 +319,10 @@ test('700×480：用户手动展开 rail 后，标题仍不得压住封面', { s
   try {
     await br.setSize(700, 480);
     await br.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/' });
-    await new Promise((r) => setTimeout(r, 4500));
+    /* L-3：轮询到界面真的就绪，不再死等 4500ms */
+    const rdy = await br.waitReady(20000);
+    assert.ok(rdy && rdy.rail && rdy.railW > 0,
+      '界面 20 秒内没就绪（rail 仍是 unset 或 0 宽）：' + JSON.stringify(rdy));
 
     /* 强制 full：模拟「用户在宽屏展开过、标记已落盘」的状态 */
     const forced = await br.ev(`(function(){
@@ -349,7 +393,10 @@ test('rail 跟随：没手动选过时，拖宽拖窄必须真的改变形态', 
   try {
     await br.setSize(1180, 760);
     await br.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/' });
-    await new Promise((r) => setTimeout(r, 4500));
+    /* L-3：轮询到界面真的就绪，不再死等 4500ms */
+    const rdy = await br.waitReady(20000);
+    assert.ok(rdy && rdy.rail && rdy.railW > 0,
+      '界面 20 秒内没就绪（rail 仍是 unset 或 0 宽）：' + JSON.stringify(rdy));
 
     const mode = () => br.ev(`(document.documentElement.dataset.rail || '(unset)')`);
 

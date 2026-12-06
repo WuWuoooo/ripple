@@ -220,7 +220,8 @@
   --glass:linear-gradient(150deg,rgba(255,255,255,.15),rgba(255,255,255,.05) 48%,rgba(255,255,255,.08));
   --glass-border:rgba(255,255,255,.16);--glass-hl:rgba(255,255,255,.34);
   --shadow:0 24px 50px -24px rgba(0,0,0,.9);
-  --dock-bg:rgba(24,21,34,.66);
+  /* 同上：.66 → .42，深色主题同样要让背后的内容透上来 */
+  --dock-bg:rgba(24,21,34,.42);
   --accent-ink:#120a24;
   /* 投影：深色主题用浓黑才压得住；浅色主题必须换成很淡的暖灰，
      否则黑投影溢到浅底上就是一条「抹不掉的黑色带子」 */
@@ -289,7 +290,16 @@
   --glass:linear-gradient(150deg,rgba(255,255,255,.46),rgba(255,255,255,.24) 50%,rgba(255,255,255,.34));
   --glass-border:rgba(255,255,255,.9);--glass-hl:rgba(255,255,255,1);
   --shadow:0 20px 40px -26px rgba(50,35,20,.45);
-  --dock-bg:rgba(255,253,250,.78);
+  /*
+   * 1.5.0 第二轮：.78 → .42。
+   *
+   * 液态玻璃的关键是「能看见背后的东西在动」。.78 的实底会把
+   * backdrop-filter 的折射整个盖住 —— 实测截图里 dock 几乎是一块
+   * 不透明的浅灰，边缘也看不出弯折。
+   * iOS 的常规玻璃层大约 15~35% 不透明度，这里取 .42 是折中：
+   * 再低会牺牲文字对比度（浅色主题下深色字压在高亮照片上会发虚）。
+   */
+  --dock-bg:rgba(255,253,250,.42);
   /*
    * 审查 U-02：这行必须删掉。
    *
@@ -1772,7 +1782,7 @@ html.no-karaoke .lyric .ln.on{color:var(--text)!important}
 .set-group{margin:18px 0 0}
 .set-group>.lbl{font-size:9.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--text3);
   padding:0 4px 8px}
-.set-card{border-radius:18px;overflow:hidden}
+.set-card{border-radius:18px;overflow:hidden;--set-pad-l:14px}
 .set-row{display:flex;align-items:center;gap:12px;padding:13px 14px;min-height:52px}
 /*
  * ===== 1.5.0：分割线要容忍「两项之间夹着别的元素」=====
@@ -2217,7 +2227,7 @@ html.kb-open .pick-hex{
    参考 iOS 26 的 Liquid Glass，四个组成部分：
 
    ① 高斯模糊      backdrop-filter:blur()
-   ② 折射          backdrop-filter:url(#lg-warp) —— 让背景被「弯曲」而不是均匀糊掉
+   ② 折射          backdrop-filter:url(var(--lg-lens)) —— 只有边缘弯折（见 ②-b）
    ③ 反射          顶部高光 + 底部反光 + 边缘亮线（inset box-shadow 与渐变伪元素）
    ④ 动态响应      按压/悬停时玻璃「变厚」—— 模糊与折射强度一起抬升
 
@@ -2257,20 +2267,22 @@ html:not(.perf-low) .np-sheet,
 html:not(.perf-low) .toast,
 html:not(.perf-low) .acct{
   /*
-   * ② 折射：url(#lg-warp) 必须在 blur 之后 ——
-   * 先糊再扭，得到的才是「厚玻璃边缘弯曲」的观感；
-   * 反过来（先扭再糊）会把位移抹平，等于没做。
+   * ② 折射：这里是**不折射**的保底写法（只看模糊 + 饱和度）。
+   *
+   * 为什么拆成两条而不是直接写 url()：
+   * `backdrop-filter: url(#svg)` 目前只有 Chromium 支持，Safari / Firefox
+   * 会**整个声明失效**（WebKit bug 245510）—— 那样连模糊都没了，
+   * 玻璃会变成一块透明板。所以折射必须在 @supports 里单独加，
+   * 见下面「②-b 边缘折射」那段。
    */
   -webkit-backdrop-filter:
     blur(var(--glass-blur))
     saturate(var(--glass-sat))
-    brightness(calc(1 + var(--glass-strength) * .06))
-    url(#lg-warp);
+    brightness(calc(1 + var(--glass-strength) * .06));
   backdrop-filter:
     blur(var(--glass-blur))
     saturate(var(--glass-sat))
-    brightness(calc(1 + var(--glass-strength) * .06))
-    url(#lg-warp);
+    brightness(calc(1 + var(--glass-strength) * .06));
 
   /*
    * ③ 反射：外投影 + 顶部亮线 + 底部反光 + 一圈内亮边。
@@ -2348,36 +2360,209 @@ html:not(.perf-low) .tabbar:active,
 html:not(.perf-low) .dock-inner:active,
 html:not(.perf-low) .hero:active,
 html:not(.perf-low) .acct:active{
+  /*
+   * 这里**不带折射**。原因有两层：
+   *   ① 基础规则要能被所有浏览器执行，而 url() 形式的 backdrop-filter
+   *      在 Safari / Firefox 上会让**整条声明作废** → 连按压反馈都没了；
+   *   ② 按压的折射增强由下面 @supports 里那条单独负责。
+   */
   -webkit-backdrop-filter:
     blur(calc(var(--glass-blur) * 1.18))
     saturate(calc(var(--glass-sat) * 1.06))
-    brightness(calc(1 + var(--glass-strength) * .16))
-    url(#lg-warp);
+    brightness(calc(1 + var(--glass-strength) * .16));
   backdrop-filter:
     blur(calc(var(--glass-blur) * 1.18))
     saturate(calc(var(--glass-sat) * 1.06))
-    brightness(calc(1 + var(--glass-strength) * .16))
-    url(#lg-warp);
+    brightness(calc(1 + var(--glass-strength) * .16));
   transition:backdrop-filter var(--dur-s) var(--ease-out),
              -webkit-backdrop-filter var(--dur-s) var(--ease-out),
              transform var(--dur-s) var(--ease-out);
 }
 
 /*
- * 小元素用高频滤镜：dock 里的播放按钮、顶部圆形按钮这些。
- * 位移大 + 频率低会在小面积上被扭成噪点，所以单独一套参数。
+ * 小元素（顶栏圆按钮、封面圆钮、歌单角标）：只保留模糊。
+ *
+ * ⚠️ 这条规则里**不能**出现 var(--lg-lens)。踩过一次：
+ * 改主链时把这条也写成了 var(--lg-lens, url(#lg-lens-none))，
+ * 而 .c-card .c-k 并不在 JS 的折射名单里（为了控制滤镜数量刻意排除），
+ * 于是它取到兜底值 —— 一个**不存在的滤镜**。
+ * 浏览器对不存在的 url() 滤镜会让整条 backdrop-filter 作废，
+ * 结果那 28 个角标连普通模糊都没了（实测计算值指向 #lg-lens-none）。
+ *
+ * 需要折射的三个元素由下面 @supports 里那条单独覆盖。
  */
 html:not(.perf-low) .tb-btn,
 html:not(.perf-low) .np-top .cir,
 html:not(.perf-low) .c-card .c-k{
   -webkit-backdrop-filter:
     blur(calc(var(--glass-blur) * .55))
-    saturate(var(--glass-sat))
-    url(#lg-warp-sm);
+    saturate(var(--glass-sat));
   backdrop-filter:
     blur(calc(var(--glass-blur) * .55))
-    saturate(var(--glass-sat))
-    url(#lg-warp-sm);
+    saturate(var(--glass-sat));
+}
+
+/*
+ * ============================================================
+ * ②-b 边缘折射（真·液态玻璃的透镜部分）
+ * ============================================================
+ *
+ * ## 为什么要换掉以前的 feTurbulence 方案
+ *
+ * 旧方案是 `feTurbulence` + `feDisplacementMap scale=52`。问题是：
+ *
+ *   · `feTurbulence` 生成的是**随机噪声**，它压根不是透镜的位移场。
+ *     scale=52 意味着整片画面被随机挪动最多 ±26px ——
+ *     不是「边缘弯折」，而是**整个玻璃面都在乱晃**。
+ *   · 后果分两种，第二种是用户报上来的那个：
+ *       ① 玻璃边缘的直线被随机折断；
+ *       ② 玻璃**下面滚过去的文字**被揉成一团。
+ *     注意 ② 里的字并不是「玻璃上的字」，而是背景层的字 ——
+ *     但人眼看到的就是「字体被扭曲了」，而且因为位移是随机的，
+ *     连 1px 的垂直参考线都能被扭出波浪。
+ *
+ * 现在改成按元素尺寸现算的 SDF 贴图（见 js/glass-lens.js）：
+ *   · 内部恒为 128（不位移）→ 玻璃中间的文字**完全不会被扭**；
+ *   · 只有边缘一圈按 sin² 钟形曲线向内弯折 → 这才是凸透镜的观感。
+ *
+ * ## 为什么必须包在 @supports 里
+ *
+ * Safari / Firefox 不支持给 backdrop-filter 传 url()（WebKit 245510），
+ * 而且它们不是「忽略这个函数」，是**整条声明作废**。
+ * 不包 @supports 的话，这两个浏览器上连模糊都没了，玻璃变成透明板。
+ *
+ * `--lg-lens` 由 glass-lens.js 逐个元素写入（因为每个元素的贴图
+ * 必须按它自己的尺寸生成）。JS 没跑起来 / 还没绑定时，
+ * var() 的兜底 `url(#lg-lens-none)` 指向一个不存在的滤镜 ——
+ * 浏览器会忽略这个不存在的引用，效果退回「只有模糊」，依然可用。
+ */
+@supports (backdrop-filter: url(#lg-lens-none)) or (-webkit-backdrop-filter: url(#lg-lens-none)) {
+  /* 大块玻璃表面：导航、播放面板、toast、设置卡片 */
+  html:not(.perf-low):not(.lg-off) .glass,
+  html:not(.perf-low):not(.lg-off) .tabbar,
+  html:not(.perf-low):not(.lg-off) .dock-inner,
+  html:not(.perf-low):not(.lg-off) .hero,
+  html:not(.perf-low):not(.lg-off) .np-sheet,
+  html:not(.perf-low):not(.lg-off) .toast,
+  html:not(.perf-low):not(.lg-off) .acct,
+  /* 平板/桌面宽屏的侧栏：整块玻璃，虽然手机上不出现 */
+  html:not(.perf-low):not(.lg-off) .rail{
+    -webkit-backdrop-filter:
+      blur(var(--glass-blur))
+      saturate(var(--glass-sat))
+      brightness(calc(1 + var(--glass-strength) * .06))
+      var(--lg-lens, url(#lg-lens-none));
+    backdrop-filter:
+      blur(var(--glass-blur))
+      saturate(var(--glass-sat))
+      brightness(calc(1 + var(--glass-strength) * .06))
+      var(--lg-lens, url(#lg-lens-none));
+  }
+  /*
+   * 按下时折射要**一起变强**，不然「材质在流动」那种手感只做了一半。
+   * 这里只是把模糊和亮度抬起来；位移量本身由贴图决定，不跟着动 ——
+   * 动画改 feDisplacementMap 的 scale 会逐帧重建滤镜，代价太高。
+   */
+  html:not(.perf-low):not(.lg-off) .tabbar:active,
+  html:not(.perf-low):not(.lg-off) .dock-inner:active,
+  html:not(.perf-low):not(.lg-off) .hero:active,
+  html:not(.perf-low):not(.lg-off) .acct:active{
+    -webkit-backdrop-filter:
+      blur(calc(var(--glass-blur) * 1.18))
+      saturate(calc(var(--glass-sat) * 1.06))
+      brightness(calc(1 + var(--glass-strength) * .16))
+      var(--lg-lens, url(#lg-lens-none));
+    backdrop-filter:
+      blur(calc(var(--glass-blur) * 1.18))
+      saturate(calc(var(--glass-sat) * 1.06))
+      brightness(calc(1 + var(--glass-strength) * .16))
+      var(--lg-lens, url(#lg-lens-none));
+  }
+  /*
+   * 小元素只留顶栏圆按钮和播放页封面圆钮。
+   *
+   * 歌单卡片的角标（.c-k）和播放钮（.c-play）**故意不在这里**：
+   * 一屏 28 张卡片就是 56 个玻璃面，实测首屏滤镜总数会到 80，
+   * 而它们面积小到看不出折射。它们仍保留外面那条普通的模糊。
+   *
+   * ⚠️ 这里踩过一个坑，必须把 .c-k 显式排除掉：
+   * 它自己也匹配 `.glass` 那个分组……不对，它匹配的是 `.c-card .c-k`，
+   * 但 `.glass` 分组里并没有它。真正的问题是它**不在任何一处被赋值**，
+   * 于是 var(--lg-lens, url(#lg-lens-none)) 取到兜底值 —— 一个不存在的滤镜。
+   * 浏览器对不存在的 url() 滤镜会**整条 backdrop-filter 作废**，
+   * 结果角标连普通的模糊都没了（实测计算值指向 #lg-lens-none，
+   * 而那个 filter 在 DOM 里根本不存在）。
+   *
+   * 所以：凡是会吃到 var(--lg-lens) 的元素，要么被 JS 绑定，
+   * 要么在这里显式排除。.c-k 属于后者。
+   */
+  html:not(.perf-low):not(.lg-off) .tb-btn,
+  html:not(.perf-low):not(.lg-off) .np-top .cir{
+    -webkit-backdrop-filter:
+      blur(calc(var(--glass-blur) * .55))
+      saturate(var(--glass-sat))
+      var(--lg-lens, url(#lg-lens-none));
+    backdrop-filter:
+      blur(calc(var(--glass-blur) * .55))
+      saturate(var(--glass-sat))
+      var(--lg-lens, url(#lg-lens-none));
+  }
+}
+
+/*
+ * ============================================================
+ * ②-c 折射的性能优化：让滤镜结果能被合成器复用
+ * ============================================================
+ *
+ * ## 问题
+ *
+ * 真机高画质下滚动会掉到 30~45 帧。实测（无头 Chrome，滚动 2 秒采帧）：
+ *
+ *   | 状态              | p10 帧率 | 最差帧 |
+ *   |-------------------|---------|--------|
+ *   | 折射全开          | 53.5    | 34.3ms |
+ *   | 全部退成纯模糊    | 58.1    | 25.3ms |
+ *   | 滤镜在但 scale=0  | 48.8    | 34.8ms |
+ *
+ * 关键在第三行：把位移量设成 0（等于「不扭了」）**并没有变快**。
+ * 所以开销不在位移幅度，而在「这条 SVG 滤镜链每帧都要重新求值」——
+ * feImage 取样 + feDisplacementMap 的重采样都是整块的离屏操作，
+ * 只要元素被标记为「需要重绘」，这一整套就得重跑。
+ *
+ * ## 做法：把每个玻璃面提升为独立合成层
+ *
+ * 加了 will-change 的元素会被合成器单独提层；滚动时如果它只是**移动位置**、
+ * 内部像素不变，合成器可以直接复用上一帧的纹理（layer promotion + tiling），
+ * 不必回到主线程重跑滤镜。
+ *
+ * 为什么这里值得常驻 will-change：
+ * 项目里其他地方（.np.animating 等）把它写成「只在动画期间挂上」，
+ * 因为那些元素本来就不常动。但**玻璃面板是常驻的**，而且每帧都可能
+ * 因为背后的列表滚动而重新求值 —— 这种「长期、频繁」的场景正是
+ * will-change 该常驻的地方。代价是每个玻璃面占一块独立纹理显存，
+ * 24 个面在手机上完全可接受（远小于一张专辑封面）。
+ *
+ * ⚠️ 只给**大块**玻璃加。小圆按钮（28~44px）提层的收益抵不上管理成本，
+ * 而且数量多（顶栏 4 个 + 圆钮 2 个）。这条边界要和 JS 的 SURFACES 名单一致。
+ */
+@supports (backdrop-filter: url(#lg-lens-none)) or (-webkit-backdrop-filter: url(#lg-lens-none)) {
+  html:not(.perf-low):not(.lg-off) .glass,
+  html:not(.perf-low):not(.lg-off) .tabbar,
+  html:not(.perf-low):not(.lg-off) .dock-inner,
+  html:not(.perf-low):not(.lg-off) .hero,
+  html:not(.perf-low):not(.lg-off) .np-sheet,
+  html:not(.perf-low):not(.lg-off) .toast,
+  html:not(.perf-low):not(.lg-off) .acct,
+  html:not(.perf-low):not(.lg-off) .rail{
+    /*
+     * will-change 里的 backdrop-filter 提示 WebKit/Blink 把它放进
+     * 独立的合成层并缓存滤镜输出。
+     *
+     * 不能写 translateZ(0) 代替：那只是「提升为合成层」，
+     * 并不会告诉引擎「这个元素的 фильтр 输出可以缓存」。
+     */
+    will-change: backdrop-filter;
+  }
 }
 
 /*
@@ -2394,6 +2579,8 @@ html.lg-off:not(.perf-low) .acct{
   -webkit-backdrop-filter:none;
   backdrop-filter:none;
   background:color-mix(in srgb, var(--bg) 92%, transparent);
+  /* 关掉玻璃时把折射变量也清掉，别让 SVG 滤镜继续参与合成 */
+  --lg-lens:none;
 }
 
 /*
@@ -2401,5 +2588,5 @@ html.lg-off:not(.perf-low) .acct{
  * display:none 的 filter 不占运行时，但保留它可以让状态切换无闪烁，
  * 所以这里只是把它藏起来，而不是删除节点。
  */
-html.perf-low #lg-warp,
-html.perf-low #lg-warp-sm{display:none}
+html.perf-low #lg-lens-host,
+html.perf-low #lg-lens-host{display:none}

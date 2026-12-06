@@ -929,6 +929,59 @@ function clampInt(v, min, max, dflt) {
   return Math.min(max, Math.max(min, Math.trunc(n)));
 }
 
+/*
+ * 1.5.0 审查 H-3：把 1.5.0 新加的两条命令的参数校验抠成纯函数。
+ *
+ * 原来校验直接写在 switch 的 case 里，测试只能比对「发出去的上游 path 对
+ * 不对」—— 把校验整段删掉，41 条用例照样全绿（审查员变异实测过）。
+ * 纯防御逻辑没有任何行为级守护，等于没有防线。
+ *
+ * 抠出来 + 导出后，测试可以像调 SDK 一样喂非法入参并断言抛错，
+ * 不必真起 HTTP 服务、也不必连网易云。
+ */
+
+/** 码点口径长度（emoji 算 1 个字，与 Java codePointCount / Rust chars().count() 一致） */
+function codePointLength(str) {
+  return Array.from(String(str)).length;
+}
+
+/** comment_floor 的参数校验。合法返回清洗后的对象，非法 throw badRequest。 */
+function validateCommentFloor(p) {
+  const q = p || {};
+  const tid = String(q.threadId == null ? '' : q.threadId);
+  if (!/^R_SO_4_\d+$/.test(tid)) throw badRequest('comment_floor: threadId 不合法');
+  const pcid = String(q.parentCommentId == null ? '' : q.parentCommentId);
+  if (!/^\d+$/.test(pcid)) throw badRequest('comment_floor: parentCommentId 必须是数字');
+  /*
+   * 审查 L-1：time 非法值时三端口径不一 —— Android / Rust 静默回落 -1
+   * （当首页拉），server 原本直接 400。统一到**兜底 -1**：
+   * 老前端有依赖容错的路径，改成报错会让它们凭空变红，而游标非法本来就
+   * 等价于「从头拉」，兜底是更保守的选择。
+   */
+  const rawT = String(q.time == null ? '-1' : q.time).trim();
+  const t = /^-?\d+$/.test(rawT) ? rawT : '-1';
+  /* L-5：limit 也做数字校验，别把任意对象直接拼进上游 body */
+  const lim = String(q.limit == null ? 20 : q.limit);
+  if (!/^\d+$/.test(lim)) throw badRequest('comment_floor: limit 必须是数字');
+  const limN = Number(lim);
+  if (limN < 1 || limN > 100) throw badRequest('comment_floor: limit 超出范围 1-100');
+  return { threadId: tid, parentCommentId: pcid, time: t, limit: String(limN) };
+}
+
+/** comment_reply 的参数校验。合法返回清洗后的对象，非法 throw badRequest。 */
+function validateCommentReply(p) {
+  const q = p || {};
+  const tid = String(q.threadId == null ? '' : q.threadId);
+  if (!/^R_SO_4_\d+$/.test(tid)) throw badRequest('comment_reply: threadId 不合法');
+  const rcid = String(q.commentId == null ? '' : q.commentId);
+  if (!/^\d+$/.test(rcid)) throw badRequest('comment_reply: commentId 必须是数字');
+  const rtxt = String(q.content == null ? '' : q.content).trim();
+  if (!rtxt) throw badRequest('comment_reply: 内容不能为空');
+  /* M-1：按码点算，140 个 emoji 算 140 字而不是 280 */
+  if (codePointLength(rtxt) > 140) throw badRequest('comment_reply: 最多 140 字');
+  return { threadId: tid, commentId: rcid, content: rtxt };
+}
+
 /** 与 NeteaseClient.call 的命令表一一对应 */
 async function ncmCall(cmd, p = {}) {
   switch (cmd) {
@@ -1105,28 +1158,17 @@ async function ncmCall(cmd, p = {}) {
      * 详见 app/js/netease.js 的 commentReplies 注释）。三端必须一致。
      */
     case 'comment_floor': {
-      const tid = String(p.threadId == null ? '' : p.threadId);
-      const pcid = String(p.parentCommentId == null ? '' : p.parentCommentId);
-      if (!/^R_SO_4_\d+$/.test(tid)) throw badRequest('comment_floor: threadId 不合法');
-      if (!/^\d+$/.test(pcid)) throw badRequest('comment_floor: parentCommentId 必须是数字');
-      const t = String(p.time == null ? '-1' : p.time);
-      if (!/^-?\d+$/.test(t)) throw badRequest('comment_floor: time 必须是整数');
+      const v = validateCommentFloor(p);
       return ncmPost('resource/comment/floor/get', {
-        threadId: tid, parentCommentId: pcid,
-        limit: String(p.limit || 20), time: t,
+        threadId: v.threadId, parentCommentId: v.parentCommentId,
+        limit: v.limit, time: v.time,
       });
     }
     /* 1.5.0：回复某一条评论。与 comment_add 只差一个 commentId。 */
     case 'comment_reply': {
-      const tid2 = String(p.threadId == null ? '' : p.threadId);
-      if (!/^R_SO_4_\d+$/.test(tid2)) throw badRequest('comment_reply: threadId 不合法');
-      const rcid = String(p.commentId == null ? '' : p.commentId);
-      if (!/^\d+$/.test(rcid)) throw badRequest('comment_reply: commentId 必须是数字');
-      const rtxt = String(p.content == null ? '' : p.content).trim();
-      if (!rtxt) throw badRequest('comment_reply: 内容不能为空');
-      if (rtxt.length > 140) throw badRequest('comment_reply: 最多 140 字');
+      const v = validateCommentReply(p);
       return ncmPost('v1/resource/comments/reply', {
-        threadId: tid2, commentId: rcid, content: rtxt,
+        threadId: v.threadId, commentId: v.commentId, content: v.content,
       });
     }
     case 'comments': {
@@ -1867,4 +1909,8 @@ module.exports = {
    */
   makeByteCounter: makeByteCounter,
   MAX_UPSTREAM_BODY: MAX_UPSTREAM_BODY,
+  /* H-3：1.5.0 新命令的参数校验（纯函数，测试可直接喂非法入参断言抛错） */
+  validateCommentFloor: validateCommentFloor,
+  validateCommentReply: validateCommentReply,
+  codePointLength: codePointLength,
 };

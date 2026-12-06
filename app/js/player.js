@@ -683,9 +683,22 @@
       if (!this._normalize) this._rms = 0;
       this._applyGain();
     },
-    /** 归一化对当前音源是否真的有效（和 eqUsable 同一套判据） */
+    /**
+     * 归一化对当前音源是否真的有效。
+     *
+     * 审查 M-4：原来这里只调 _canGraph()，注释却写「和 eqUsable 同一套判据」——
+     * 两者回答的不是同一个问题：
+     *   · _canGraph    问「这个 CDN host 能不能接」（能力）
+     *   · _onlineGraphOK 问「当前这首接上了没」（现状）
+     * 在线歌首次播放、归一化开启但图还没建好时，_canGraph 因 CORS 缓存命中
+     * 返回 true → 面板谎报「已生效」，用户以为在起作用其实没有。
+     * 现在与 eqUsable 同源：在线源读现状，其余走能力判定。
+     */
     normalizeUsable(track) {
-      return this._canGraph(track || this.track);
+      const t = track || this.track;
+      if (!t) return false;
+      if (t.source === 'online') return !!this._onlineGraphOK;
+      return this._canGraph(t);
     },
     /** 从时域样本实测 RMS（0..1 的均方根），平滑后写进 this._rms */
     _measureLoudness() {

@@ -495,6 +495,96 @@ test('真实仓库冒烟：当前 version.json 能生成带 versionCode 标记�
   assert.ok(!/^---$/m.test(out.body), '真实仓库生成的正文里也不该有分隔线');
 });
 
+/* ------------------------------------------------- 章节顺序（1.5.0） */
+
+test('CHANGELOG 的「摘要 / 详情」块必须成对且紧邻，不能被下一版的摘要隔开', () => {
+  /*
+   * 起因（用户 2026-12-06 直接指出）：
+   *
+   *   ## 1.5.0 — 第二十四个版本     ← 1.5.0 摘要
+   *   ## 1.4.6 — 第二十三个版本     ← 1.4.6 摘要
+   *   ## 1.5.0 详情（技术记录）      ← 1.5.0 详情：跑到 1.4.6 摘要的**下面**去了
+   *   ## 1.4.6 详情（技术记录）
+   *
+   * 读起来就是「1.5.0 的技术记录挂在 1.4.6 底下」。历史上 1.4.5 甚至
+   * 整个摘要段都不见了（内容被并进 1.4.4 段尾），说明这种错位没人拦。
+   *
+   * 为什么它一直没被发现：Release 正文只取**第一个 --- 之前**，
+   * 所以正文永远是对的 —— 错的只有仓库里给人读的那一半。
+   * 也就是说「生成器绿了」根本覆盖不到这个形状，
+   * 必须单独钉一条只看**仓库文档结构**的判据。
+   *
+   * 判据：对每个 `## <ver> — <别名>` 摘要块，如果同一份文档里存在
+   * `## <ver> 详情`，那么两者之间**不能再出现别的 `## ` 标题**。
+   */
+  const docs = [
+    { file: 'CHANGELOG.md', detail: /^## (\d+\.\d+\.\d+) 详情/ },
+    { file: 'docs/en/CHANGELOG_en.md', detail: /^## (\d+\.\d+\.\d+) details/ },
+  ];
+
+  const problems = [];
+  for (const d of docs) {
+    const lines = fs.readFileSync(path.join(ROOT, d.file), 'utf8').split(/\r?\n/);
+    /* 先收集所有详情块的 (版本, 行号) */
+    const details = new Map();
+    lines.forEach((l, i) => {
+      const m = d.detail.exec(l);
+      if (m) details.set(m[1], i);
+    });
+    /* 再逐个摘要块检查：它和它自己的详情块之间有没有别的 ## */
+    lines.forEach((l, i) => {
+      if (!/^## \d+\.\d+\.\d+ — /.test(l)) return;
+      const ver = /^## (\d+\.\d+\.\d+) — /.exec(l)[1];
+      const dAt = details.get(ver);
+      if (dAt == null) return;          // 没写详情块（老版本），跳过
+      if (dAt <= i) return;             // 详情写在摘要上面，另说
+      for (let k = i + 1; k < dAt; k++) {
+        if (lines[k].startsWith('## ')) {
+          problems.push(
+            d.file + '：' + ver + ' 的摘要（第 ' + (i + 1) + ' 行）与详情（第 '
+            + (dAt + 1) + ' 行）之间插进了「' + lines[k] + '」'
+          );
+          break;
+        }
+      }
+    });
+  }
+
+  assert.deepEqual(problems, [],
+    '摘要块与它自己的详情块没有紧挨着 —— 读起来会像「这一版的技术记录挂在下一版底下」：\n  '
+    + problems.join('\n  '));
+});
+
+test('每个「## <ver> — 别名」摘要块里必须至少有列表项（防 1.4.5 那种整段消失）', () => {
+  /*
+   * 1.4.5 在 CHANGELOG 里**没有** `## 1.4.5 — 第二十二个版本` 这一行，
+   * 它的摘要条目被并进了 1.4.4 段的末尾（第一条还是「修一个存活了 5 个
+   * 版本的 blocker」，那是 1.4.5 的内容）。
+   *
+   * 后果：Release 正文生成器按 "## <versionName>" 找段落，
+   * 找不到就**硬失败**（这是对的）；但只要没人给 1.4.5 单独发过 Release，
+   * 就永远不会有人发现它缺段。于是这个洞一直留着。
+   *
+   * 这条判据是**结构性**的：只要写了 `## X — 别名`，X 段里就必须有
+   * 至少一个 `- ` 列表项，否则那个标题是个空壳。
+   */
+  const lines = fs.readFileSync(path.join(ROOT, 'CHANGELOG.md'), 'utf8').split(/\r?\n/);
+  const empty = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!/^## \d+\.\d+\.\d+ — /.test(lines[i])) continue;
+    const ver = /^## (\d+\.\d+\.\d+)/.exec(lines[i])[1];
+    let items = 0;
+    for (let k = i + 1; k < lines.length; k++) {
+      if (lines[k].startsWith('## ')) break;
+      if (lines[k].startsWith('---')) break;      // 摘要区到此结束
+      if (/^ {0,2}- /.test(lines[k])) items++;
+    }
+    if (items === 0) empty.push(ver + '（第 ' + (i + 1) + ' 行）');
+  }
+  assert.deepEqual(empty, [],
+    '以下版本标题下面一条摘要都没有 —— 要么补条目，要么把标题删掉：\n  ' + empty.join('\n  '));
+});
+
 /* --------------------------------------------------- 续行（1.3.8） */
 
 test('列表项写两行时，续行必须保留，且不能被空行与上一条隔开', () => {

@@ -227,7 +227,7 @@
   [data-page="playlist"] .list#plTracks{columns:2;column-gap:28px}
   [data-page="library"] .list#libList .row,
   [data-page="playlist"] .list#plTracks .row{break-inside:avoid}
-  .set-card{border-radius:20px}
+  .set-card{border-radius:20px;--set-pad-l:16px}
   .set-row{padding:14px 16px}
 }
 
@@ -656,12 +656,8 @@
   .sld{width:92px}
   .set-row{padding:12px 12px;gap:10px}
   .set-row .tx b{font-size:12px}
-  /*
-   * 手风琴预览的左右留白必须跟着 .set-row 一起收，
-   * 否则窄屏上预览内容会比上面的标题再往里缩 2px，看着不对齐。
-   */
-  .acc-slot{padding:0 12px}
-  .acc-slot:not([hidden]){margin:0 -12px;padding:0 12px}
+  /* 手风琴预览的左右留白跟着 .set-row 一起收（槽位读的就是这个变量） */
+  .set-card{--set-pad-l:12px}
   .eq-bands{gap:6px;padding:14px 4px 4px}
   .eq-track,.eq-track input{height:96px}
   .eq-track input{width:96px}
@@ -742,7 +738,7 @@ html.perf-low .art .ripple{display:none}
  *   ③ prefers-reduced-motion —— 折射本身不涉及动画，但这类用户往往
  *      也对「画面在流动」敏感，一并退化成普通毛玻璃更合适
  *
- * 注意这里必须用 !important 压过 base.css 里那套带 url(#lg-warp) 的写法。
+ * 注意这里必须用 !important 压过 base.css 里那套带 var(--lg-lens) 的写法。
  */
 @media (prefers-reduced-motion:reduce){
   html:not(.perf-low) .glass,
@@ -919,7 +915,7 @@ html.bg-idle .ambient{opacity:.24}
  * ## M-4（1.4.5）：为什么这份名单现在**不可能再漏**
  *
  * 原来这里是**手写选择器清单**，1.4.4 时漏了三处 —— 而其中两处是常驻 DOM：
- *   · .tb-btn      顶栏 4 个圆按钮（带 url(#lg-warp-sm) 折射滤镜）
+ *   · .tb-btn      顶栏 4 个圆按钮（带 var(--lg-lens) 边缘折射）
  *   · .rail       平板/桌面侧栏（min-width:700px 档）
  *   · .modal-wrap 弹窗遮罩 blur(6px)
  * 漏的根因很典型：base.css:2308 那条规则把 `.tb-btn` / `.np-top .cir` /

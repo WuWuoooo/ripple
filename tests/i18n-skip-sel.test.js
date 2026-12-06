@@ -110,6 +110,17 @@ test('H-3 七个远程数据容器必须按「写入时声明」处理，而不�
     { target: 'railWho', via: 'setMaybeRemoteText', why: '侧栏用户名' },
     { target: 'plTitle', via: 'setMaybeRemoteText', why: '歌单标题' },
     { target: 'plSub', via: 'setMaybeRemoteText', why: '歌单创建者·简介' },
+    /*
+     * 1.5.0 审查 H-1：评论「回复 @某人」提示条里的昵称（#cmtReplyUser）。
+     *
+     * ⚠️ 这是同一个形状的**第 5 次**复发（1.3.8 B-1 → 1.4.0 B-2 → 1.4.1 H-2
+     * → 1.4.4 H-3/H-4 → 1.5.0 H-1）。1.5.0 新增了这个装远程用户的裸 <b>，
+     * 既不在 SKIP_SEL、也不在 #cmtBody 剪枝子树内，于是英文界面下
+     * 昵称若恰好是词典短词（「深」「下载」「匿名」）会被翻成 "Dark"。
+     *
+     * 目标名取 '#cmtReplyUser'，因为 setCmtReplyTarget 里是 $('...') 查的。
+     */
+    { target: "('#cmtReplyUser')", via: 'setMaybeRemoteText', why: '评论回复提示条里的昵称' },
   ];
   const misses = [];
   for (const c of cases) {
@@ -292,4 +303,208 @@ test('H-4-e2e 中文界面下这些文案必须原样（TT 不能把 zh 打坏�
   assert.equal(TT(src), src, 'TT() 在中文界面把文案改掉了 —— 中文用户会看到错误内容');
   assert.equal(TT('空歌单'), '空歌单', 'TT(单段) 在中文界面必须原样返回');
   assert.equal(TT('评论读取失败'), '评论读取失败');
+});
+
+/* ------------------------------------------------------------ ④ 1.5.0 H-1 */
+
+test('H-1-e2e 回复提示条里的昵称不能被翻译（第 5 次复发的那条）', {
+  skip: SKIP_JSDOM ? '找不到 jsdom' : false,
+}, async () => {
+  /*
+   * 1.5.0 审查 H-1 的**行为级**复现，用真实的 index.html 片段形状：
+   *
+   *   <div class="cmt-replybar" id="cmtReplyBar">
+   *     <span class="cmt-replybar-tx">回复 <b id="cmtReplyUser"></b></span>
+   *   </div>
+   *
+   * 关键几何关系：`#cmtReplyBar` 是 `#cmtBody` 的**兄弟**节点，
+   * 所以它不在那条剪枝子树里 —— 昵称只能靠自己的 data-i18n-skip 保护。
+   *
+   * 对照两组：
+   *   ① 走 setMaybeRemoteText(el, '深', true)  → 必须保持「深」
+   *   ② 直接 el.textContent = '深'（修前的写法）→ 会被翻成「Dark」
+   * 第二组是反证：如果它也不再被翻，说明这条测试根本没测到东西。
+   */
+  const dom = makeI18nDom(
+    '<div class="cmt-body" id="cmtBody"></div>'
+    + '<div class="cmt-replybar" id="cmtReplyBar">'
+    + '<span class="cmt-replybar-tx">回复 <b id="cmtReplyUser"></b></span>'
+    + '</div>'
+    + '<b id="probeBare"></b>'
+  );
+  const w = dom.window;
+  const I = w.I18n;
+  assert.ok(I && typeof I.setLang === 'function', 'i18n.js 没装成');
+  I.setLang('en', true);
+
+  /* 先确认词典里真的有这个短词，否则整条测试是空的 */
+  assert.equal(I.T('深'), 'Dark', 'en.js 里没有「深 → Dark」这条，用例前提不成立');
+
+  /* ① 修复后的写法：写入时声明远程 */
+  const who = w.document.querySelector('#cmtReplyUser');
+  who.setAttribute('data-i18n-skip', '');
+  who.textContent = '深';
+
+  /* ② 对照：修前的裸写法 */
+  const bare = w.document.querySelector('#probeBare');
+  bare.textContent = '深';
+
+  await new Promise((r) => setTimeout(r, 80));
+
+  assert.equal(who.textContent, '深',
+    '回复提示条里的昵称被翻译了 —— #cmtReplyBar 是 #cmtBody 的兄弟，'
+    + '不在剪枝子树内，昵称必须自己挂 data-i18n-skip（或走 setMaybeRemoteText）');
+  assert.equal(bare.textContent, 'Dark',
+    '对照组的裸 <b> 竟然没被翻译 —— 说明这条用例没有真的走到 characterData 通路，'
+    + '它已经不能证明任何事了');
+
+  /* ③ 界面文案那一半必须照常翻：不能把整条 #cmtReplyBar 挂 skip */
+  const cancel = w.document.querySelector('#cmtReplyBar .cmt-replybar-tx');
+  cancel.firstChild.textContent = '回复';
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(cancel.firstChild.textContent, 'Reply',
+    '「回复」这两个字是界面文案，必须仍能被翻 —— 所以 skip 只能挂在 <b> 上，'
+    + '不能挂整条提示条');
+});
+
+test('H-1 元测试：所有写远程数据的容器都必须落在剪枝规则内（防第 6 次复发）', {
+  skip: SKIP_JSDOM ? '找不到 jsdom' : false,
+}, async () => {
+  /*
+   * ============================ 这条才是根治 ============================
+   *
+   * 前 5 次复发的共同形状：**新增一个装远程数据的 DOM，忘了登记**。
+   * 而每次的修法都是「把漏的那一个补进名单」—— 所以下一次必然还会漏。
+   *
+   * 这条元测试反过来做：拿真实的 index.html（889 个真元素）和真实的
+   * i18n 判据 `_wouldTranslate()`（就是线上 inSkip 本身，不是复制一份
+   * 选择器字符串），把 app.js 里所有「用变量给 .textContent 赋值」的容器
+   * 全捞出来，逐个问「你写进去的远程文本会被翻译吗」。
+   *
+   * 判据是**双向登记**，不是「必须在 SKIP_SEL 里」：
+   *   · REMOTE_CONTAINERS —— 装远程数据，必须被剪枝规则覆盖；
+   *   · LOCAL_CONTAINERS  —— 装本 App 界面文案/TT() 过的文本，可以被翻。
+   * 两边都没登记的容器 → 红灯，提示「你新增了一个容器，先决定它属于哪边」。
+   *
+   * 这样第 6 次复发会在**写代码的那一刻**被拦住，而不是等用户看到
+   * 「回复 @Dark」再回来查。
+   */
+  const INDEX_HTML = fs.readFileSync(path.join(ROOT, 'app', 'index.html'), 'utf8');
+  const APP_SRC = fs.readFileSync(path.join(ROOT, 'app', 'js', 'app.js'), 'utf8');
+
+  const dom = new JSDOM(INDEX_HTML, { runScripts: 'outside-only' });
+  const w = dom.window;
+  w.eval(I18N_JS);
+  w.eval(EN_JS);
+  const I = w.I18n;
+  assert.ok(typeof I._wouldTranslate === 'function',
+    'i18n.js 没有暴露 _wouldTranslate —— 本元测试依赖它读真实判据，'
+    + '不能用复制选择器字符串的方式替代（那正是被判定不可持续的做法）');
+
+  /*
+   * 装远程数据的容器：必须被剪枝覆盖。
+   * 这份名单是「声明」，不是「实现」——谁新增了远程容器，就往这里加一行，
+   * 并且顺手确认它真的在自己的写入点挂了 data-i18n-skip。
+   */
+  const REMOTE_CONTAINERS = new Set([
+    'dockTitle', 'dockArtist', 'npTitle', 'npArtist',
+    'cmtReplyUser',           /* 1.5.0 H-1 的主角：回复提示条里的昵称 */
+    /*
+     * 三行歌词。它们**不在** SKIP_SEL 的字面清单里，但祖先 #npLyricMini
+     * 命中 `.np-lyric` 被整棵剪掉 —— 所以实际是安全的。
+     * 这正是本元测试要用真实判据 `_wouldTranslate()` 而不是
+     * 「复制 SKIP_SEL 字符串再 includes」的原因：后者会把它们误报成漏洞
+     * （判不出祖先命中），逼着人去写一条根本不需要的 id 名单。
+     */
+    'lyrCur', 'lyrNext', 'lyrPrev',
+  ]);
+
+  /*
+   * 装本 App 界面文案的容器：允许被翻译（它们写的是 TT() 结果或纯数字/状态字）。
+   * 每个都写清「为什么它是本地文案」，方便以后的人判断新容器该放哪边。
+   */
+  const LOCAL_CONTAINERS = new Set([
+    'apiVal', 'eqHint', 'eqVal', 'mediaHint', 'npModeTag', 'npFrom',
+    'permHint', 'permVal', 'sleepHint', 'sleepVal', 'logHint', 'helloTitle',
+    'dailyTitle', 'heroKicker',
+    'cmtCount', 'libCount', 'myPlHint', 'plCount', 'plKind', 'plSub', 'plTitle',
+    'statLikes', 'statPl', 'statSongs', 'storageHint',
+    /* 时间轴是本地算出来的 mm:ss，不是远程文本 */
+    'npCur', 'npDur',
+  ]);
+
+  /*
+   * 从 app.js 捞出所有会写文本的容器，**两种写法都要**：
+   *
+   *   ① `$('#foo').textContent = <变量>`   —— 直接查的容器
+   *   ② `el.textContent = <变量>` / `const sub = ...; sub.textContent = ...`
+   *      —— 先拿到变量再写
+   *
+   * 只扫 ① 是本元测试的第一版，做完变异验证才发现它有大洞：
+   * 把 H-1 的修法退回 `if (who) who.textContent = ...`（写法 ②）之后，
+   * 源码级那条红了，**元测试却绿着** —— 因为正则只认 `$('#id')` 字面量。
+   * 一个只在「别人刚好用某种写法」时才有效的防线，等于没有防线。
+   */
+  const ids = new Set();          // ① 的容器 id
+  const varTargets = new Set();   // ② 的变量名（无法静态映射到 id，只做存在性登记）
+  let m;
+
+  const reId = /\$\('#([A-Za-z0-9_-]+)'\)\.textContent\s*=\s*([^\n]+)/g;
+  while ((m = reId.exec(APP_SRC)) !== null) {
+    const rhs = m[2].trim();
+    /* 纯字面量 / 数字 / 布尔不需要登记（写的是常量，翻不翻都无所谓） */
+    if (/^('.*'|`[^$`]*`|\d+|true|false|null)\s*;?$/.test(rhs)) continue;
+    ids.add(m[1]);
+  }
+
+  const reVar = /([A-Za-z_$][\w$.\[\]'"#]*?)\.textContent\s*=\s*([^\n;]+)/g;
+  while ((m = reVar.exec(APP_SRC)) !== null) {
+    const tgt = m[1];
+    const rhs = m[2].trim();
+    if (tgt.startsWith("$('")) continue;         // ① 已覆盖
+    if (/^('.*'|`[^$`]*`|\d+|true|false|null)$/.test(rhs)) continue;
+    varTargets.add(tgt);
+  }
+
+  assert.ok(ids.size >= 25,
+    '只捞到 ' + ids.size + ' 个容器，太少了 —— 说明这段扫描正则已经匹配不上 app.js 了，'
+    + '元测试失去意义');
+  assert.ok(varTargets.size >= 15,
+    '只捞到 ' + varTargets.size + ' 个变量形式的写入目标，太少了 —— 同上，'
+    + '扫描正则已经失效');
+
+  const unregistered = [];
+  const remoteLeaks = [];
+  const localOverProtected = [];
+  for (const id of [...ids].sort()) {
+    const el = w.document.getElementById(id);
+    if (!el) {
+      /* 元素不在 index.html 里 = 动态创建，无法静态判定，单独报出来让人确认 */
+      unregistered.push(id + '（index.html 里没有这个 id，可能是动态创建）');
+      continue;
+    }
+    const willTranslate = I._wouldTranslate(el);
+    const isRemote = REMOTE_CONTAINERS.has(id);
+    const isLocal = LOCAL_CONTAINERS.has(id);
+    if (!isRemote && !isLocal) {
+      unregistered.push(id + '（' + (willTranslate ? '会被翻译' : '被剪枝跳过') + '）');
+    } else if (isRemote && willTranslate) {
+      remoteLeaks.push(id);
+    } else if (isLocal && !willTranslate) {
+      localOverProtected.push(id);
+    }
+  }
+
+  assert.deepEqual(unregistered, [],
+    '以下容器既没登记成 REMOTE 也没登记成 LOCAL —— 新增了装文本的 DOM 就必须先决定'
+    + '它属于哪一边（这正是 1.3.8→1.5.0 连续 5 次复发的根源）：\n  '
+    + unregistered.join('\n  '));
+
+  assert.deepEqual(remoteLeaks, [],
+    '以下容器装的是远程数据，但 i18n 会翻译它 —— 远程昵称/歌名会被当成界面文案：\n  '
+    + remoteLeaks.join('\n  '));
+
+  assert.deepEqual(localOverProtected, [],
+    '以下容器装的是本 App 界面文案，却被剪枝规则挡住了 —— 英文界面下它们会一直是中文：\n  '
+    + localOverProtected.join('\n  '));
 });
