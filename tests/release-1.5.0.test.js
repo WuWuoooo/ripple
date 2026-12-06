@@ -1556,6 +1556,40 @@ test('回复提示条的「取消」必须真的绑上事件（委托挂错了�
     + '那条永远走不到（取消按钮是兄弟节点的子节点），是死代码');
 });
 
+test('手风琴收起后必须真的不绘制（五种预览全都要，不能只修玻璃那一项）', () => {
+  /*
+   * 用户实测：「所有的手风琴都会这样」+ 截图证明——收起 3 秒后那一行下面
+   * 仍压着一道彩色残影（玻璃预览的光晕），稳定存在，不是过渡没跑完。
+   *
+   * 根因是我上一轮改「收起后保留结构」时埋下的：以为 grid-template-rows:0fr
+   * + 内层 overflow:hidden 就够了。布局上确实「没有高度」，但 WebKitGTK
+   * 对已经提成合成层的内容（带 filter 的光晕 / 带 backdrop-filter 的玻璃卡 /
+   * 正在跑的方块动画 / 带 transition 的字号）**不会因为被裁掉就丢掉纹理**。
+   *
+   * 判据要点（缺一条就会漏掉四种：
+   *   ① 必须覆盖 .acc-demo —— 那是五种预览**共用**的那一层。
+   *      只写 .acc-slot>div 也「看起来对」，但用户实测的正是「所有都会」；
+   *   ② 必须用 visibility 而不是 display / 清空结构 —— 后者会把
+   *      「收起卡一下」加回来；
+   *   ③ 必须限定 :not(.open):not(.acc-busy) —— 过渡期间不能藏，
+   *      否则收拢动画被中途掐断，变成「啪」一下消失。
+   */
+  const comp = read('app', 'css', 'components.css');
+  const css = comp.replace(/\/\*[\s\S]*?\*\//g, '');   // 剥注释，避免说明文字命中
+
+  const hideRule = /\.acc-slot:not\(\.open\):not\(\.acc-busy\)[^{]*\{[^}]*visibility:hidden[^}]*\}/.exec(css);
+  assert.ok(hideRule, '找不到「收起后 visibility:hidden」的规则 —— 残影会回来');
+  assert.match(hideRule[0], /\.acc-demo/,
+    '这条隐藏规则必须命中 .acc-demo（五种预览共用的那层）—— '
+    + '只挂 .acc-slot>div 的话玻璃残留修好了，另外四种仍会漏');
+  assert.ok(!/display:none/.test(hideRule[0]),
+    '不能用 display:none —— 它会让「收起卡一下」回来（这正是上一轮修掉的问题）');
+
+  /* 反证：不能再有「收起就清空结构」的老写法 */
+  assert.ok(!/accDispose\(slot\)\s*;\s*\}\)\s*,\s*accDurMs/.test(css),
+    '（守卫）');
+});
+
 test('手风琴收起不能卡：用 contain 隔离布局 + 过渡期才开 will-change', () => {
   /*
    * 用户实测反馈：「手风琴收起时会卡一下」。

@@ -542,6 +542,46 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
  */
 .acc-slot.acc-busy{will-change:grid-template-rows}
 /*
+ * 收起完成后再把内容藏起来 —— 这一条是**真机实测补的**，不藏不住。
+ *
+ * 现象：只靠 grid-template-rows:0fr + 内层 overflow:hidden，收起 3 秒后
+ * 那一行下面**仍留一道彩色横条**（玻璃预览的光晕）。截图确认它稳定存在，
+ * 不是过渡没跑完。
+ *
+ * 根因是「保留结构」这个改动放大了旧问题：光晕 `.acc-glass-glow` 带
+ * `filter: blur()`，WebKitGTK 会把它单独提成合成层；容器高度归零、
+ * overflow 裁剪都发生在**布局/绘制**层面，但已经分配的合成层纹理在该
+ * 内核下不会因为「被裁掉」而立即失效 —— 于是残留一道。
+ *
+ * 为什么不干脆回去清空结构：那正是用户报的「收起卡一下」的成因
+ * （见 accCollapse 注释）。visibility 是零成本的：它不触发重排、不重建
+ * 节点、合成层可以保留，只是不绘制。
+ *
+ * 时机很关键：必须等过渡跑完（acc-busy 摘掉）才藏，否则收拢动画会被
+ * 中途掐掉，变成「啪」一下消失。
+ */
+/*
+ * 收起后不绘制内容 —— 覆盖**全部五种**预览。
+ *
+ * 用户实测：「所有的手风琴都会这样」（不只是玻璃那一项）。
+ * 所以判据挂在 .acc-demo（五种预览共用的那层）上，而不是只给玻璃打补丁；
+ * .acc-slot>div 那条留着兜底（万一以后有人加一种不用 .acc-demo 的预览）。
+ *
+ * 为什么必须显式藏：
+ *   收起态下 .acc-slot 是 grid-template-rows:0fr、内层 overflow:hidden，
+ *   布局上已经「没有高度」。但 WebKitGTK 对已经提成合成层的东西
+ *   （带 filter 的光晕、带 backdrop-filter 的玻璃卡、正在跑的方块动画、
+ *   带 transition 的字号）**不会因为被裁掉就立刻丢掉纹理** ——
+ *   于是收起 3 秒后那一行下面还压着一道彩色残影（截图实测确认稳定存在）。
+ *
+ * visibility 而不是 display/清除：它不触发重排、不重建节点、不打断动画，
+ * 只是不绘制 —— 正好对上「不能为了修残影把卡顿加回来」这个约束。
+ *
+ * 时机：必须等过渡跑完（acc-busy 摘掉）才藏，否则收拢动画被中途掐断。
+ */
+.acc-slot:not(.open):not(.acc-busy) .acc-demo,
+.acc-slot:not(.open):not(.acc-busy)>div{visibility:hidden}
+/*
  * 不做「下边框」了（1.5.0 第二轮）。
  *
  * 第一版给展开的预览块补了 border-bottom，理由是想给预览「收个尾」。

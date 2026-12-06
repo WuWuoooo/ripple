@@ -22,7 +22,8 @@ The single source of truth for the version number is `version.json` in the root 
 - Unified the 140-character cap to **code points** across all four targets (Android used to cap at the 70th emoji), and fixed the desktop's custom page size silently falling back to 20, replies for the old song landing in the new panel after a track change, and the normalize panel falsely reporting "active"
 - Fixed the **reply bar's Cancel button doing nothing**: the click delegation lives on `#cmtBody`, but the button sits in its **sibling** `#cmtReplyBar`, so that `closest()` was dead code
 - Fixed the **accordion stuttering when collapsing**: `.acc-slot` now uses `contain:layout paint` to isolate reflow, `will-change` is only set during the transition, and the structure is **kept** after collapsing (it used to `innerHTML=''` the moment the transition ended, so the compositor dropped its layer texture — a visible "click")
-- Added 61 regression tests (500 total), **39 of them mutation-checked** (reverting to the old code must go red); the 6 accordion, 7 liquid-glass, 9 review and 2 third-round mutations were each verified
+- Fixed the **coloured bar left behind after an accordion collapses** (all five previews, not just the glass one): the previous "keep the structure after collapsing" change relied only on `grid-template-rows:0fr` + `overflow:hidden` clipping, but content already promoted to a composited layer (the blurred glow / backdrop-filter / the running box animation) does not release its texture the moment it is clipped — measured: the ghost was still there 3 s after collapsing. It now uses `visibility:hidden` **after** the transition finishes, which removes the ghost without bringing back the "stutter on collapse"
+- Added 62 regression tests (501 total), **39 of them mutation-checked** (reverting to the old code must go red); the 6 accordion, 7 liquid-glass, 9 review and 2 third-round mutations were each verified
 
 ---
 
@@ -486,7 +487,7 @@ Mutation: move the detail block back -> red.
 
 ---
 
-**JS tests 439 -> 500** (+61; 57 in the new `tests/release-1.5.0.test.js`, the other 8 in
+**JS tests 439 -> 501** (+62; 58 in the new `tests/release-1.5.0.test.js`, the other 8 in
 `tests/i18n-skip-sel.test.js` and 2 in `tests/release-notes.test.js`), Rust unit tests stay at
 38. Three were mutation-checked:
 

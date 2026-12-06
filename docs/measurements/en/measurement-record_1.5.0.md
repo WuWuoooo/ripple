@@ -216,9 +216,9 @@ stack is `tpl`.
 
 ## Tests and mutation checks
 
-**500 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
+**501 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
 
-**61** new tests (57 in `tests/release-1.5.0.test.js`, 8 more added to `tests/i18n-skip-sel.test.js`
+**62** new tests (58 in `tests/release-1.5.0.test.js`, 8 more added to `tests/i18n-skip-sel.test.js`
 and `tests/release-notes.test.js` while fixing the review), **39** of them mutation-checked
 (9 in the first round + 3 for the accordion transition + 8 for Liquid Glass; the row-by-row
 table lives in the CHANGELOG). By feature: 8 accordion "settings preview" tests + 6 accordion
