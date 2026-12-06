@@ -492,7 +492,29 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
  */
 .acc-slot{
   display:grid;
-  grid-template-rows:0fr;
+  /*
+   * ===== 必须是 minmax(0,0fr)，不能只写 0fr（1.5.0 第三轮真机实测）=====
+   *
+   * 写成 `0fr` 时，flex 轨道的最小尺寸是 **auto**，也就是 min-content ——
+   * 而 .acc-demo 自己有纵向 padding（玻璃 6+4、歌词 4+2、其余 6、密度 2），
+   * padding 是**不受 min-height:0 约束**的：min-height 压的是内容盒，
+   * 压不掉 box-sizing:border-box 里的 padding。
+   *
+   * 于是收起后高度卡在 padding 那一档，实测（真 App、411×914）：
+   *   glassBlur 10px / animSpeed 6px / compactList 2px / lyricSize 6px / lyricOffset 6px
+   * 用户看到的就是「收起后下方多出一点空白」。
+   *
+   * 而这个残留高度还顺带制造了第二个症状：高度过渡在 t≈180ms 撞到 10px 下限
+   * 然后冻在那里 390ms（实测 h=10 连 22 帧不变），直到 visibility:hidden
+   * 才突然消失 —— 这就是用户说的「收起到最后内容会卡一下再收回去」。
+   * 两个症状同一个根因。
+   *
+   * minmax(0,0fr) 把最小尺寸强制成 0，padding 不再撑高度，收起后精确归零。
+   * 展开端也必须写成 minmax(0,1fr)：grid-template-rows 只在**轨道结构相同**
+   * 时才逐帧插值，一端 0fr、一端 1fr 会退化成离散跳变（实测 0 → 76 一帧到位，
+   * 等于没有动画）。
+   */
+  grid-template-rows:minmax(0,0fr);
   transition:grid-template-rows var(--dur-l) var(--ease);
   /*
    * 横向留白挂在 slot 上（不是每个预览自己），这样五项预览的左沿天然一致，
@@ -506,12 +528,16 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
   padding:0 var(--set-pad-l,14px);
 }
 /*
- * 展开：0fr → 1fr。
+ * 展开：minmax(0,0fr) → minmax(0,1fr)。
  *
- * 0fr 那一档必须配合内容元素上的 min-height:0，否则子元素的最小高度会把
- * 0fr 撑开，收起后仍留一条。见下面的 .acc-slot>div。
+ * 两端必须写成同一种轨道函数（见上面 .acc-slot 的说明）：
+ * 一端 0fr、一端 1fr 的话 Chrome 认为轨道结构变了，不做插值，
+ * 直接一帧跳到终态 —— 表现为「没有展开动画」。
+ *
+ * 内层 .acc-slot>div 的 min-height:0 仍然要留着：它是让 1fr 轨道
+ * 在内容再高时也能被 flex 收缩的前提，与上面 padding 那条是两件事。
  */
-.acc-slot.open{grid-template-rows:1fr}
+.acc-slot.open{grid-template-rows:minmax(0,1fr)}
 /* 内层包一层，才能让 grid-template-rows 真正参与过渡 */
 .acc-slot>div{overflow:hidden;min-height:0}
 /*

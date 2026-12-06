@@ -23,7 +23,8 @@ The single source of truth for the version number is `version.json` in the root 
 - Fixed the **reply bar's Cancel button doing nothing**: the click delegation lives on `#cmtBody`, but the button sits in its **sibling** `#cmtReplyBar`, so that `closest()` was dead code
 - Fixed the **accordion stuttering when collapsing**: `.acc-slot` now uses `contain:layout paint` to isolate reflow, `will-change` is only set during the transition, and the structure is **kept** after collapsing (it used to `innerHTML=''` the moment the transition ended, so the compositor dropped its layer texture — a visible "click")
 - Fixed the **coloured bar left behind after an accordion collapses** (all five previews, not just the glass one): the previous "keep the structure after collapsing" change relied only on `grid-template-rows:0fr` + `overflow:hidden` clipping, but content already promoted to a composited layer (the blurred glow / backdrop-filter / the running box animation) does not release its texture the moment it is clipped — measured: the ghost was still there 3 s after collapsing. It now uses `visibility:hidden` **after** the transition finishes, which removes the ghost without bringing back the "stutter on collapse"
-- Added 62 regression tests (501 total), **39 of them mutation-checked** (reverting to the old code must go red); the 6 accordion, 7 liquid-glass, 9 review and 2 third-round mutations were each verified
+- Fixed the **extra blank space under an accordion after collapsing, plus the stutter at the very end** (one root cause): in `grid-template-rows:0fr` the **minimum size of a `0fr` track is `min-content`**, and `.acc-demo` has vertical padding of its own (glass 6+4, lyrics 4+2, others 6, density 2) — padding is not constrained by `min-height:0` (that only squeezes the content box, not the padding of a border-box). So the collapsed height stuck at the padding level — measured **10 / 6 / 2 / 6 / 6 px** across the five previews. That leftover also made the height transition hit its floor at t≈180ms and then **freeze for 390ms** (22 identical frames) until `visibility:hidden` hard-cut it — which is exactly the "stutters then snaps back". Now `minmax(0,0fr)` ↔ `minmax(0,1fr)` (both ends must use the same track function, otherwise nothing interpolates and it jumps in one frame); measured: all five now collapse to exactly 0, and the collapse curve is monotonic with no plateau
+- Added 64 regression tests (503 total), **41 of them mutation-checked** (reverting to the old code must go red); the 6 accordion, 7 liquid-glass, 9 review and 4 third-round mutations were each verified (including 2 real-browser geometry assertions)
 
 ---
 
@@ -487,7 +488,7 @@ Mutation: move the detail block back -> red.
 
 ---
 
-**JS tests 439 -> 501** (+62; 58 in the new `tests/release-1.5.0.test.js`, the other 8 in
+**JS tests 439 -> 503** (+64; 58 in the new `tests/release-1.5.0.test.js`, the other 10 in
 `tests/i18n-skip-sel.test.js` and 2 in `tests/release-notes.test.js`), Rust unit tests stay at
 38. Three were mutation-checked:
 

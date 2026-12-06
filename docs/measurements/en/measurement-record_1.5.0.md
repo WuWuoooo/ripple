@@ -216,10 +216,11 @@ stack is `tpl`.
 
 ## Tests and mutation checks
 
-**501 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
+**503 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
 
-**62** new tests (58 in `tests/release-1.5.0.test.js`, 8 more added to `tests/i18n-skip-sel.test.js`
-and `tests/release-notes.test.js` while fixing the review), **39** of them mutation-checked
+**64** new tests (58 in `tests/release-1.5.0.test.js`, 8 more added to `tests/i18n-skip-sel.test.js`
+and `tests/release-notes.test.js` while fixing the review, plus 2 real-browser geometry assertions in
+`tests/accordion-collapse-height.test.js`), **41** of them mutation-checked
 (9 in the first round + 3 for the accordion transition + 8 for Liquid Glass; the row-by-row
 table lives in the CHANGELOG). By feature: 8 accordion "settings preview" tests + 6 accordion
 "preview block" tests + 7 Liquid Glass tests, the rest covering comment threads/replies, the
@@ -242,3 +243,63 @@ The first one was the most valuable finding this round: the original assertion o
 ACAO header read", while the mutant **still reads the header and simply does not use the result** —
 so the test stayed green. A classic fake guard. It only catches the mutation after being
 strengthened to "the argument to `done()` must come from that header".
+
+---
+
+## Third-round measurement: accordion leftover space + end-of-collapse stutter (2026-12-06)
+
+The user reported the same spot for the third time: "after collapsing there is still a bit of blank space below,
+and at the very end the content stutters before it finishes collapsing."
+
+The first two rounds only changed JS timing (delayed clearing -> keep the structure -> `visibility:hidden`), and each
+round "looked fixed". This round measured **real geometry frame by frame**, which showed both symptoms share one CSS root cause.
+
+### Method
+
+Real app (`node server.js` + headless Chromium 411x914 — the same Blink engine as Android WebView),
+open then collapse, sampling `getComputedStyle` + `getBoundingClientRect` per frame together with
+`grid-template-rows` / `visibility` / `acc-busy`.
+
+> Why not WebKitGTK: on this machine WebKitGTK's `evaluate_javascript` callback does not return without a window,
+> and the Android APK uses the system WebView (Blink), so Chromium is closer to reality.
+
+### Measured (before the fix)
+
+| Preview | Expanded height | Left after collapse | Gap to next row |
+|---|---|---|---|
+| Glass strength | 76px | **10px** | 10px |
+| Animation speed | 74px | **6px** | 6px |
+| List density | 169px | **2px** | 2px |
+| Lyric size | 100px | **6px** | 6px |
+| Lyric offset | 74px | **6px** | 6px |
+
+Every leftover value equals the vertical padding of that `.acc-demo` exactly
+(glass 6+4, lyrics 4+2, others 6, density 2).
+
+Frame curve (glass strength, collapsing): `76 -> 66 -> 56 -> 47 -> 38 -> 25 -> 20 -> 16 -> 10`, then
+**stuck at 10px for 22 frames (t=181ms -> t=570ms)**, and finally cut in one frame by `visibility:hidden`.
+That is the "stutters then snaps back".
+
+### Root cause
+
+In `grid-template-rows:0fr`, the **minimum size of a `0fr` track is `auto` = `min-content`**.
+`.acc-demo`'s padding belongs to the border box; `min-height:0` squeezes the content box and therefore
+**cannot override the padding**, so the track's minimum height is held up by padding and 0fr never reaches 0.
+
+### Fix and verification
+
+```css
+.acc-slot      { grid-template-rows: minmax(0,0fr); }
+.acc-slot.open { grid-template-rows: minmax(0,1fr); }
+```
+
+Both ends must carry `minmax(0,...)`: `grid-template-rows` only interpolates when **both ends use the same track structure**.
+Measured: `minmax(0,0fr)` against a bare `1fr` degrades into a discrete jump (0 -> 76 in one frame, i.e. no animation).
+
+After the fix all five collapse to **0px** with gap 0, and the collapse curve is monotonic with
+**zero mid-way plateaus**.
+
+### Mutation check
+
+Reverting the CSS to bare `0fr` / `1fr` turns **both** new tests red, reporting exactly
+`[glassBlur] still occupies 10px after collapsing` and the other four — proving the guard is not a no-op.

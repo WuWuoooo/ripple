@@ -31,7 +31,8 @@ Gradle / Java / 网页 / Service Worker 缓存名（`app/sw.js` 的 `CACHE`）�
 - 修**回复提示条的「取消」点了没反应**：事件委托挂在 `#cmtBody` 上，而取消按钮在它的**兄弟节点** `#cmtReplyBar` 里，那段 `closest()` 永远走不到（死代码）
 - 修**手风琴收起时卡一下**：给 `.acc-slot` 开 `contain:layout paint` 隔离重排、`will-change` 只在过渡期挂，并改成收起后**保留结构**（原来过渡一结束就 `innerHTML=''`，合成器丢图层纹理，视觉上就是「咔」一下）
 - 修**手风琴收起后残留一道彩色横条**（五种预览全都有，不只玻璃那一项）：上一轮「收起后保留结构」只靠 `grid-template-rows:0fr` + `overflow:hidden` 裁剪，但已经提成合成层的内容（blur 光晕 / backdrop-filter / 跑着的方块动画）在被裁掉后不会立即释放纹理，实测收起 3 秒后残影仍在。改成收完过渡后用 `visibility:hidden` **不绘制**，既消残影又不把「收起卡一下」加回来
-- 新增 62 条回归测试（501 条总计），其中 **39 条做过变异验证**（改回旧写法必须变红）；手风琴 6 条 + 液态玻璃 7 条 + 审查 9 组 + 第三轮实测 2 组逐条验过
+- 修**手风琴收起后下方多出一点空白、且收到最后会卡一下**（同一个根因）：`grid-template-rows:0fr` 里 `0fr` 轨道的**最小尺寸是 `min-content`**，而 `.acc-demo` 自己有纵向 padding（玻璃 6+4、歌词 4+2、其余 6、密度 2）—— padding 不受 `min-height:0` 约束（那只压内容盒，压不掉 border-box 的 padding）。于是收起后高度卡在 padding 那一档，实测五个预览分别是 **10 / 6 / 2 / 6 / 6 px**；而这截残留又让高度过渡在 t≈180ms 撞到下限后**冻住 390ms**（连 22 帧不变），直到 `visibility:hidden` 才硬切 —— 这就是「卡一下再收回去」。改成 `minmax(0,0fr)` ↔ `minmax(0,1fr)`（两端必须同一种轨道函数，否则不插值、一帧跳到底），实测五项全部精确归零、收拢曲线全程单调无平台
+- 新增 64 条回归测试（503 条总计），其中 **41 条做过变异验证**（改回旧写法必须变红）；手风琴 6 条 + 液态玻璃 7 条 + 审查 9 组 + 第三轮实测 4 组逐条验过（含 2 条真浏览器几何断言）
 
 ---
 
@@ -513,8 +514,9 @@ Release 正文不受影响 —— 生成器只取**第一个 `---` 之前**，�
 
 ---
 
-**JS 测试 439 → 501 条**（+62；其中 58 条在新文件 `tests/release-1.5.0.test.js`，
-另外 8 条在 `tests/i18n-skip-sel.test.js`、2 条在 `tests/release-notes.test.js`），
+**JS 测试 439 → 503 条**（+64；其中 58 条在新文件 `tests/release-1.5.0.test.js`，
+另外 8 条在 `tests/i18n-skip-sel.test.js`、2 条在 `tests/release-notes.test.js`、
+2 条在 `tests/accordion-collapse-height.test.js`），
 Rust 单测保持 38 条。其中 20 条做过**变异验证**（9 条第一轮 + 3 条手风琴过渡 + 8 条液态玻璃）：
 
 | 变异 | 期望 | 实际 |

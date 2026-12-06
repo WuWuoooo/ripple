@@ -648,13 +648,34 @@ test('1.5.0 预览：展开/收起走 .open 类，不能再用 hidden（display:
   const at = comp.indexOf('.acc-slot{');
   assert.ok(at > 0, '找不到 .acc-slot 样式块');
   const cssBody = comp.slice(at, comp.indexOf('}', at));
-  assert.match(cssBody, /grid-template-rows\s*:\s*0fr/, '收起态要用 grid-template-rows:0fr（能参与过渡）');
-  assert.match(cssBody, /transition\s*:[^;]*grid-template-rows/, '槽位必须对 grid-template-rows 声明过渡');
-  assert.match(comp, /\.acc-slot\.open\s*\{[^}]*grid-template-rows\s*:\s*1fr/,
-    '展开态 .acc-slot.open 要把 0fr 变成 1fr');
   /*
-   * 0fr 配合内容上的 min-height:0 才收得干净：
-   * 少了它，子元素的最小高度会把 0fr 撑开，收起后底下仍留一条。
+   * ===== 收起态必须是 minmax(0,0fr)，不能是裸 0fr =====
+   *
+   * 裸 `0fr` 的 flex 轨道最小尺寸是 auto（min-content），而 .acc-demo
+   * 自己有纵向 padding —— padding 不受 min-height:0 约束（那压的是内容盒，
+   * 压不掉 border-box 里的 padding）。于是收起后高度卡在 padding 那一档，
+   * 实测真 App（411×914）五个预览分别是 10 / 6 / 2 / 6 / 6 px，
+   * 就是用户说的「收起后下方多出一点空白」。
+   *
+   * 这条残留还顺带制造了第二个症状：高度过渡在 t≈180ms 撞到 10px 下限后
+   * 冻住 390ms（实测连 22 帧不变），直到 visibility:hidden 才突然消失 ——
+   * 「收起到最后内容会卡一下再收回去」。两个症状同一个根因。
+   *
+   * 🚨 别把它改回 0fr / 1fr。展开端也必须带 minmax(0,...)：
+   * grid-template-rows 只在两端轨道结构相同时才逐帧插值，
+   * 一端 minmax(0,0fr)、一端裸 1fr 会退化成离散跳变（实测 0 → 76 一帧到位）。
+   */
+  assert.match(cssBody, /grid-template-rows\s*:\s*minmax\(\s*0\s*,\s*0fr\s*\)/,
+    '收起态必须是 grid-template-rows:minmax(0,0fr) —— 裸 0fr 的最小轨道是 min-content，'
+    + '会被 .acc-demo 的纵向 padding 撑住，收起后留下 10/6/2 px 的空白');
+  assert.doesNotMatch(cssBody, /grid-template-rows\s*:\s*0fr\s*[;}]/,
+    '不能写回裸 0fr —— 见上一条：会留空白并让收拢动画中途冻住');
+  assert.match(cssBody, /transition\s*:[^;]*grid-template-rows/, '槽位必须对 grid-template-rows 声明过渡');
+  assert.match(comp, /\.acc-slot\.open\s*\{[^}]*grid-template-rows\s*:\s*minmax\(\s*0\s*,\s*1fr\s*\)/,
+    '展开态必须是 minmax(0,1fr)，与收起端保持同一种轨道函数（否则不插值、一帧跳到底）');
+  /*
+   * minmax(0,...) 修的是 padding 撑高度；min-height:0 修的是**内容**最小高度，
+   * 两者是不同的事，都要留着。
    */
   assert.match(comp, /\.acc-slot>div\s*\{[^}]*min-height\s*:\s*0/, '内层包装要 min-height:0，否则收起后还会留一条');
 });
