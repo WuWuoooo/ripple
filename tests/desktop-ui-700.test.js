@@ -188,9 +188,23 @@ async function openChrome(profileDir) {
       const limit = maxMs || 20000;
       const t0 = Date.now();
       let last = null;
+      let lastError = null;
       while (Date.now() - t0 < limit) {
+        /*
+         * 探测脚本必须对「还没有文档」这种中间态免疫（CI 实测踩到的真 bug）。
+         *
+         * Page.navigate 之后旧文档已卸载、新文档还没提交的那段时间里，
+         * document.documentElement 是 **null** —— 直接读 .dataset 会抛
+         * TypeError，而 ev() 把页面异常转成 throw，于是整个 waitReady
+         * 在第一轮就炸掉，20 秒轮询形同虚设。
+         *
+         * 本地从没复现：本机导航毫秒级完成，轮询第一下已经拿到新文档；
+         * CI runner 上首帧要慢得多，正好撞进这个窗口。这也是「本地绿、CI 红」
+         * 的典型形态 —— 判据本身没错，是它没考虑自己会在导航中途被调用。
+         */
         last = await ev(`(function(){
           var r = document.documentElement;
+          if (!r) return { readyState: 'no-document', rail: '', railW: 0, hasHero: false };
           var rail = document.querySelector('.rail');
           var w = rail ? Math.round(rail.getBoundingClientRect().width) : 0;
           return {
@@ -199,13 +213,25 @@ async function openChrome(profileDir) {
             railW: w,
             hasHero: !!document.querySelector('.hero'),
           };
-        })()`);
+        })()`).catch((e) => {
+          /*
+           * 第二层保险：导航换文档的瞬间还可能遇到「执行上下文已被销毁」
+           * （Execution context was destroyed），这同样是中间态而不是失败。
+           * 轮询的本意就是「等到能问出结果为止」，所以这里吞掉继续轮询；
+           * 真正 20 秒都问不出来，最后返回的 last 会让调用方的断言报出
+           * 完整原因（见下面那条 assert 的提示语）。
+           */
+          lastError = e;
+          return { readyState: 'eval-failed', rail: '', railW: 0, hasHero: false };
+        });
         if (last && last.readyState === 'complete' && last.rail && last.railW > 0
             && last.hasHero && (!until || until(last))) {
           return last;
         }
         await new Promise((r) => setTimeout(r, 120));
       }
+      /* 超时：把最后一次的页面异常带上，否则只看到 railW=0 无从判断是「慢」还是「炸了」 */
+      if (lastError) last.lastError = String(lastError.message || lastError).slice(0, 300);
       return last;
     },
     close() {
