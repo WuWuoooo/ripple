@@ -17,7 +17,7 @@ The single source of truth for the version number is `version.json` in the root 
 - Adjusting "glass strength / animation speed / list density / lyric font size / lyric offset" in Settings now expands an **accordion preview** below it, which closes when you tap elsewhere
 - **The equalizer now works on online songs**: it probes the real response headers to see whether the audio source allows cross-origin reads, wires it into WebAudio when it does, and falls back to a direct connection when it does not
 - Fixed a **template-string lexer bug** in `scripts/strip-comments.js`: a template nested inside a template ended the string early, so every later comment silently survived stripping (which surfaced as a false failure in an unrelated test)
-- Added 23 regression tests (463 total), one of them specifically for that lexer bug
+- Added 23 regression tests (465 total), one of them specifically for that lexer bug
 
 ---
 
@@ -210,9 +210,62 @@ had been surviving) and `undeclared-calls` went green again.
 Worth listing separately because it shows that **a bug in a test tool can masquerade as a bug in the
 code under test**, and it appears far from its real cause.
 
+### 7. A locally built deb exposed that the 1.4.6 icon workaround only did half the job
+
+The 1.4.6 conclusion was: "the bundler writes `128x128@2x.png` into `256x256@2`
+(illegal), so supply an extra 512 px png without `@2x` in its name and it lands in a
+legal `512x512/`". The diagnosis was right, **but it only added a legal directory
+without removing the illegal one**.
+
+1.5.0 built a real deb from the actual configuration and unpacked it; the artefact
+contained both:
+
+```
+usr/share/icons/hicolor/128x128/apps/ripple.png      128x128   ok
+usr/share/icons/hicolor/256x256@2/apps/ripple.png    256x256   ILLEGAL directory name
+usr/share/icons/hicolor/32x32/apps/ripple.png         32x32    ok
+usr/share/icons/hicolor/512x512/apps/ripple.png      512x512   ok
+```
+
+So "hi-dpi screens have an icon" was achieved, but **the illegal directory sat in the
+package the whole time**. `gtk-update-icon-cache` does not recognise `@2` as a size
+name and skips it (sometimes with a warning).
+
+Fix: drop `icons/128x128@2x.png` from `bundle.icon`. Measured after removal:
+
+```
+usr/share/icons/hicolor/128x128/apps/ripple.png    128x128  ok
+usr/share/icons/hicolor/32x32/apps/ripple.png       32x32   ok
+usr/share/icons/hicolor/512x512/apps/ripple.png    512x512  ok
+```
+
+All three directories are legal and each one's **actual pixel size matches its
+directory name** (verified by reading the IHDR of every PNG).
+
+**The test was strengthened too**: the 1.4.6 assertion only required "at least one
+legal directory of ≥256 px", so "keep the illegal one as well" also passed — half the
+criterion was missing. It now asserts "**no @2 (non-@2x) directory may appear at
+all**", mutation-checked by putting `@2x` back (3 red).
+
+### 8. Two environment facts about building the deb locally
+
+1. The local Rust was 1.75 while `Cargo.toml` requires `rust-version = "1.90"`, so
+   even `cargo metadata` would not run. Upgrading to 1.100.1 fixed it.
+2. **The project cannot be compiled from `/sdcard`**: that partition is `noexec`, so a
+   build script cannot be executed:
+
+   ```
+   error: failed to run custom build command for `quote v1.0.47`
+   could not execute process `.../build_script_build` (never executed)
+   Caused by: Permission denied (os error 13)
+   ```
+
+   Exactly the same trap this project already documented for Android builds
+   (`/sdcard` must be copied to ext4 first). Copying to `/root/build/` works.
+
 ---
 
-**JS tests 439 -> 463** (+24, all in the new `tests/release-1.5.0.test.js`), Rust unit tests stay at
+**JS tests 439 -> 465** (+26, all in the new `tests/release-1.5.0.test.js`), Rust unit tests stay at
 38. Three were mutation-checked:
 
 | Mutation | Expected | Actual |

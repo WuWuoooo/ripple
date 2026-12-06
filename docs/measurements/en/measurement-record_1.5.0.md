@@ -216,9 +216,9 @@ stack is `tpl`.
 
 ## Tests and mutation checks
 
-**463 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
+**465 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
 
-24 new tests, 4 of them mutation-checked:
+26 new tests, 6 of them mutation-checked:
 
 | Mutation | Expected | Actual |
 |---|---|---|

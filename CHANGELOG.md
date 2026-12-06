@@ -24,7 +24,7 @@ Gradle / Java / 网页 / Service Worker 缓存名（`app/sw.js` 的 `CACHE`）�
 - 设置里调「玻璃强度 / 动画速度 / 列表密度 / 歌词字号 / 歌词偏移」时，下方展开**手风琴预览**，点别处收起
 - **均衡器现在对在线歌曲生效**：按真实响应头探测音频源能否跨域读取，能读就接进 WebAudio，读不到自动回退直连
 - 修 `scripts/strip-comments.js` 的**模板字符串词法器 bug**：模板里嵌模板时会提前结束，导致后续注释整片漏剥（表现为不相干的测试误报）
- - 新增 24 条回归测试（463 条总计），其中 1 条专测该词法器 bug
+ - 新增 26 条回归测试（465 条总计），其中 1 条专测该词法器 bug
 
 ---
 
@@ -195,9 +195,57 @@ else if (ch === '`' && depth === 0) break;   // ← 这里错
 这条值得单列，因为它说明：**测试工具的 bug 会长成「被测代码的 bug」的样子**，
 而且错的地方离真因很远。
 
+### ⑦ 本机自建 deb：验出 1.4.6 的图标绕过方案只补了一半
+
+1.4.6 的结论是「bundler 会把 `128x128@2x.png` 写成 `256x256@2`（非法），
+所以额外给一张不带 `@2x` 的 512px png，让它落到合法的 `512x512/`」。
+这个诊断是对的，**但只做到了「补一个合法的」，没有「去掉那个非法的」**。
+
+本机 1.5.0 用真实配置打了一次 deb 并解包，实测产物里两个目录同时存在：
+
+```
+usr/share/icons/hicolor/128x128/apps/ripple.png      128x128   ✓
+usr/share/icons/hicolor/256x256@2/apps/ripple.png    256x256   ✗ 目录名非法
+usr/share/icons/hicolor/32x32/apps/ripple.png         32x32    ✓
+usr/share/icons/hicolor/512x512/apps/ripple.png      512x512   ✓
+```
+
+也就是说「高分屏有图可用」这个目标达到了，但**非法目录一直躺在包里**。
+`gtk-update-icon-cache` 不认识 `@2` 这个尺寸名，会跳过它（甚至打 warning）。
+
+修法：直接把 `icons/128x128@2x.png` 从 `bundle.icon` 里删掉。实测删除后：
+
+```
+usr/share/icons/hicolor/128x128/apps/ripple.png    128x128  ✓
+usr/share/icons/hicolor/32x32/apps/ripple.png       32x32   ✓
+usr/share/icons/hicolor/512x512/apps/ripple.png    512x512  ✓
+```
+
+三个目录全部合法，且每个的**实际像素与目录名一致**（逐张读 IHDR 核过）。
+
+**测试也一起补强了**：1.4.6 那条只断言「至少存在一个合法且 ≥256px 的目录」，
+所以「同时留着非法目录」也能通过 —— 判据漏了一半。现在改成
+「**不允许出现任何 @2（非 @2x）目录**」，并做过变异验证（把 `@2x` 塞回去会红 3 条）。
+
+### ⑧ 本机 deb 构建的两个环境事实
+
+1. 本机 Rust 原本是 1.75，而 `Cargo.toml` 要求 `rust-version = "1.90"`，
+   `cargo` 连 `cargo metadata` 都跑不动。升到 1.100.1 后才编译通过。
+2. **项目不能放在 `/sdcard` 上编译**：那个分区是 `noexec`，编译产物的
+   build script 无法执行，报错长这样：
+
+   ```
+   error: failed to run custom build command for `quote v1.0.47`
+   could not execute process `.../build_script_build` (never executed)
+   Caused by: Permission denied (os error 13)
+   ```
+
+   和本项目历史上 Android 端构建的坑完全一样（`/sdcard` 必须 rsync 到 ext4 再跑）。
+   复制到 `/root/build/` 之后正常。
+
 ---
 
-**JS 测试 439 → 463 条**（+24，全部在新文件 `tests/release-1.5.0.test.js`），
+**JS 测试 439 → 465 条**（+26，全部在新文件 `tests/release-1.5.0.test.js`），
 Rust 单测保持 38 条。其中 3 条做过**变异验证**：
 
 | 变异 | 期望 | 实际 |

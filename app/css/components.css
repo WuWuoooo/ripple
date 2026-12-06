@@ -473,7 +473,12 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
  * 全部写成由 var() 或行内 style 驱动，绝不在这里复制一份数值 ——
  * 复制了就会漂移，用户看到"预览是这样、实际不是"。
  */
-.acc-slot{overflow:hidden}
+/*
+ * slot 负责「横向留白 + 收起时占零高」。
+ * 左右内边距对齐 .set-row 的 14px —— 预览内容要和上面那行的标题左沿看齐，
+ * 否则会显得整体往右缩了一格。
+ */
+.acc-slot{overflow:hidden;padding:0 14px}
 .acc-slot[hidden]{display:none}
 /*
  * 展开时，预览块夹在两行 .set-row 之间，把它们的紧邻关系撑开了。
@@ -481,10 +486,24 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
  * 但预览块自身需要有收尾，否则它和下一行之间会看起来断开一截。
  * 这里给预览块下沿补一条同色细线，视觉上连成一体。
  */
-.acc-slot:not([hidden]){border-bottom:1px solid var(--line)}
+/* 下边框要贴到卡片两侧，所以用负边距抵消上面的左右 padding */
+.acc-slot:not([hidden]){border-bottom:1px solid var(--line);
+  margin:0 -14px;padding:0 14px}
+/*
+ * 预览容器**不再自己铺背景 / 描边**。
+ *
+ * 它挂在 .set-card 里面，那张卡片本来就有玻璃底色（.glass）；
+ * 再套一层 --panel2 底 + 描边，看起来就是「卡片里又放了一张卡片」——
+ * 用户实测反馈「手风琴不用再铺一层背景」，并附了截图：
+ * 歌词字号那条预览明显比周围重一档，像浮起来的第三层。
+ *
+ * 现在只留间距：预览是「这一行的延伸」，靠留白与上面的 .acc-slot 分割线
+ * 划出范围就够了。需要底色的地方由**内容自己**负责
+ * （.acc-glass-bg 的渐变、.acc-anim-row / .acc-off-tl 的浅底），
+ * 那些是演示物本身，不是容器装饰。
+ */
 .acc-demo{
-  margin:2px 0 10px;padding:10px 12px;border-radius:14px;
-  background:var(--panel2);border:1px solid var(--line);
+  margin:0;padding:4px 0 2px;
   display:flex;flex-direction:column;gap:9px;
   /* 展开时淡入，避免生硬弹出。时长跟随动画速度设置 */
   animation:accIn var(--dur) var(--ease)
@@ -493,7 +512,9 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
 .acc-hint{font-size:10px;color:var(--text3);line-height:1.5}
 
 /* ---- 玻璃强度 ---- */
-.acc-glass{position:relative;overflow:hidden;min-height:74px;justify-content:center;align-items:center}
+/* 玻璃预览自己带圆角与裁切 —— 容器不再铺底，不再替它做这件事 */
+.acc-glass{position:relative;overflow:hidden;min-height:74px;border-radius:14px;
+  justify-content:center;align-items:center}
 .acc-glass-bg{position:absolute;inset:0;
   background:
     radial-gradient(60% 90% at 20% 30%, rgba(120,160,255,.55), transparent 70%),
@@ -517,7 +538,7 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
 .acc-anim-btn:active{color:var(--accent)}
 
 /* ---- 列表密度 ---- */
-.acc-density{flex-direction:column;gap:0;padding:6px 10px}
+.acc-density{flex-direction:column;gap:0;padding:2px 2px 0}
 .acc-row{display:flex;align-items:center;gap:9px;padding:7px 0;border-top:1px solid var(--line)}
 .acc-row:first-child{border-top:none}
 .acc-row-i{width:16px;font-size:10px;color:var(--text3);flex:none;text-align:center}
@@ -531,8 +552,20 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
 .acc-density.is-compact .acc-row-tx span{font-size:9px}
 
 /* ---- 歌词字号 ---- */
-.acc-lyric-box{display:flex;flex-direction:column;gap:5px;align-items:center;
-  padding:8px 0;text-align:center}
+/*
+ * ===== 左对齐，而不是居中（1.5.0 实机调过一轮）=====
+ *
+ * 第一版是居中排的（唱片页歌词本来就居中，直觉上该照着做）。
+ * 但放进设置页后，同一条预览里「三行歌词」居中、下面那行说明文字靠左，
+ * 两者左沿差了 170 多像素，看起来像两个不相干的块。
+ * 截图量出来：说明文字 left=19，歌词 left=195。
+ *
+ * 设置页里所有内容都是左对齐的（标题、副标题、滑块），预览跟着左对齐
+ * 才能读出「这些都属于上面那一行」。真要看居中效果，去看播放页即可 ——
+ * 预览要表达的是**字号大小**，不是排版位置。
+ */
+.acc-lyric-box{display:flex;flex-direction:column;gap:5px;align-items:flex-start;
+  padding:8px 0;text-align:left}
 /*
  * 三行分别按真实歌词的三档字号缩放：当前句 1.0×、下一句 .84×、再下一句 .74×。
  * 基准用 --lyric-size（真实变量），所以拖字号滑块时这块会等比缩放，

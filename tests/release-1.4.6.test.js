@@ -335,16 +335,35 @@ test('1.4.6 deb：图标目录名必须是合法的 hicolor 尺寸', () => {
   });
 
   /*
-   * 核心断言：必须至少有一个**合法且 ≥256px** 的目标目录。
-   * 只依赖 128x128@2x 的话，它会被拼成 256x256@2（非法），
-   * 高分屏就一张可用图标都没有了。
+   * ===== 核心断言（1.5.0 改写过，因为 1.4.6 的判据不够）=====
+   *
+   * 1.4.6 只断言了「至少存在一个合法且 ≥256px 的目录」，于是**同时留着
+   * 那个非法目录也能过** —— 本机 1.5.0 实测解包发现
+   * `usr/share/icons/hicolor/256x256@2/` 依然存在于产物里：
+   *
+   *     usr/share/icons/hicolor/128x128/apps/ripple.png     128x128  ✓
+   *     usr/share/icons/hicolor/256x256@2/apps/ripple.png   256x256  ✗ 目录名非法
+   *     usr/share/icons/hicolor/32x32/apps/ripple.png        32x32   ✓
+   *     usr/share/icons/hicolor/512x512/apps/ripple.png     512x512  ✓
+   *
+   * 也就是说 1.4.6 的「加一张 512px 图标」只是**补了个合法的**，
+   * 并没有阻止 bundler 继续产出非法目录 —— 判据漏了一半。
+   *
+   * 现在的判据：**产物里不允许出现任何 @2（非 @2x）目录**。
+   * 达到它的唯一办法就是别给 bundler 喂 `*@2x.png`。
+   */
+  const bad = destDirs.filter((d) => !d.legal);
+  assert.deepEqual(bad.map((d) => `${d.rel}→${d.dir}`), [],
+    '出现了非法图标目录（bundler 把 *@2x.png 写成 <w>x<h>@2，而规范是 @2x）：'
+    + '唯一的办法是不要把它放进 bundle.icon —— 见 1.5.0 的实测记录');
+
+  /*
+   * 同时仍然要求有一个合法且 ≥256px 的目录，高分屏才有大图可用。
    */
   const good = destDirs.filter((d) => d.legal && Math.max(d.w, d.h) >= 256);
   assert.ok(good.length > 0,
-    '没有任何一个图标会落到合法的 ≥256px 尺寸目录 —— '
-    + '高分屏将没有可用图标。bundler 会把 *@2x.png 写成 <w>x<h>@2（非法），'
-    + '所以必须额外提供一张不带 @2x 的大尺寸 png。当前推导出的目录：'
-    + destDirs.map((d) => `${d.rel}→${d.dir}`).join(', '));
+    '没有任何一个图标会落到合法的 ≥256px 尺寸目录 —— 高分屏将没有可用图标。'
+    + '当前推导出的目录：' + destDirs.map((d) => `${d.rel}→${d.dir}`).join(', '));
 
   /*
    * 并且这张合法图标的文件本身必须真的是 ≥256px ——

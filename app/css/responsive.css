@@ -656,6 +656,12 @@
   .sld{width:92px}
   .set-row{padding:12px 12px;gap:10px}
   .set-row .tx b{font-size:12px}
+  /*
+   * 手风琴预览的左右留白必须跟着 .set-row 一起收，
+   * 否则窄屏上预览内容会比上面的标题再往里缩 2px，看着不对齐。
+   */
+  .acc-slot{padding:0 12px}
+  .acc-slot:not([hidden]){margin:0 -12px;padding:0 12px}
   .eq-bands{gap:6px;padding:14px 4px 4px}
   .eq-track,.eq-track input{height:96px}
   .eq-track input{width:96px}

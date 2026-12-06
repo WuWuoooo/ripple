@@ -841,7 +841,7 @@ It now fails explicitly with `kind='no-data'`.
     during the 1.4.0 retro: mechanically moving one 104-line section into its own file dropped
     `RippleApp`'s members from 24 to **0** and left the page half-dead, while all 256 tests of that
     time stayed **green** — removing the guardrails is far more dangerous than removing the code.)
-11. **No coverage measurement**: 463 + 38 tests (439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1), but no line-coverage metric; it is held up by the culture
+11. **No coverage measurement**: 465 + 38 tests (439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1), but no line-coverage metric; it is held up by the culture
     of "every fix ships with a case that would go red".
 12. **Windows desktop loopback is unverified on hardware** (1.4.0): `audio_capture.rs` explicitly returns
     `Unsupported` on Windows and the frontend's `listen()` falls back to the web-layer microphone by kind

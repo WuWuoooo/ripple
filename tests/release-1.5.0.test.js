@@ -494,6 +494,54 @@ test('1.5.0 设置预览：分割线不能被插进来的 .acc-slot 打断', () 
     '展开的预览块要有下边框，否则它和下一行之间看着断开一截');
 });
 
+test('1.5.0 设置预览：内容必须左对齐，与上面那行的标题同一条左沿', () => {
+  const comp = read('app', 'css', 'components.css');
+  const i = comp.indexOf('.acc-lyric-box{');
+  assert.ok(i > 0, '找不到 .acc-lyric-box 的样式块');
+  const body = comp.slice(i, comp.indexOf('}', i));
+  /*
+   * 第一版是居中的（唱片页歌词本来就居中，直觉上照做）。
+   * 但放进设置页后，同一条预览里「三行歌词」居中、下面那行说明文字靠左，
+   * 两者左沿实测差了 170 多像素（19 vs 195），像两个不相干的块。
+   *
+   * 设置页里所有内容都是左对齐的（标题、副标题、滑块），预览要跟着左对齐，
+   * 才能读出「这些都属于上面那一行」。
+   */
+  assert.match(body, /align-items\s*:\s*flex-start/,
+    '.acc-lyric-box 要左对齐（align-items:flex-start），不能居中');
+  assert.doesNotMatch(body, /align-items\s*:\s*center/,
+    '.acc-lyric-box 不能用 align-items:center —— 会和下面的说明文字错开');
+});
+
+test('1.5.0 设置预览：容器不再自己铺背景 / 描边（卡片里不该再套一张卡片）', () => {
+  const comp = read('app', 'css', 'components.css');
+  const i = comp.indexOf('.acc-demo{');
+  assert.ok(i > 0, '找不到 .acc-demo 的样式块');
+  const body = comp.slice(i, comp.indexOf('}', i));
+  /*
+   * 用户实测反馈（附截图）：「手风琴不用再铺一层背景」。
+   *
+   * 预览挂在 .set-card 里面，那卡片本来就有玻璃底色；.acc-demo 再套
+   * 一层 --panel2 + 描边 + 圆角，看起来是「卡片里又放了一张卡片」，
+   * 比周围重一档。
+   *
+   * 注意不要连 --panel / --panel2 出现在 body 里的**其他**用途一起否掉 ——
+   * 这里只检查 .acc-demo 自己的声明块。
+   */
+  assert.doesNotMatch(body, /background\s*:/,
+    '.acc-demo 不该再设 background（卡片已有玻璃底色）');
+  assert.doesNotMatch(body, /\bborder\s*:/,
+    '.acc-demo 不该再设 border');
+  assert.doesNotMatch(body, /border-radius\s*:/,
+    '.acc-demo 不该再设圆角（没有底色的容器不需要圆角）');
+  /*
+   * 但演示物**自己**该有的底色要保留 —— 玻璃预览的渐变、动画行的浅底、
+   * 偏移标尺的轨道。那些是内容，不是容器装饰。
+   */
+  assert.match(comp, /\.acc-glass-bg\s*\{[^}]*background/, '玻璃预览的渐变背景不能一起删掉');
+  assert.match(comp, /\.acc-off-tl\s*\{[^}]*background/, '偏移标尺的轨道底色不能一起删掉');
+});
+
 test('1.5.0 设置预览：点别处必须收起（捕获阶段，绕过 stopPropagation）', () => {
   const js = read('app', 'js', 'app.js');
   const i = js.indexOf('function bindAccordion(');
