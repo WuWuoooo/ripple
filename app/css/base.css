@@ -1774,7 +1774,20 @@ html.no-karaoke .lyric .ln.on{color:var(--text)!important}
   padding:0 4px 8px}
 .set-card{border-radius:18px;overflow:hidden}
 .set-row{display:flex;align-items:center;gap:12px;padding:13px 14px;min-height:52px}
-.set-row+.set-row{border-top:1px solid var(--line)}
+/*
+ * ===== 1.5.0：分割线要容忍「两项之间夹着别的元素」=====
+ *
+ * 原来是 `.set-row+.set-row`（**紧邻**兄弟）。1.5.0 给五项加了手风琴预览，
+ * 预览块 .acc-slot 被插在这一行与下一行**之间**，于是紧邻关系被打破 ——
+ * 表现是「有手风琴的那几行，它和下一行之间的分割线不见了」（用户实测反馈）。
+ *
+ * 改用通用兄弟 `~`：只要前面有任何 .set-row 就画线。
+ * 但这样还不够 —— 预览块自己没有上边框，收起时（display:none 因 hidden 生效）
+ * 线就只画在 .set-row 上，看着是对的；展开时预览块夹在中间，
+ * 需要在**预览块下方**补一条线，否则它和下一行之间会是空白。
+ * 这一条写在 components.css 的 .acc-slot 规则里（它归预览管，不归这里）。
+ */
+.set-row~.set-row{border-top:1px solid var(--line)}
 .set-row .tx{flex:1;min-width:0}
 .set-row .tx b{display:block;font-size:12.5px;font-weight:520}
 .set-row .tx span{display:block;font-size:10px;color:var(--text3);margin-top:3px;line-height:1.5}

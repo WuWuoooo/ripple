@@ -475,6 +475,13 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
  */
 .acc-slot{overflow:hidden}
 .acc-slot[hidden]{display:none}
+/*
+ * 展开时，预览块夹在两行 .set-row 之间，把它们的紧邻关系撑开了。
+ * 上面那条 `.set-row~.set-row` 保证「下一行」仍有上边框，
+ * 但预览块自身需要有收尾，否则它和下一行之间会看起来断开一截。
+ * 这里给预览块下沿补一条同色细线，视觉上连成一体。
+ */
+.acc-slot:not([hidden]){border-bottom:1px solid var(--line)}
 .acc-demo{
   margin:2px 0 10px;padding:10px 12px;border-radius:14px;
   background:var(--panel2);border:1px solid var(--line);

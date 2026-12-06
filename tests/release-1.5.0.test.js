@@ -158,6 +158,71 @@ test('1.5.0 均衡器：_canGraph 与探测缓存必须是同一个判据', () =
     '_canGraph 不能用 _onlineGraphOK 当判据 —— 那是「已接图」而非「能不能接」');
 });
 
+test('1.5.0 Rust：块注释里不能再嵌套块注释（Rust 会吞掉后面所有代码）', () => {
+  /*
+   * 这是本轮 CI 唯一一次红的真因，值得单独立一条。
+   *
+   * 我在 netease.rs 的注释里写「不带 v1 前缀」，后面紧跟了一个斜杠加星号。
+   * 那串字符正好是 Rust 嵌套块注释的开启符；Rust 的块注释可以嵌套，
+   * 于是它把后面的所有代码都吞进注释里，直到下一个结束符才停 ——
+   * 编译器报 error[E0758] unterminated block comment，
+   * 行号指向注释开头，而真正写错的是那句末尾的斜杠星号。
+   *
+   * 同样的写法在 server.js 与 NeteaseClient.java 里也各有一处，但都没事：
+   * Java 与 JS 的块注释不嵌套，那串字符只是普通文本。
+   * 只有 Rust 会炸 —— 这种「三端同一句话、只有一端会崩」的问题最难靠肉眼发现。
+   *
+   * 所以判据定成：所有 .rs 文件里，块注释内部不得再出现嵌套开启符或结束符。
+   */
+  const dir = path.join(ROOT, 'desktop', 'src-tauri', 'src');
+  const files = fs.readdirSync(dir).filter((f) => f.endsWith('.rs'));
+  assert.ok(files.length > 0, 'desktop/src-tauri/src 下没找到 .rs 文件');
+
+  const offenders = [];
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    let depth = 0;
+    let i = 0;
+    /*
+     * ⚠️ 必须先跳过字符串字面量。
+     * netease.rs 里有 header 调用，其 Accept 值是一个星号加斜杠加星号 ——
+     * 那串字符串看着像块注释结束符，不做字符串识别的话扫描器会把它算进去，
+     * 于是 depth 变成 -2 并误报「注释不配平」（本轮实测踩过）。
+     */
+    while (i < src.length) {
+      const ch = src[i];
+      /* 普通字符串：跳过内部所有内容（\ 转义照 Rust 规则处理） */
+      if (ch === '"') {
+        i += 1;
+        while (i < src.length) {
+          if (src[i] === '\\') { i += 2; continue; }
+          if (src[i] === '"') { i += 1; break; }
+          i += 1;
+        }
+        continue;
+      }
+      const two = src.slice(i, i + 2);
+      if (two === '/*') {
+        if (depth > 0) {
+          offenders.push(f + ':' + (src.slice(0, i).split('\n').length)
+            + ' 块注释内又出现嵌套开启符（Rust 会当嵌套注释，吞掉后面所有代码）');
+        }
+        depth += 1;
+        i += 2;
+        continue;
+      }
+      if (two === '*/') {
+        depth -= 1;
+        i += 2;
+        continue;
+      }
+      i += 1;
+    }
+    assert.equal(depth, 0, f + ' 的块注释不配平（残余 depth=' + depth + '）');
+  }
+  assert.deepEqual(offenders, [], offenders.join('\n'));
+});
+
 /* ============================================================
  * ② 评论楼层 / 回复
  * ============================================================ */
@@ -364,6 +429,69 @@ test('1.5.0 设置预览：预览里的元素不能带 data-set（会被当成�
   const hBody = js.slice(hAt, js.indexOf('function accToggle('));
   assert.doesNotMatch(hBody, /data-set=/,
     '预览模板里出现了 data-set —— 会被设置绑定当成真实控件，改预览就等于改设置');
+});
+
+test('1.5.0 设置预览：拖动时只就地更新，不能重建节点（否则入场动画反复重播）', () => {
+  const js = read('app', 'js', 'app.js');
+  /*
+   * 用户实测反馈：「拖动触发手风琴时会随着拖动一直触发展示动画」。
+   *
+   * 根因：第一版每次 input 都走 innerHTML 整体重建，动画挂在 .acc-demo 上，
+   * 新节点 = 动画从头再播一遍 —— 按住滑块连调 20 次就闪 20 次。
+   *
+   * 修法是拆成「挂载」与「就地更新」两段，并加 fresh 参数。
+   * 这里钉住三件事：
+   */
+  assert.match(js, /function accUpdate\(/, '缺少就地更新的 accUpdate');
+  const i = js.indexOf('function accRender(');
+  const body = js.slice(i, i + 2600);
+  assert.match(body, /fresh/, 'accRender 要接受「是否强制重建」的参数');
+  assert.match(body, /accUpdate\(key, slot\)/,
+    '结构已存在且不要求重建时，必须走 accUpdate 而不是重写 innerHTML');
+  /*
+   * ⚠️ 只断言「全文存在 accRender(k, false)」是**假守卫** ——
+   * 本轮变异测试实测：把 input 里那一处改成 true，测试仍然全绿，
+   * 因为「第一次展开新项」那条分支里也有一处 accRender(k, true) 不匹配、
+   * 而 switch 分支里同样留着 accRender(k, false)。
+   *
+   * 所以必须**切到 input 事件块内部**再断言：那个块里「同一项已展开」
+   * 的分支只能是 false。用 onChange 的起点界定 input 处理器范围。
+   */
+  const inpAt = js.indexOf("el.addEventListener('input', () => {");
+  assert.ok(inpAt > 0, '找不到 input 事件处理器');
+  const inpEnd = js.indexOf("el.addEventListener('change', () => {", inpAt);
+  assert.ok(inpEnd > inpAt, '找不到 change 处理器（用来界定 input 块的范围）');
+  const inpBlock = js.slice(inpAt, inpEnd);
+  assert.match(inpBlock, /accRender\(k, false\)/,
+    '拖动路径（input 块内）必须有 accRender(k, false) —— 传 true 会重建节点、重播动画');
+  /*
+   * 反向断言：input 块里不允许出现「就地更新分支被改成 true」。
+   * 结构是 if (展开项变了) {...accRender(k,true)} else {accRender(k,false)}，
+   * 所以块内 true 只应出现在「切换」那一支，且必须恰好一次。
+   */
+  const trues = (inpBlock.match(/accRender\(k, true\)/g) || []).length;
+  assert.equal(trues, 1,
+    'input 块里 accRender(k, true) 只应出现 1 次（切换预览那一支）；'
+    + '出现在「同一项拖动」那一支就会重播动画');
+});
+
+test('1.5.0 设置预览：分割线不能被插进来的 .acc-slot 打断', () => {
+  const css = read('app', 'css', 'base.css');
+  const comp = read('app', 'css', 'components.css');
+  /*
+   * 用户实测反馈：「有手风琴的他们的分割线都不见了」。
+   *
+   * 根因：分割线是 `.set-row+.set-row`（**紧邻**兄弟选择器），
+   * 而预览块 .acc-slot 被插在两行之间，紧邻关系被打破 → 那几行之间没线了。
+   *
+   * 修法：改用通用兄弟 `.set-row~.set-row`，并给展开的预览块补下边框。
+   */
+  assert.doesNotMatch(css, /^\.set-row\+\.set-row/m,
+    '分割线不能用紧邻选择器 .set-row+.set-row —— .acc-slot 插进来就断了');
+  assert.match(css, /\.set-row~\\.set-row|\.set-row~\s*\.set-row/,
+    '分割线要改成通用兄弟选择器 .set-row~.set-row');
+  assert.match(comp, /\.acc-slot:not\(\[hidden\]\)[^{]*\{[^}]*border-bottom/,
+    '展开的预览块要有下边框，否则它和下一行之间看着断开一截');
 });
 
 test('1.5.0 设置预览：点别处必须收起（捕获阶段，绕过 stopPropagation）', () => {

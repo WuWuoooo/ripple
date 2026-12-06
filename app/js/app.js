@@ -7883,10 +7883,16 @@
           if (el.getAttribute('role') === 'switch') el.setAttribute('aria-checked', v ? 'true' : 'false');
           applyVars();
           onSettingChange(k, v);
-          /* 1.5.0：列表密度是开关不是滑块，同样要刷新预览 */
+          /* 1.5.0：列表密度是开关不是滑块，同样要刷新预览（就地更新即可） */
           if (ACCORDION_KEYS.indexOf(k) >= 0) {
-            _accOpen = k;
-            accRender();
+            if (_accOpen !== k) {
+              const prev = _accOpen;
+              _accOpen = k;
+              if (prev) accRender(prev, false);
+              accRender(k, true);
+            } else {
+              accRender(k, false);
+            }
           }
         });
       } else if (el.tagName === 'INPUT') {
@@ -7904,14 +7910,23 @@
           applyVars();
           onSettingChange(k, v);
           /*
-           * 1.5.0：这五项在拖动时把预览**实时**重画。
-           * 只重画当前打开的那个 slot，不整页刷新 —— accRender 内部按
-           * _accOpen 逐项处理，未打开的直接 return（innerHTML 不重建），
-           * 所以这里整调一次是安全的，代价只有当前那块。
+           * 1.5.0：拖动时预览要**实时**跟着变。
+           *
+           * ⚠️ 这里必须传 fresh=false 走「就地更新」。
+           * 早先每次拖动都整体重建 innerHTML，于是入场动画跟着重播 ——
+           * 按住滑块连调 20 次就闪 20 次，看起来像界面在抽搐（用户实测反馈）。
+           * 现在结构只在展开那一下建，之后只改文字/类/行内样式。
            */
           if (ACCORDION_KEYS.indexOf(k) >= 0) {
-            if (_accOpen !== k) { _accOpen = k; }
-            accRender();
+            if (_accOpen !== k) {
+              /* 拖别的滑块时顺手把预览切过来（这是用户此刻在调的那一项） */
+              const prev = _accOpen;
+              _accOpen = k;
+              if (prev) accRender(prev, false);
+              accRender(k, true);
+            } else {
+              accRender(k, false);   // 同一项：只更新内容，不重建、不重播动画
+            }
           }
         });
         el.addEventListener('change', () => {
@@ -8340,44 +8355,89 @@
   /** 打开某一项的预览；重复点同一项就收起（手风琴语义） */
   function accToggle(k) {
     if (ACCORDION_KEYS.indexOf(k) < 0) return;
+    const was = _accOpen;
     _accOpen = (_accOpen === k) ? '' : k;
-    accRender();
+    /*
+     * 切换时两处都要刷：
+     *   · 旧的如果被收起，得清掉它的结构（否则下次展开不会重播动画）；
+     *   · 新展开的那一个用 fresh=true 强制建结构。
+     */
+    if (was && was !== _accOpen) accRender(was, false);
+    if (_accOpen) accRender(_accOpen, true);
   }
 
   function accClose() {
     if (!_accOpen) return;
+    const was = _accOpen;
     _accOpen = '';
-    accRender();
+    accRender(was, false);
   }
 
   /** 把预览 DOM 同步到当前状态（每次打开或设置变化时调） */
-  function accRender() {
-    ACCORDION_KEYS.forEach((k) => {
-      const row = $(`[data-set="${k}"]`);
+  /**
+   * 把预览 DOM 同步到当前状态。
+   *
+   * ===== 为什么拆成「挂载」与「就地更新」两段（1.5.0 修的真实 bug）=====
+   *
+   * 第一版每次都用 innerHTML 整体重建。两个可感知的问题：
+   *
+   *   ① **拖动滑块时入场动画反复重播**。动画挂在 .acc-demo 上，重建 = 新节点
+   *      = 动画从头再播一遍。用户按住滑块连续调 20 次，就闪 20 次，
+   *      看起来像界面在抽搐。
+   *   ② 重建会丢掉预览内部的瞬时状态（比如「重播动效」刚触发的脉冲）。
+   *
+   * 现在：结构只在**首次打开**时挂一次；之后每次变值只改文字 / 类 /
+   * 行内样式，不碰节点树 —— 于是动画天然只播一次。
+   *
+   * @param {string} k    配置键
+   * @param {boolean} fresh 是否强制重建（展开动作传 true）
+   */
+  function accRender(k, fresh) {
+    const keys = k ? [k] : ACCORDION_KEYS;
+    keys.forEach((key) => {
+      const row = $(`[data-set="${key}"]`);
       const host = row && row.closest('.set-row');
       if (!host) return;
-      /* 预览插在这一行**之后**（同一张卡片内），卡片没就退到父节点 */
       let slot = host.nextElementSibling;
-      const isSlot = slot && slot.classList && slot.classList.contains('acc-slot')
-        && slot.dataset.accFor === k;
+      let isSlot = slot && slot.classList && slot.classList.contains('acc-slot')
+        && slot.dataset.accFor === key;
       if (!isSlot) {
-        /* 先把这一项可能残留的旧 slot 清掉（防止重建时堆叠） */
-        const old = host.parentNode && host.parentNode.querySelector(`.acc-slot[data-acc-for="${k}"]`);
+        const old = host.parentNode && host.parentNode.querySelector(`.acc-slot[data-acc-for="${key}"]`);
         if (old) old.remove();
         slot = document.createElement('div');
         slot.className = 'acc-slot';
-        slot.dataset.accFor = k;
+        slot.dataset.accFor = key;
         host.parentNode.insertBefore(slot, host.nextSibling);
       }
-      const open = _accOpen === k;
+      const open = _accOpen === key;
       slot.hidden = !open;
-      if (!open) { slot.innerHTML = ''; return; }
-      slot.innerHTML = accordionHtml(k);
-      accBindDemo(k, slot);
+      if (!open) {
+        /* 收起时清空结构：下次展开才会重播一次入场动画 */
+        if (slot.firstChild) slot.innerHTML = '';
+        return;
+      }
+      /*
+       * 结构还在且没要求重建 → 只做就地更新。
+       * fresh 用于「刚展开」这一下：那时必须真的建结构（否则是空的）。
+       */
+      if (!fresh && slot.firstChild) {
+        accUpdate(key, slot);
+        return;
+      }
+      slot.innerHTML = accordionHtml(key);
+      accBindDemo(key, slot);
     });
   }
 
-  /** 预览内部的交互（重播动效 / 偏移标尺重画） */
+  /**
+   * 预览内部的交互（重播动效 / 偏移标尺重画）。
+   *
+   * ⚠️ 这个函数在重写 accRender 时被我连带删掉过一次 ——
+   * 表现是 H-2 那条「app.js 里不存在未声明的函数调用」直接红：
+   * accRender 里调 accBindDemo，但定义没了，运行时必抛 ReferenceError，
+   * 而且抛在 innerHTML 之后 —— 预览能显示，但「重播动效」按钮点了没反应。
+   * 删函数时务必连调用点一起看。
+   */
   function accBindDemo(k, slot) {
     if (k === 'animSpeed') {
       const btn = $('#accAnimPlay', slot);
@@ -8398,14 +8458,57 @@
       const now = $('[data-acc-now]', slot);
       if (!line || !now) return;
       /*
-       * 偏移可视化的坐标映射：范围是 -2..+2 秒，映射到容器宽度的 10%~90%。
+       * 偏移可视化的坐标映射：范围是 -2..+2 秒，映射到宽度的 10%~90%。
        * 白线（歌词时间轴）居中不动，蓝线（播放进度）按偏移左右移动 ——
        * 这比「两条线一起动」更容易理解：偏移说的是"歌词相对音频早/晚多少"。
+       *
+       * 展开那一刻先摆一次位置；之后拖动由 accUpdate 更新，不重建节点。
        */
       const off = Math.max(-2, Math.min(2, Number(S().lyricOffset) || 0));
-      const p = 50 + (off / 2) * 40;
-      now.style.left = p + '%';
+      now.style.left = (50 + (off / 2) * 40) + '%';
     }
+  }
+
+  /**
+   * 只更新预览里的**动态内容**，不动节点树。
+   *
+   * 原则：凡是「跟着设置值变」的东西都必须在这里更新；凡是静态结构都不碰。
+   * 新增预览项时别忘了在这里补对应分支 —— 漏了的表现是「滑块动了但预览不动」。
+   */
+  function accUpdate(k, slot) {
+    const s = S();
+    if (k === 'animSpeed') {
+      const tx = $('.acc-anim-tx', slot);
+      if (tx) tx.textContent = TT('动画速度 {x}×', { x: (+s.animSpeed).toFixed(1) });
+      return;
+    }
+    if (k === 'compactList') {
+      const demo = $('.acc-density', slot);
+      if (demo) demo.classList.toggle('is-compact', !!s.compactList);
+      const hint = $('.acc-hint', slot);
+      if (hint) hint.textContent = s.compactList ? TT('当前：紧凑', {}) : TT('当前：标准', {});
+      return;
+    }
+    if (k === 'lyricSize') {
+      const hint = $('.acc-hint', slot);
+      if (hint) hint.textContent = TT('{n} px · 播放页三行歌词就是这么大', { n: String(s.lyricSize) });
+      return;
+    }
+    if (k === 'lyricOffset') {
+      const hint = $('.acc-hint', slot);
+      if (hint) {
+        hint.textContent = TT('白线 = 歌词时间轴，蓝线 = 播放进度；偏移 {(x)} 会整体前后挪',
+          { x: (s.lyricOffset > 0 ? '+' : '') + (+s.lyricOffset).toFixed(1) + 's' });
+      }
+      /* 白线居中不动，蓝线按偏移左右移动（见 accBindDemo 的说明） */
+      const now = $('[data-acc-now]', slot);
+      if (now) {
+        const off = Math.max(-2, Math.min(2, Number(s.lyricOffset) || 0));
+        now.style.left = (50 + (off / 2) * 40) + '%';
+      }
+      return;
+    }
+    /* glassBlur：效果完全由 --glass-blur 驱动，没有需要改的内容 */
   }
 
   /** 绑定：滑块所在行点一下 = 展开预览；点其它地方 = 收起 */

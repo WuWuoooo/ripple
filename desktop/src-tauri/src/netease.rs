@@ -921,7 +921,7 @@ impl Client {
             /*
              * 1.5.0：一条评论的回复列表（楼层）。
              *
-             * ⚠️ 上游 path 是 `resource/comment/floor/get` —— **不带 v1/**。
+             * ⚠️ 上游 path 是 `resource/comment/floor/get` —— **不带 v1 前缀**。
              * 本机实测其余 6 种写法全部 404（详见 app/js/netease.js 的
              * commentReplies 注释）。三端必须写成一样，别「统一」掉。
              */

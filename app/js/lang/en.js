@@ -975,6 +975,7 @@
     "拖动滑块看这张卡片的通透度变化":
       "Drag the slider to see how translucent this card becomes",
     "重播动效": "Replay animation",
+    "动画速度 {x}×": "Animation speed {x}×",
     "所有界面动效的时长都按这个倍数缩放":
       "Every interface animation is scaled by this factor",
     "玻璃卡片": "Glass card",

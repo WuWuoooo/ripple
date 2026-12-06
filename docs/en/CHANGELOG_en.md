@@ -17,7 +17,7 @@ The single source of truth for the version number is `version.json` in the root 
 - Adjusting "glass strength / animation speed / list density / lyric font size / lyric offset" in Settings now expands an **accordion preview** below it, which closes when you tap elsewhere
 - **The equalizer now works on online songs**: it probes the real response headers to see whether the audio source allows cross-origin reads, wires it into WebAudio when it does, and falls back to a direct connection when it does not
 - Fixed a **template-string lexer bug** in `scripts/strip-comments.js`: a template nested inside a template ended the string early, so every later comment silently survived stripping (which surfaced as a false failure in an unrelated test)
-- Added 21 regression tests (460 total), one of them specifically for that lexer bug
+- Added 23 regression tests (463 total), one of them specifically for that lexer bug
 
 ---
 
@@ -212,7 +212,7 @@ code under test**, and it appears far from its real cause.
 
 ---
 
-**JS tests 439 -> 460** (+21, all in the new `tests/release-1.5.0.test.js`), Rust unit tests stay at
+**JS tests 439 -> 463** (+24, all in the new `tests/release-1.5.0.test.js`), Rust unit tests stay at
 38. Three were mutation-checked:
 
 | Mutation | Expected | Actual |
