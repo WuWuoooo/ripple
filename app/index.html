@@ -960,10 +960,114 @@
     · vendor/afp.js 是网易云音频指纹引擎（见文件头来源与许可）
     · js/recognize.js 是业务层：采集 → 指纹 → 提交
   体积：afp-wasm.js 约 300 KB（gzip 后约 90 KB），APK 会整体压缩。
+
+  ============ 1.5.1：改为「首屏之后才真正执行」 ============
+  为什么：冷启动实测（真机日志 + headless 复现）显示，这三件套占启动路径
+  上 JS 的 46%（381 KB / 823 KB），其中 afp-wasm.js 单个 301 KB。
+  它们只在用户点「听歌识曲」时才有用，却让每次冷启动都付一遍
+  解析 + V8 建代码缓存的钱。A/B 实测：去掉它们 DCL 从 547ms → 121ms。
+
+  ⚠️ 这里仍然**保留三条 <script src> 字面引用**，一个字符都没删，原因有二：
+    ① sw.js 的 SHELL 预缓存清单靠它对齐 —— 删了这三条，
+       scripts/check-manifest-consistency.js 的 [F] 段会红；
+       更要命的是离线首开点识曲会 504（afp-wasm.js 拿不到）。
+    ② [F] 的抽取正则只认 script 标签上 src 属性的字面写法。
+
+  真正阻止它们同步执行的是下面那段 loader 脚本：它把这三条改成
+  type="text/plain"（浏览器不执行未知 type 的脚本，但标签仍在 DOM 里，
+  [F] 照样抽得到），等首屏稳定后再按原顺序逐个 inject 执行。
+
+  为什么不用 defer：defer 仍会在 DOMContentLoaded **之前**跑完，
+  而 app.js 的 boot() 正是挂在 DOMContentLoaded 上 —— 用它等于没延后。
+
+  为什么不用 async：三个文件有严格顺序依赖（wasm → afp → recognize），
+  async 不保证顺序，afp.js 会在 Q 还没就绪时读它。
 -->
-<script src="vendor/afp-wasm.js"></script>
-<script src="vendor/afp.js"></script>
-<script src="js/recognize.js"></script>
+<script type="text/plain" data-ripple-afp="wasm" src="vendor/afp-wasm.js"></script>
+<script type="text/plain" data-ripple-afp="afp" src="vendor/afp.js"></script>
+<script type="text/plain" data-ripple-afp="recognize" src="js/recognize.js"></script>
+<script id="ripple-afp-loader">
+(function () {
+  /*
+   * 把上面三条识曲脚本「扣着不执行」，等首屏渲染完再按顺序注入。
+   *
+   * ⚠️ 这段 loader 必须放在那三条标签**之后**：它靠
+   * document.querySelector 找到占位标签并读它们的 src，
+   * 放在前面会一个都找不到（首版就踩了这个，表现为识曲永远不可用）。
+   *
+   * 触发时机（取最早者）：
+   *   ① window load 之后等一个空闲帧（首屏该画的都画完了）
+   *   ② 用户点了识曲按钮 → app.js 调 window.__rippleLoadAfp() 立刻加载
+   *   ③ 兜底 12 秒 —— 万一 load 事件因为某个慢资源迟迟不来，
+   *      不能让识曲功能永远停在「没加载」
+   *
+   * 为什么必须在 load 之后：load 之前注入会和首屏的 CSS/JS 抢带宽，
+   * 反而拖慢首屏，那就不是优化了。
+   */
+  var LAZY = [
+    { src: 'vendor/afp-wasm.js', sel: 'script[data-ripple-afp="wasm"]' },
+    { src: 'vendor/afp.js',      sel: 'script[data-ripple-afp="afp"]' },
+    { src: 'js/recognize.js',    sel: 'script[data-ripple-afp="recognize"]' }
+  ];
+  var state = 0;              // 0=未开始 1=加载中 2=已完成
+  var waiters = [];           // 等加载完成的人
+
+  function settle() {
+    state = 2;
+    var ws = waiters; waiters = [];
+    for (var i = 0; i < ws.length; i++) {
+      try { ws[i](2); } catch (e) {}
+    }
+  }
+
+  function inject(i) {
+    if (i >= LAZY.length) { settle(); return; }
+    var item = LAZY[i];
+    var old = document.querySelector(item.sel);
+    if (!old) { inject(i + 1); return; }   // 占位标签被移除了，跳过这一条
+    var s = document.createElement('script');
+    s.src = item.src;
+    s.async = false;                        // 保序：动态脚本默认是 async
+    s.onload = function () { inject(i + 1); };
+    s.onerror = function () {
+      /*
+       * 单个失败不中断整条链。afp-wasm.js 挂了 afp.js 其实也用不了，
+       * 但 recognize.js 仍要加载 —— 它自己会用 engineReady() 判出
+       * 「引擎没起来」并让按钮保持隐藏，比整条链静默死掉好排查得多。
+       */
+      try { if (window.Log) Log.add('IDENTIFY', 'lazy load failed: ' + item.src); } catch (e) {}
+      inject(i + 1);
+    };
+    document.head.appendChild(s);
+  }
+
+  function load() {
+    if (state !== 0) return;
+    state = 1;
+    inject(0);
+  }
+
+  /* 给 app.js 用：等三件套就绪（已就绪就立即回调） */
+  window.__rippleLoadAfp = function (cb) {
+    if (state === 2) { try { if (cb) cb(2); } catch (e) {} return; }
+    if (typeof cb === 'function') waiters.push(cb);
+    if (state === 0) load();
+  };
+  window.__rippleAfpState = function () { return state; };
+
+  function start() {
+    if (window.requestIdleCallback) {
+      window.requestIdleCallback(function () { load(); }, { timeout: 2000 });
+    } else {
+      load();
+    }
+  }
+  /* 兜底：load 事件若因慢资源迟迟不来，12 秒后无条件开始 */
+  setTimeout(load, 12000);
+  if (document.readyState === 'complete') start();
+  else window.addEventListener('load', function () { setTimeout(start, 0); });
+})();
+</script>
 <script src="js/store.js"></script>
 <script src="js/player.js"></script>
 <!--

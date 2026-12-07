@@ -216,7 +216,7 @@ stack is `tpl`.
 
 ## Tests and mutation checks
 
-**503 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6).
+**503 JS tests / 38 Rust unit tests**, all green (439 / 38 in 1.4.6; 514 / 38 as of 1.5.1).
 
 **64** new tests (58 in `tests/release-1.5.0.test.js`, 8 more added to `tests/i18n-skip-sel.test.js`
 and `tests/release-notes.test.js` while fixing the review, plus 2 real-browser geometry assertions in
@@ -303,3 +303,120 @@ After the fix all five collapse to **0px** with gap 0, and the collapse curve is
 
 Reverting the CSS to bare `0fr` / `1fr` turns **both** new tests red, reporting exactly
 `[glassBlur] still occupies 10px after collapsing` and the other four — proving the guard is not a no-op.
+
+---
+
+## 1.5.1 measurement: cold start (lazy identify engine)
+
+> This section records how the 1.5.1 cold-start optimisation was verified.
+> **Methodology note first**: a per-script instrumentation attempt nearly sent the
+> attribution the wrong way; the conclusion only holds because it was cross-checked,
+> so the whole path is written down.
+
+### Real-device log breakdown (supplied by the user, vivo V2425A, 1.5.0/150)
+
+| Checkpoint | Since onCreate |
+|---|---|
+| `APP: onCreate start` | 0 ms |
+| `UI: onCreate` | 36 ms |
+| `WINDOW: edge-to-edge enabled` | 36 ms |
+| `INSETS` | 227 ms |
+| `ROAM: hero restored from cache` (JS is running) | **864 ms** |
+| `BOOT: start` | 1325 ms |
+| `BOOT: ready` | **1858 ms** |
+
+| Stage | Time |
+|---|---|
+| native `onCreate` → JS running | **864 ms** (most of the black screen) |
+| first script → `boot()` entry | 461 ms |
+| `boot()` → `BOOT ready` | **533 ms** (data loading) |
+
+Consistent with the user's perception of "about 0.7 s black + about 0.3 s loading".
+
+### JS byte composition on the startup path inside the APK
+
+| File | Bytes | Needed at startup |
+|---|---|---|
+| `vendor/afp-wasm.js` | 308,652 | ✗ identify only |
+| `js/app.js` | 268,684 | ✓ |
+| `vendor/afp.js` | 63,788 | ✗ identify only |
+| `js/lang/en.js` | 53,803 | ✓ |
+| `js/player.js` | 30,805 | ✓ |
+| `js/netease.js` | 22,938 | ✓ |
+| `js/store.js` | 18,477 | ✓ |
+| `js/qrcode.js` | 13,233 | ✓ |
+| `js/i18n.js` | 12,495 | ✓ |
+| `js/recognize.js` | 8,904 | ✗ identify only |
+
+The three identify files total **381,344 bytes = 46.3%** of the startup-path JS.
+
+### One attribution mistake (recorded so it is not repeated)
+
+Per-script instrumentation measured `perf.js` at 313.2 ms, which looked like the culprit. But:
+
+| Experiment | Where the 300–400 ms went |
+|---|---|
+| As-is | `js/perf.js` (313.2 ms) |
+| `perf.js` replaced by an empty stub | moved to `js/log.js` (276.7 ms) |
+| an extra empty script inserted before `perf.js` | moved to `js/netease.js` (372.8 ms) |
+
+Conclusion: it is not any single file's cost but a **one-off V8 initialisation cost paid per startup**,
+attributed to whichever script first does real work. **Measuring single files in isolation always misattributes it.**
+
+### Cross-check that size really is the bottleneck
+
+Same assets, same profile:
+
+| State | DCL | FCP |
+|---|---|---|
+| Cold (fresh profile) | 1169 / 1040 / 1434 ms | 904 / 748 / 1212 ms |
+| Second navigation in the same profile (warm) | **478 / 469 / 527 ms** | 404 / 420 / 748 ms |
+
+Cold is about 691 ms slower than warm — exactly the cost of V8 building its code cache, which scales with byte count.
+So removing 301 KB is a hard win, not superstition.
+
+### A/B after the change (same process, 8 alternating rounds, median)
+
+| Metric | Before | After | Delta |
+|---|---|---|---|
+| DOMInteractive (scripts parsed) | 1060 ms | **873 ms** | −187 ms |
+| DOMContentLoaded | 1370 ms | **1225 ms** | −145 ms |
+| JS heap on first screen | 20,020 KB | **18,848 KB** | −1,172 KB |
+
+Another 6-round alternation: DCL median 634 ms → 499 ms (−135 ms).
+
+### Stated plainly: FCP did not improve
+
+| Variant | FCP |
+|---|---|
+| Lazy version (all CSS) | 1056 ms |
+| Original (all CSS) | 1036 ms |
+| **All CSS removed** | **340 ms** |
+
+Removing the CSS drops FCP to 340 ms, which shows **this machine's first-screen bottleneck is rendering**
+(llvmpipe software rasterisation plus heavy glass effects), not JS. This optimisation targets **script parsing
+and memory**; the real-device gain should appear in the "black screen" stage rather than at the first-frame
+instant. The exact number awaits real-device measurement.
+
+### Behaviour verification (speed is not enough)
+
+Injecting a `RippleNative` stub via `Page.addScriptToEvaluateOnNewDocument` to imitate the APK:
+
+| Check | Result |
+|---|---|
+| `typeof window.Recognize` on first screen | `undefined` ✓ (confirms nothing loaded synchronously) |
+| `__rippleAfpState()` on first screen | `0` ✓ |
+| identify button `hidden` on first screen | **`false`** (the button appears normally) ✓ |
+| `Netease.mode` on first screen | `native` ✓ |
+| `afpState` after clicking the button | `2` (loaded) ✓ |
+| `Recognize.available()` after clicking | `true` ✓ |
+| button loading state after clicking | resets normally ✓ |
+
+Headless has no microphone, so the final "Identification failed: Requested device not found" is expected.
+
+### Mutation verification
+
+| Mutation | Expected | Actual |
+|---|---|---|
+| Turn `type="text/plain"` back into a normal script | must go red | ✓ 2 red |
+| Make `bindIdentify` read `window.Recognize` at startup | must go red | ✓ 1 red |

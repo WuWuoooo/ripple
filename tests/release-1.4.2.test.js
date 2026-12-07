@@ -377,7 +377,20 @@ test('M-1 元测试：把闭包版的 setBusy(false) 删掉 → 断言必须变�
   /* 先把闭包版整段抠出来，确认它确实调了 setBusy(false) */
   const mi = closure.indexOf('window.__rippleMicLost');
   assert.ok(mi >= 0, '闭包里必须有 __rippleMicLost');
-  const seg = closure.slice(mi, mi + 700);
+  /*
+   * 1.5.1：这里原来取 `closure.slice(mi, mi + 700)` 这种**盲窗口**，
+   * 只要闭包前面新增了代码（比如识曲引擎改成懒加载后加的 ensureEngine），
+   * 窗口就会漂到别的函数上，元测试随之静默失效 —— 表现为「删掉那句
+   * setBusy(false) 仍然匹配成功」，即护栏本身坏了却没人知道。
+   *
+   * 现在改成精确截取 `__rippleMicLost` 的函数体：从它的定义开始，
+   * 到与之配对的 `};` 为止。窗口不再是固定长度，与前面插了多少代码无关。
+   */
+  const rest = closure.slice(mi);
+  const endMark = '\n      };';
+  const endIdx = rest.indexOf(endMark);
+  assert.ok(endIdx > 0, '__rippleMicLost 的函数体结束锚点漂了');
+  const seg = rest.slice(0, endIdx + endMark.length);
   assert.match(seg, /setBusy\(\s*false\s*\)/, '修复后：闭包版必须调 setBusy(false)');
 
   /* 变异：删掉那一行，同一段就再也不匹配了 —— 说明断言盯的就是它 */

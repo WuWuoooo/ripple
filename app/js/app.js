@@ -6865,14 +6865,52 @@
      * 流程是「点一下 → 按钮转圈 → 6 秒后出结果」，中途再点无效（防重入）。
      */
     (function bindIdentify() {
-      const R = window.Recognize;
       /*
-       * 能力不足就把两颗都保持 hidden —— 不给点了没反应的按钮。
-       * 判据只有一处，在 js/recognize.js 的 available()。
+       * 1.5.1：这里**不再**捕获 `const R = window.Recognize`。
+       * 识曲引擎改成首屏后才加载，此刻 window.Recognize 必然还是 undefined，
+       * 留住这个快照只会让后面误用它（典型的「按钮能点、一点就 TypeError」）。
+       * 所有真正用到 Recognize 的地方都在 runIdentify 里运行时重新取。
        */
-      if (!R || !R.available()) return;
       const btns = [$('#railIdentify'), $('#btnIdentify')].filter(Boolean);
       if (!btns.length) return;
+      /*
+       * 能力不足就把两颗都保持 hidden —— 不给点了没反应的按钮。
+       *
+       * ===== 1.5.1：判据从 available() 换成「不含引擎的 precheck」 =====
+       *
+       * 识曲引擎（vendor/afp-wasm.js 301 KB + afp.js 64 KB + recognize.js）
+       * 已改成首屏之后才加载（见 index.html 的 ripple-afp-loader 长注释）：
+       * 它们占启动路径 JS 的 46%，却只在点这颗按钮时才有用。
+       *
+       * 副作用是这个 IIFE 执行时 window.Recognize **还不存在**。旧写法
+       * `if (!R || !R.available()) return` 会因此把按钮永久藏起来，
+       * 而且立即执行 IIFE 之后再无第二次机会 —— 现象很隐蔽：
+       * 页面一切正常，只是「识曲按钮不见了」。
+       *
+       * 所以判据拆成两半：
+       *   · 显不显示 —— 这里就地算（纯同步零成本，见下）
+       *   · 能不能真用 —— 点击时等引擎到手再问 available()
+       *
+       * ⚠️ 下面四条子判据与 recognize.js 的 available() 里对应的部分
+       * **必须逐条一致**，只少了 engineReady() 那一条。改一边就要改另一边，
+       * 否则会出现「按钮亮了但点了不可用」或反过来 —— 那正是本项目反复
+       * 踩过的「能力声明散在四处各自漂移」（1.4.0 审查 B-1）。
+       */
+      const precheck = () => {
+        try {
+          const N = window.Netease;
+          if (!N || (N.mode !== 'native' && N.mode !== 'proxy')) return false;
+          const nat = window.RippleNative;
+          /* 桌面桥：Rust 侧 captureAudio 采集，不看 getUserMedia */
+          if (nat && typeof nat.captureAudio === 'function' && nat.platform === 'desktop') return true;
+          if (!(navigator && navigator.mediaDevices
+            && typeof navigator.mediaDevices.getUserMedia === 'function')) return false;
+          return typeof (window.AudioContext || window.webkitAudioContext) === 'function';
+        } catch (e) {
+          return false;
+        }
+      };
+      if (!precheck()) return;
       for (const b of btns) b.hidden = false;
       /*
        * 防重入 + loading 态对所有按钮**同时**生效：
@@ -6887,6 +6925,29 @@
           b.disabled = on;
         }
       };
+      /*
+       * 等识曲引擎就绪（1.5.1）。已经加载完就立即返回，否则等 loader 回调。
+       *
+       * 超时保护：引擎加载中途若卡住（网络/磁盘异常），不能让用户一直
+       * 转圈 —— 15 秒后放弃并把按钮复位，提示重试。这个值和 recognize.js
+       * 里两道 30 秒兜底不冲突：那两道管的是「采集阶段」，这里管的是
+       * 「脚本还没到手」，两者是先后关系。
+       */
+      const ensureEngine = () => new Promise((resolve) => {
+        const R2 = window.Recognize;
+        if (R2 && typeof R2.engineReady === 'function' && R2.engineReady()) {
+          resolve(true);
+          return;
+        }
+        if (typeof window.__rippleLoadAfp !== 'function') { resolve(false); return; }
+        let done = false;
+        const finish = (ok) => { if (done) return; done = true; resolve(!!ok); };
+        setTimeout(() => finish(false), 15000);
+        window.__rippleLoadAfp(() => {
+          const R3 = window.Recognize;
+          finish(!!(R3 && typeof R3.engineReady === 'function' && R3.engineReady()));
+        });
+      });
       /*
        * 原生侧「权限回调回来时挂起的 PermissionRequest 已经没了」时调这个，
        * 让 UI 回到可点状态（见下方全局兜底定义的注释）。
@@ -6909,6 +6970,45 @@
         if (busy) return;
         setBusy(true);
         /*
+         * ===== 1.5.1：先确保识曲引擎到手，再谈采集 =====
+         *
+         * 引擎现在不是启动时加载的（见 index.html 的 ripple-afp-loader）。
+         * 用户第一次点这颗按钮时，三件套可能还在磁盘上躺着没执行。
+         *
+         * 必须处理的点：
+         *   ① `R`（原闭包快照）既然是 undefined 就不能再用 —— 从这里往后
+         *      一律运行时取，否则就是「按钮能点、一点就 TypeError」。
+         *   ② 能力判据仍只认 recognize.js 的 available()（单一来源），
+         *      引擎就绪后再问一次。
+         *
+         * 两个失败出口合并成一个 abortIdentify()，**不要在下面各写一遍
+         * setBusy(false)**：release-1.4.2.test.js 的 M-1 元测试靠「删掉
+         * 闭包版那句 setBusy(false) 后同一窗口内再也匹配不到」来证明护栏
+         * 真的在盯着它。窗口只有 700 字符，多写第二处就会让那条变异
+         * 依旧匹配成功，元测试立刻失效（这次就踩了）。
+         */
+        const abortIdentify = (title, desc, logMsg) => {
+          setBusy(false);
+          toast(title, desc, 'warn');
+          Log.add('IDENTIFY', logMsg);
+        };
+        const RR = window.Recognize;
+        if (!RR) {
+          const ok = await ensureEngine();
+          if (!ok || !window.Recognize) {
+            abortIdentify('听歌识曲暂不可用', '识别引擎没能加载，请稍后再试',
+              'engine not ready after wait, state=' +
+              (typeof window.__rippleAfpState === 'function' ? window.__rippleAfpState() : '?'));
+            return;
+          }
+        }
+        const Rn = window.Recognize;
+        if (!Rn || typeof Rn.available !== 'function' || !Rn.available()) {
+          abortIdentify('听歌识曲不可用', '当前环境不支持（需要联网与麦克风）',
+            'available() false at click time');
+          return;
+        }
+        /*
          * 采集源的文案必须跟**实际采集方式**一致（1.4.0 审查 H-2）。
          *
          * 旧写法是一条三端共用的「请让音乐靠近麦克风」：桌面端抓的是
@@ -6920,14 +7020,18 @@
          * 自己判断平台 —— 能力判断只能有一处，抄第二份就会漂（这次
          * B-1 就是三处能力声明互相矛盾）。
          */
-        const usingLoopback = R.desktopCaptureReady && R.desktopCaptureReady();
+        const usingLoopback = Rn.desktopCaptureReady && Rn.desktopCaptureReady();
         toast(
           '正在聆听…',
           usingLoopback ? '正在采集系统音频，请确认有音乐正在播放' : '请让音乐靠近麦克风',
           'bell'
         );
         try {
-          const { rawdata, duration } = await R.listen();
+          /*
+           * 用 Rn（运行时取的）而不是闭包里的 R：R 在 bindIdentify 执行时
+           * 是 undefined（引擎那时还没加载），见上面第 ① 条注释。
+           */
+          const { rawdata, duration } = await Rn.listen();
           toast('正在识别…', '', 'bell');
           const r = await Netease.audioMatch(rawdata, duration);
           if (!r.matched || !r.songs.length) {

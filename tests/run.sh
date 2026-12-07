@@ -59,7 +59,17 @@ files=()
 heavy=()
 while IFS= read -r f; do
   case "$f" in
-    */desktop-ui-700.test.js) heavy+=("$f") ;;
+    # 1.5.1：accordion-collapse-height.test.js 也进独占组。
+    #
+    # 它和 desktop-ui-700 是同一类测试：起 headless Chrome、加载真实页面、
+    # 点开设置页手风琴、按帧量 getBoundingClientRect。并行跑时会和别的
+    # Chrome 抢 CPU/内存，表现为「点击还没生效就去量」——
+    # 量到的仍是展开态高度（实测 76px），两条断言一起红。
+    #
+    # 症状辨识度很高：**单独跑必绿、全量跑偶发红**，而且红出来的数值
+    # 正好等于展开态高度。1.5.0 发版时我把它当成「偶发噪声」放过去了，
+    # 这次查清楚根因是并发资源竞争，不是产品问题，但也不能再留着重跑。
+    */desktop-ui-700.test.js|*/accordion-collapse-height.test.js) heavy+=("$f") ;;
     *) files+=("$f") ;;
   esac
 done < <(find tests -type f -name '*.test.js' | sort)

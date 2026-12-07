@@ -8,6 +8,76 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.5.1 — Twenty-fifth Version
+
+- **Faster cold start**: the song-identification engine (`vendor/afp-wasm.js`, 301 KB of inlined wasm, plus `vendor/afp.js` at 64 KB and `js/recognize.js`) now loads **after the first screen has rendered**. Those three files make up **46% (381 KB / 823 KB)** of the JS on the startup path, yet they are only needed when you tap "Identify song"
+- The identify button behaves the same: it still appears in the top bar. If the engine has not arrived yet when you tap it, it waits (up to 15 s) and then identifies as usual; on failure it says plainly that the engine could not be loaded instead of failing silently or making you wait
+- Added 11 regression tests (**514 total**), **43 of them mutation-checked** (reverting to the old code must go red). All 3 new guards in this release were verified in reverse: turning `type="text/plain"` back into a normal script, and making `bindIdentify` read `window.Recognize` at startup — both must go red
+
+---
+
+## 1.5.1 details (technical record)
+
+### ① Cold start: taking the 46% that only song identification needs off the startup path
+
+**Symptom**: the user reported the APK taking over a second to fully come up on a cold start, roughly "0.7 s black screen + 0.3 s data loading".
+
+**Measure first, do not guess.** Aligning the checkpoints from the user's real-device startup log (vivo V2425A, 1.5.0/150):
+
+| Stage | Time |
+|---|---|
+| `onCreate` → JS already running (`ROAM` checkpoint) | **864 ms** ← most of the black screen |
+| first script → `boot()` entry | 461 ms |
+| `boot()` entry → `BOOT ready` | **533 ms** ← data loading |
+| total | 1858 ms |
+
+That matches the user's perception (0.7 s black / 0.3 s loading) closely.
+
+**Then locate it.** Pulling `assets/www` out of the APK as-is and counting bytes on the startup path:
+
+- JS required at startup: 441,581 bytes
+- **Only needed by song identification: 381,344 bytes = 46.3%**
+
+`vendor/afp-wasm.js` alone is **301 KB** (a base64-inlined wasm fingerprint engine); the page runs `atob` at top level and builds a Blob the moment it opens.
+
+**The attribution mistake I made** (recorded so it is not repeated): the first attempt instrumented each script and measured `perf.js` at 313 ms, which nearly made it the culprit. Replacing `perf.js` with an empty stub moved that 300 ms **to `log.js`**; replacing another script moved it to `netease.js`. Conclusion: that 300 ms is not any single file's cost but a **one-off V8 initialisation cost paid per startup**, attributed to whichever script first does real work. Measuring individual files in isolation will always misattribute it.
+
+**Cross-checking that size really is the bottleneck**: the same assets measured a cold DCL of 1169 ms versus 478 ms after one warm navigation in the same profile — a 691 ms gap that is exactly the cost of V8 building its code cache, which scales with byte count. So removing 301 KB is a hard win.
+
+**The change**: the three `<script>` tags become `type="text/plain"` (the browser does not execute an unknown type, but the tags stay in the DOM so `sw.js`'s SHELL and the consistency checker can still extract the paths), and a new `ripple-afp-loader` injects them in their original order after `load`.
+
+Three implementation details that must be remembered:
+
+1. **The loader must come after those three tags** — it uses `querySelector` to find the placeholder tags and read their `src`; placed before them it finds nothing (the first version did exactly this, and identification was permanently unavailable).
+2. **`async = false` is not optional** — a dynamically created `<script>` defaults to async and will execute out of order, while these three have a strict dependency chain (wasm → afp → recognize).
+3. **`defer` is not a substitute** — `defer` still finishes **before** `DOMContentLoaded`, and `app.js`'s `boot()` hangs off `DOMContentLoaded`, so using it would defer nothing.
+
+**The most dangerous part**: `bindIdentify` is an immediately-invoked IIFE, and the old code did `const R = window.Recognize; if (!R || !R.available()) return;` at the moment of startup. With the engine loading late, `Recognize` is necessarily `undefined` at that point → the button would be **permanently hidden**, with no error, no log entry, and every other part of the page working normally. It is now split in two:
+
+- **whether to show it** = `precheck()` (computed in place, no engine criterion, purely synchronous and free)
+- **whether it works** = on click, wait for the engine and then ask `available()` (the capability criterion still has exactly one home)
+
+**Measured result** (headless Chrome, same process, 8 alternating rounds, median):
+
+| Metric | Before | After |
+|---|---|---|
+| DOMInteractive (scripts parsed) | 1060 ms | **873 ms (−187 ms)** |
+| DOMContentLoaded | 1370 ms | **1225 ms (−145 ms)** |
+| JS heap on first screen | 20020 KB | **18848 KB (−1.1 MB)** |
+
+**Stated plainly**: FCP did not improve (1036 ms → 1056 ms). Removing the CSS entirely drops FCP from 1056 ms to 340 ms, which shows this machine's first-screen bottleneck is rendering (llvmpipe software rasterisation plus the glass effects), not JS. This optimisation therefore targets **script parsing and memory**, and on a real device the gain should show up in the "black screen" stage rather than at the first-frame instant; the exact number needs real-device confirmation and is not inflated here.
+
+### ② Two cases of "the guard itself was broken", fixed along the way
+
+- `release-1.4.2.test.js`'s M-1 meta-test sliced the function body with a **blind window** `slice(mi, mi + 700)`. This release inserted `ensureEngine` ahead of it in the closure, so the window drifted onto another function and "deleting `setBusy(false)` still matches" — the meta-test silently stopped guarding while nobody noticed. It now cuts the body precisely at `};`, independent of how much code is inserted ahead of it.
+- Four new Chinese strings did not make it into the English dictionary (so the English UI would silently fall back to Chinese); `i18n.test.js`'s automatic discovery caught it immediately and they have been added.
+
+### ③ Tests and guards
+
+JS tests 503 → **514** (11 added), **43 of them mutation-checked**. All 3 new guards in this release were verified in reverse: turning `type="text/plain"` back into a normal script, and making `bindIdentify` read `window.Recognize` at startup — both must go red, and both did. Rust unit tests unchanged at **38**.
+
+---
+
 ## 1.5.0 — Twenty-fourth Version
 
 - Comments can now **show replies**: tap "View N replies" to expand the thread in place, with paging

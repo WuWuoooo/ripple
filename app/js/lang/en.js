@@ -43,6 +43,12 @@
     "无法采集系统音频": "Could not capture system audio",
     "指纹生成失败（长度 0）": "Failed to build the audio fingerprint (length 0)",
     "听歌识曲在当前环境不可用": "Song identification is unavailable in this environment",
+    /* 1.5.1：识曲引擎改成首屏后才加载（见 index.html 的 ripple-afp-loader），
+       点击时若引擎没能到手，就要给出人话。i18n 测试自动发现这四条。 */
+    "听歌识曲暂不可用": "Song identification is temporarily unavailable",
+    "识别引擎没能加载，请稍后再试": "The identification engine failed to load, please try again later",
+    "听歌识曲不可用": "Song identification is unavailable",
+    "当前环境不支持（需要联网与麦克风）": "Not supported in this environment (needs network and microphone)",
     /* 1.4.0 审查 H-3 补：i18n 测试改成自动发现 app/js/*.js 之后立刻报出来的
        五条漏网文案。它们都在 recognize.js 里 —— 旧的手写清单不含那个文件，
        所以一直是"看着有译文、实际没有"。 */

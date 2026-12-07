@@ -499,6 +499,7 @@ versions try to `import` a directory.
 | `release-1.4.6.test.js` | 14 | Rail following / hero yielding / cover fallback / probe threshold / deb metadata (1.4.6) |
 | `release-1.5.0.test.js` | 58 | Comment threads/replies, detail skeleton, clear-on-scroll lyrics, settings preview, online equalizer, lexer nested templates (1.5.0) |
 | **`accordion-collapse-height.test.js`** | **2** | **Real browser checks that accordions collapse to exactly 0 and never freeze mid-way** (1.5.0, needs Chrome) |
+| `lazy-identify-engine.test.js` | 11 | Lazy identify engine: the three scripts stay but become type=text/plain, loader sits after the tags, async=false, 12 s fallback, and startup must not depend on window.Recognize (1.5.1) |
 | **`desktop-ui-700.test.js`** | **3** | **Real browser measures the hero heading vs. cover geometry** (1.4.6, needs Chrome) |
 | `real-browser-token.test.js` | 3 | Whether a **real browser** can obtain a token (1.4.5) |
 | `undeclared-calls.test.js` | 3 | `app.js` must not call an undeclared function (1.4.5) |
