@@ -2865,6 +2865,35 @@
       if (dock) dock.classList.toggle('buffering', !!on);
     });
     /*
+     * 1.5.2：音频图状态变了 → 重画「音量归一化 / 均衡器」那几行文案。
+     *
+     * 用户报的现象：「音量归一化有时会一直显示『正在确认这首歌的音频源
+     * 能否读取…』」。
+     *
+     * 那条文案的含义是「开着归一化，但这一首还没确认能接进音频图」。
+     * 而结论是 tryOnlineGraph() 异步拿到的（一次真实请求的响应头，
+     * 最坏要 6 秒探测 + 8 秒重载），结论写回 _onlineGraphOK 之后**没有人重画** ——
+     * 于是即使底下早就接好了，屏幕上那句「正在确认…」也不会变。
+     *
+     * 两个地方要刷：设置页那一行（syncNormalizeRow）和播放器面板那一行。
+     * 面板只在打开时渲染，这里顺手在它开着时也重刷一次，成本可以忽略。
+     */
+    Player.on('graph', () => {
+      try {
+        syncNormalizeRow();
+        refreshEQUI();
+        /*
+         * 播放设置面板是 #npOptSheet，不是 #optSheet ——
+         * 第一次写这段时我按记忆里的名字写了 #optSheet，全仓根本没有这个 id，
+         * querySelector 返回 null、整段静默跳过。这里用真实 id。
+         */
+        const sheet = $('#npOptSheet');
+        if (sheet && sheet.classList.contains('on') && $('#npOptBody')) renderOptSheet();
+      } catch (e) {
+        if (window.Log) Log.err('EQ', e, 'graph 事件刷新失败');
+      }
+    });
+    /*
      * 播放失败按 MediaError 分类提示（Linux 实测报告 P1）。
      *
      * 以前所有 error 一刀切弹「音源可能已失效，试试下一首」—— 而实测
@@ -8015,6 +8044,8 @@
     });
     /* 1.5.0：设置项手风琴预览（玻璃/动画/密度/字号/偏移） */
     try { bindAccordion(); } catch (e) { Log.err('SET', e, 'bindAccordion'); }
+    /* 1.5.2：设置页分组手风琴（低频组折叠起来） */
+    try { bindGroupAccordion(); } catch (e) { Log.err('SET', e, 'bindGroupAccordion'); }
     $$('[data-set]').forEach((el) => {
       if (el.classList.contains('sw')) {
         el.addEventListener('click', () => {
@@ -8312,7 +8343,27 @@
 
     // 退出/切后台时保存进度（移动端点返回键、切 App 都会走这里）
     document.addEventListener('visibilitychange', () => {
-      if (document.hidden) rememberProgress(true);
+      if (document.hidden) { rememberProgress(true); return; }
+      /*
+       * ===== 1.5.2：回到前台必须把音频图救回来 =====
+       *
+       * 用户报「有些歌播不出声，切后台并且系统较卡顿的时候」。
+       *
+       * Android WebView 会在后台 / 系统卡顿时把 AudioContext 挂起。
+       * 而在线歌一旦接进音频图（开了均衡器或归一化），声音**只**走
+       * ctx.destination —— 挂起 = 静音，进度条却照走、歌词照滚。
+       *
+       * 这条路径以前完全没人管：回前台的代码只做「记进度 / 查通知权限 /
+       * 重新解析主题」，一次都没碰过 ctx。所以「切出去卡一下再回来」
+       * 之后就一直没声音，直到用户手动暂停再播（才走到 play() 里的 resume）。
+       *
+       * 这里补上，并且顺手把被冻死的淡入也救一次 —— 两者是同一类问题：
+       * 后台期间被冻住的状态，回前台必须显式复活。
+       */
+      try {
+        if (Player && typeof Player.resumeCtx === 'function') Player.resumeCtx();
+        if (Player && typeof Player._recoverStuckFade === 'function') Player._recoverStuckFade();
+      } catch (e) { if (window.Log) Log.err('PLAY', e, 'foreground audio recovery'); }
     });
     window.addEventListener('pagehide', () => rememberProgress(true));
     window.addEventListener('beforeunload', () => rememberProgress(true));
@@ -8461,28 +8512,46 @@
        *
        * 关键：按钮必须真的带 .glass（磨砂由 backdrop-filter 提供），
        * 而且它**不能有实心背景**，否则磨砂被盖住，滑块就看起来是空实现。
+       *
+       * ===== 1.5.2：卡片可拖动 + 背景斜 45° 文字 =====
+       *
+       * 用户要求：① 卡片能在展开的手风琴范围内拖动，拖出去要自动弹回；
+       * ② 背景里摆一些斜 45 度的文字。
+       *
+       * ②的作用不只是装饰：这一项预览的是**模糊强度**，而模糊需要一个
+       * 有纹理、有细节的底子才看得出来。原来底下只有一块彩色光晕 ——
+       * 它是平滑渐变，2px 和 4px 的区别肉眼几乎分不出来。
+       * 加一层斜排小字之后，透过玻璃能看清多少笔划就成了**可比的判据**，
+       * 这才是「玻璃强度」真正在调的东西。
+       *
+       * 文字用品牌词 Ripple（拉丁字母），不引入中文文案：
+       * 它是装饰性水印，不是界面文案，不该进 i18n 词典占位。
        */
+      const marks = [];
+      for (let i = 0; i < 12; i++) marks.push('<span>Ripple</span>');
       return `<div class="acc-demo acc-glass">
           <span class="acc-glass-glow" aria-hidden="true"></span>
-          <div class="acc-glass-card">玻璃卡片</div>
-          <span class="acc-hint">${esc(TT('拖动滑块看这张卡片的通透度变化', { }))}</span>
+          <span class="acc-glass-bg" aria-hidden="true">${marks.join('')}</span>
+          <div class="acc-glass-card" data-acc-drag>玻璃卡片</div>
+          <span class="acc-hint">${esc(TT('拖动滑块调通透度 · 卡片可以随手拖，超出范围会自动弹回', { }))}</span>
         </div>`;
     }
     if (k === 'animSpeed') {
       /*
-       * 一个方块「弹入 → 停稳 → 弹出」，循环往复（1.5.0 第二轮实测反馈）。
+       * ===== 1.5.2：方块 → 小球，改为「掉下来再弹回去」=====
        *
-       * 第一版是「一个点脉冲两下 + 一个『重播动效』按钮」：想看速度变化
-       * 得先点重播，而重播 = 掐断正在播的、从头再来。
-       * 现在一直循环；调速时改的是**正在播的这一段**的播放速率
-       * （accBoxRate），不掐断、不重播。
+       * 用户给的参考图与描述：一个小球从左上角弹入、朝底部落，
+       * 触底反弹到顶部，再落回来，如此循环。
        *
-       * 这里不放「当前 x.x×」的文字：行右侧的 #animSpeedHint 已经写着，
-       * 预览只负责让人**看见**快慢。
+       * 之前的版本是「方块横向驶入 → 停稳 → 横向驶出」——
+       * 那种动效只能表达「一段动画有多长」，而**弹跳**能同时表达
+       * 「快慢」和「有没有回弹手感」，更接近用户想调的那个东西。
+       *
+       * 说明文字已按用户要求删掉：这一行做的是「看见快慢」，
+       * 一行字既没人读、又把预览撑高。当前倍率在右侧 #animSpeedHint 里。
        */
       return `<div class="acc-demo acc-anim">
-          <div class="acc-anim-track"><div class="acc-anim-box"></div></div>
-          <span class="acc-hint">${esc(TT('方块弹入再弹出一轮的快慢，就是所有界面动效的速度', { }))}</span>
+          <div class="acc-anim-track"><div class="acc-anim-ball"></div></div>
         </div>`;
     }
     if (k === 'compactList') {
@@ -8497,13 +8566,19 @@
         </div>`;
     }
     if (k === 'lyricSize') {
+      /*
+       * 1.5.2：用户要求去掉下面那行「{n} px · 播放页三行歌词就是这么大」。
+       *
+       * 那行字原本想说清「预览的就是播放页三行」，但它把预览撑高了一截，
+       * 而当前字号在行右侧的 #lyricSizeHint 里本来就写着。
+       * 只留三行歌词，比例关系自己会说话。
+       */
       return `<div class="acc-demo acc-lyric">
           <div class="acc-lyric-box">
             <div class="acc-lyr on" data-acc="cur">当这句是正在唱的一句</div>
             <div class="acc-lyr">下一句会比它小一号</div>
             <div class="acc-lyr dim">再下一句更小</div>
           </div>
-          <span class="acc-hint">${esc(TT('{n} px · 播放页三行歌词就是这么大', { n: String(s.lyricSize) }))}</span>
         </div>`;
     }
     /* lyricOffset */
@@ -8714,32 +8789,173 @@
     }
   }
 
-  /* 方块动画一轮「弹入 → 停稳 → 弹出」的基准时长（动画速度 1.0× 时） */
-  const ACC_BOX_MS = 1000;
   /*
-   * 关键帧按比例写，实际时长 = ACC_BOX_MS ÷ 动画速度。
-   *   · 进场那一段用带过冲的缓动（y 超过 1）= 「弹」一下才停稳；
-   *   · 离场那一段先慢后快 = 被弹出去。
-   * 横向 ±100px：轨道半宽 84 + 方块半宽 13 = 97，留 3px 余量保证完全驶出。
+   * 小球弹跳一轮的基准时长（动画速度 1.0× 时）。
+   *
+   * ===== 为什么从 1600 改成 2400（用户第三轮反馈）=====
+   *
+   * 用户：「小球速度太快了 1x的时候也这么快」。
+   *
+   * 原来 1600ms / 6 次 = **每次 267ms**。267ms 是什么概念：
+   * 人眨眼约 150~300ms —— 球在一次眨眼的时间里就落到底又弹回顶点。
+   * 那不是"弹"，是"抖"。作为对照，真实弹珠在桌上起落到触底大约 400~600ms。
+   *
+   * 现在 2400ms / 4 次 = **每次 600ms**。两个数一起改，不能只拉长总时长：
+   * 次数不变、只把总时长加倍，球会像"慢动作"（每个动作被拉细）而不是"更重"；
+   * 配合减少次数才是"每一次都更从容"。
    */
-  const ACC_BOX_KF = [
-    { transform: 'translateX(-100px) scale(.6)', offset: 0, easing: 'cubic-bezier(.2,1.6,.4,1)' },
-    { transform: 'translateX(0) scale(1)', offset: .3, easing: 'linear' },
-    { transform: 'translateX(0) scale(1)', offset: .6, easing: 'cubic-bezier(.6,0,.9,.4)' },
-    { transform: 'translateX(100px) scale(.6)', offset: .9, easing: 'linear' },
-    { transform: 'translateX(100px) scale(.6)', offset: 1 }
-  ];
+  const ACC_BALL_MS = 2400;
+  /* 上下行程半幅：轨道 96、球 22 → 36 + 36 + 22 = 94 < 96，两端各留 1px 余量 */
+  const ACC_BALL_TRAVEL = 36;
+  /* 一个循环里横向走一个来回（左墙→右墙→左墙），中间弹 4 下 */
+  const ACC_BALL_PER = 4;
+  /* 采样段数：96 段 ≈ 每段 17ms，密集到肉眼看不出折线 */
+  const ACC_BALL_N = 97;
+  /* 与 components.css 的 .acc-anim-ball 宽高一致 */
+  const ACC_BALL_SIZE = 22;
 
-  /** 让方块开始循环；动画对象挂在 slot 上，收起时由 accDispose 停掉 */
+  /*
+   * ===== 1.5.2 第四轮：小球改成「有重力的弹珠」 =====
+   *
+   * 这块被用户连退两次：
+   *   第一版（1.5.2 首发）「方块换小球」：手摆 6 个关键帧 + 每段配缓动，
+   *     首帧 x=−96、末帧 x=+96。
+   *   用户：「动画不自然，需要是抛物线形式的，并且需要连贯性」。
+   *
+   * 那两句话是同一个根因：**在手工摆关键帧**。
+   *   · 手摆出来的不是抛物线。自由落体的位移是 y = ½g·t²（二次），
+   *     而手摆 + 逐段 cubic-bezier 拼出来的是几段 S 曲线首尾相接，
+   *     接缝处速度突变 —— 看着不像有重量，像有人在旁边推。
+   *   · 首帧在左、末帧在右，`iterations:Infinity` 每轮把球瞬移回起点。
+   *     那一下跳就是"不连贯"最直接的来源。
+   *
+   * 现在按物理公式采样，不再手摆：
+   *
+   *   竖直：p = (2u)² 下落、(2-2u)² 上升 —— 标准抛物线，触底速度最大、
+   *         顶点速度为零。这才是"抛物线"在竖直方向上的确切含义。
+   *   水平：匀速直行，撞到左右墙**反弹**（速度等值反向）。
+   *
+   * 水平匀速 + 竖直二次 = 每一段飞行都是一条真抛物线，
+   * 六段首尾相接就是经典的"弹珠在盒子里跳"。
+   *
+   * ===== 为什么撞墙反弹是"连贯性"的解 =====
+   *
+   * 上一版也想让球横穿轨道，办法是"飞出画面外，再从另一边飞回来"——
+   * 那本质上是每 1.6 秒让球消失一次，用户看到的就是不连贯。
+   * 改成撞墙反弹之后，球始终在画面内，位置连续、速度也连续（只改方向），
+   * 循环是数学上闭合的：一个循环正好走完一个来回、弹整数次，
+   * 回到起始位置且速度方向相同 —— **没有需要掩盖的接缝**。
+   *
+   * ===== 为什么每段都不给 easing =====
+   *
+   * 96 段线性插值贴合二次曲线，段内偏差远小于 1 像素（数值测试实测 0.1px）。
+   * 采样已经贴合曲线，再叠一条 cubic-bezier 等于把正确的抛物线又扭一次 ——
+   * 那正是前两版越调越怪的原因。
+   */
+  const ACC_BALL_TOP = -ACC_BALL_TRAVEL;
+  const ACC_BALL_BOT = ACC_BALL_TRAVEL;
+
+  /**
+   * 单次弹跳的竖直进度：0 = 顶点，1 = 触底。抛物线，两端速度为 0。
+   * @param {number} ph 相位 0..1
+   */
+  function accBallP(ph) {
+    const u = ph <= 0.5 ? (2 * ph) : (2 - 2 * ph);
+    return u * u;
+  }
+
+  /** 竖直速度绝对值，归一化到 0..1 —— 只用于挤压拉伸，不参与位移 */
+  function accBallQ(ph) {
+    const u = ph <= 0.5 ? ph : 1 - ph;
+    return Math.min(1, u * 2);
+  }
+
+  /**
+   * 水平位置：左右墙之间匀速往返，撞墙反弹。
+   *
+   * 用三角波而不是正弦：正弦在两端会减速（像荡秋千），
+   * 弹珠撞墙是**瞬间反向、速度大小不变**（近似弹性碰撞），三角波才是它。
+   *
+   * @param {number} t 循环进度 0..1
+   * @returns {number} -1..1，-1 = 左墙，+1 = 右墙
+   */
+  function accBallX(t) {
+    const u = t % 1;
+    return u < 0.5 ? (4 * u - 1) : (3 - 4 * u);
+  }
+
+  /**
+   * 生成关键帧。
+   *
+   * @param {number} trackW 轨道宽度（px）。水平行程必须按实际宽度算 ——
+   *                        写死的话窄屏上球会飞到轨道外被裁掉，
+   *                        宽屏上又只在中间一小段晃。
+   */
+  function accBallKeyframes(trackW) {
+    const w = Math.max(120, Number(trackW) || 300);
+    /* 球心能到的最大 |x|：留出半个球身，再留 2px 不贴死边缘 */
+    const hx = Math.max(4, w / 2 - ACC_BALL_SIZE / 2 - 2);
+    const out = [];
+    for (let i = 0; i < ACC_BALL_N; i++) {
+      const t = i / (ACC_BALL_N - 1);
+      /* 竖直：一循环 ACC_BALL_PER 次弹跳；t=1 时正好回到相位 0 */
+      const ph = (t * ACC_BALL_PER) % 1;
+      const p = accBallP(ph);
+      const q = accBallQ(ph);
+      const y = ACC_BALL_TOP + (ACC_BALL_BOT - ACC_BALL_TOP) * p;
+      const x = hx * accBallX(t);
+      /*
+       * 挤压拉伸：快的时候纵向拉长、横向收窄；触底瞬间反转成压扁。
+       * 只有一个圆点匀速移动时，大脑读成"符号在动"；
+       * 有挤压拉伸才读成"一个有质量的东西在弹"。
+       * 只在 p > 0.78（接近触底）时叠压扁，否则整段下落都带着横向撑开。
+       */
+      const hit = Math.max(0, (p - 0.78) / 0.22);
+      const sy = 1 + 0.08 * q - 0.24 * hit;
+      const sx = 1 - 0.06 * q + 0.20 * hit;
+      out.push({
+        transform: 'translate(' + x.toFixed(2) + 'px,' + y.toFixed(2)
+          + 'px) scale(' + sx.toFixed(3) + ',' + sy.toFixed(3) + ')',
+        offset: t
+        /* 刻意不写 easing —— 理由见上面「为什么每段都不给 easing」 */
+      });
+    }
+    return out;
+  }
+
+  /*
+   * 关键帧按轨道宽度生成，所以按宽度缓存。
+   * 手机上这个宽度不会变（轨道是整行宽），缓存命中率 100%；
+   * 转屏或分屏时才多算一次，代价是 97 个对象的构造，可忽略。
+   */
+  const ACC_BALL_KF_CACHE = new Map();
+  function accBallKfFor(trackW) {
+    const key = Math.round(Number(trackW) || 0);
+    if (ACC_BALL_KF_CACHE.has(key)) return ACC_BALL_KF_CACHE.get(key);
+    const kf = accBallKeyframes(trackW);
+    /* 宽度是连续值，缓存不设上限会随转屏累积；留 8 档足够 */
+    if (ACC_BALL_KF_CACHE.size > 8) ACC_BALL_KF_CACHE.clear();
+    ACC_BALL_KF_CACHE.set(key, kf);
+    return kf;
+  }
+
+  /** 让小球开始循环；动画对象挂在 slot 上，收起时由 accDispose 停掉 */
   function accBoxPlay(slot) {
-    const box = $('.acc-anim-box', slot);
+    const box = $('.acc-anim-ball', slot);
     if (!box || typeof box.animate !== 'function') return;
     /* 系统里明确说了「减少动画」就不播（CSS 那层兜底管不到 Web Animations） */
     try {
       if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
     } catch (e) { /* 不可用时照常播 */ }
     try {
-      const a = box.animate(ACC_BOX_KF, { duration: ACC_BOX_MS, iterations: Infinity });
+      /*
+       * 关键帧依赖轨道实际宽度（水平行程 = 半宽 − 半个球身）。
+       * 展开动画没跑完时 clientWidth 可能是 0 —— accBallKeyframes 内部
+       * 兜底成 300px，下一次展开（结构重建）会重新按真实宽度算。
+       */
+      const track = $('.acc-anim-track', slot);
+      const kf = accBallKfFor(track ? track.clientWidth : 0);
+      const a = box.animate(kf, { duration: ACC_BALL_MS, iterations: Infinity });
       accBoxRate(a, Number(S().animSpeed) || 1);
       slot._accAnim = a;
     } catch (e) {
@@ -8772,6 +8988,10 @@
   function accBindDemo(k, slot) {
     if (k === 'animSpeed') {
       accBoxPlay(slot);
+      return;
+    }
+    if (k === 'glassBlur') {
+      accGlassDrag(slot);
       return;
     }
     if (k === 'lyricOffset') {
@@ -8811,8 +9031,14 @@
       return;
     }
     if (k === 'lyricSize') {
-      const hint = $('.acc-hint', slot);
-      if (hint) hint.textContent = TT('{n} px · 播放页三行歌词就是这么大', { n: String(s.lyricSize) });
+      /*
+       * 1.5.2：说明文字已删，这里不需要再改任何文字。
+       * 三行歌词的字号由 CSS 变量 --lyric-size 驱动（applyVars 已经写过），
+       * 所以拖动滑块时预览自动等比变化，无需 JS 插手。
+       *
+       * ⚠️ 别在这里再找 .acc-hint 并改它 —— 那个节点已经不存在了，
+       * 找到 null 也只是静默跳过，看起来"什么都没坏"，但逻辑已经是死的。
+       */
       return;
     }
     if (k === 'lyricOffset') {
@@ -8829,7 +9055,154 @@
       }
       return;
     }
-    /* glassBlur：效果完全由 --glass-blur 驱动，没有需要改的内容 */
+    /* glassBlur：效果完全由 --glass-blur 驱动；拖动交互在 accGlassDrag 里 */
+  }
+
+  /**
+   * 玻璃预览卡片：可以在预览范围内自由拖动，松手超出范围就弹回。
+   *
+   * ===== 为什么这个交互值得做（不是玩具）=====
+   *
+   * 「玻璃强度」调的是 backdrop-filter 的 blur。这个参数的效果**取决于
+   * 卡片背后压着什么**：背后是纯色渐变时，2px 和 4px 几乎没区别；
+   * 背后是斜排小字时，2px 能看清笔划、4px 糊成一片。
+   * 让用户能把卡片拖到文字密集处再对比，比任何说明文字都直观。
+   *
+   * ===== 边界处理：为什么先算范围再夹紧，而不是靠 CSS =====
+   *
+   * 要求是「范围在展开的手风琴里面、不能超出、超出自动拉回」。
+   * 用 CSS 的 overflow:hidden 只能挡住「看得到」的部分 ——
+   * 卡片本身仍然停在外面，视觉上是「被切掉一半」，不是「被拉回来」。
+   * 所以拖动过程中就要把位移夹进允许区间；松手时如果因为窗口尺寸变化
+   * 已经越界（或被夹过），再用一段过渡把 translate 归位。
+   *
+   * 范围怎么定：以卡片**未位移时**的位置为基准，
+   *   可用水平半幅 = (容器宽 - 卡片宽) / 2
+   *   可用垂直半幅 = (容器高 - 卡片高) / 2
+   * 这样无论卡片多大、容器多高，边界都刚好是「卡片还完整待在容器里」。
+   */
+  function accGlassDrag(slot) {
+    const box = $('.acc-glass', slot);
+    const card = $('[data-acc-drag]', slot);
+    if (!box || !card || card._accDragBound) return;
+    card._accDragBound = true;
+    card.style.touchAction = 'none';   // 触摸设备上禁止跟着页面滚
+
+    let dx = 0;
+    let dy = 0;
+    let startX = 0;
+    let startY = 0;
+    let active = false;
+
+    /*
+     * 允许的位移范围 —— 每次按下时重算，避免展开动画没跑完就读到 0 高度。
+     *
+     * ===== 为什么不能写成对称半幅（用户第四轮反馈揭出来的）=====
+     *
+     * 原来写的是：
+     *     mx = (容器宽 − 卡片宽) / 2
+     *     my = (容器高 − 卡片高) / 2
+     * 这等于假设**卡片在容器正中间**。横向确实成立（flex column + align-items:center）。
+     * 纵向不成立：卡片下面还有一行说明文字，父级是 flex column +
+     * justify-content:center，也就是「卡片 + 间距 + 文字」**整组**一起居中，
+     * 于是卡片的静止中心比容器中心**高** 13.5px（(gap 12 + 文字高 15) / 2）。
+     *
+     * 后果是实测出来的：把卡片拖到极限位，卡片底边 631.3、说明文字顶边 643.3，
+     * 差 12px —— **卡片永远够不到那行字**。而用户报的正是：
+     * 「玻璃卡片拖动时下方『拖动滑块调通透度…』没有被玻璃覆盖到效果」。
+     * 他要看的就是「玻璃盖在字上、把字糊掉」，可卡片压根碰不到。
+     *
+     * 所以改成按**真实几何**算：分别算出「还能往上多少 / 往下多少 / 往左多少 / 往右多少」。
+     * 判据是卡片边界不能出容器边界（留 2px 不贴死边缘）。
+     *
+     * 注意 c 是**已经带位移**后的矩形，所以要减掉当前 dx/dy 才是静止位置 ——
+     * 否则拖动过程中范围会跟着位移一起漂，手感是"越拖越紧"。
+     */
+    function limits() {
+      const b = box.getBoundingClientRect();
+      const c = card.getBoundingClientRect();
+      const restTop = c.top - dy;
+      const restBottom = c.bottom - dy;
+      const restLeft = c.left - dx;
+      const restRight = c.right - dx;
+      const PAD = 2;                      // 贴死边沿会看起来像被切掉，留一点
+      return {
+        minDx: (b.left + PAD) - restLeft,
+        maxDx: (b.right - PAD) - restRight,
+        minDy: (b.top + PAD) - restTop,
+        maxDy: (b.bottom - PAD) - restBottom,
+      };
+    }
+
+    /** 把位移夹进 [min, max]；上下界可以相等（空间为 0）也能正确归位 */
+    function clampTo(v, min, max) {
+      if (min > max) return (min + max) / 2;   // 容器比卡片还小时居中，别抖
+      return Math.max(min, Math.min(max, v));
+    }
+
+    function apply() {
+      card.style.transform = 'translate(' + dx.toFixed(1) + 'px,' + dy.toFixed(1) + 'px)';
+    }
+
+    function onDown(e) {
+      if (e.button != null && e.button !== 0) return;
+      active = true;
+      startX = e.clientX - dx;
+      startY = e.clientY - dy;
+      card.classList.add('is-drag');
+      try { card.setPointerCapture(e.pointerId); } catch (err) { /* 合成事件没有 pointerId */ }
+      e.stopPropagation();
+    }
+
+    function onMove(e) {
+      if (!active) return;
+      const lim = limits();
+      const rawX = e.clientX - startX;
+      const rawY = e.clientY - startY;
+      dx = clampTo(rawX, lim.minDx, lim.maxDx);
+      dy = clampTo(rawY, lim.minDy, lim.maxDy);
+      apply();
+      /*
+       * 拖出边界时给一个「被挡住」的视觉反馈：卡片边缘闪一下。
+       * 没有任何反馈的话，手指继续往外推、卡片却纹丝不动，
+       * 用户会以为卡住了（这正是我们要避免的那类观感）。
+       * 只在真的越界时才挂类，且类本身只是一段很短的过渡，不影响拖动帧率。
+       */
+      const out = (rawX < lim.minDx - 0.5) || (rawX > lim.maxDx + 0.5)
+        || (rawY < lim.minDy - 0.5) || (rawY > lim.maxDy + 0.5);
+      card.classList.toggle('is-edge', out);
+      /* 拖动期间不让页面跟着滚（touch-action:none 已经挡了一层，这里再兜一次） */
+      if (e.cancelable) e.preventDefault();
+    }
+
+    function onUp() {
+      if (!active) return;
+      active = false;
+      card.classList.remove('is-drag');
+      card.classList.remove('is-edge');
+      /*
+       * 松手时重新夹一次：拖动过程中窗口可能被转屏 / 分屏改变尺寸，
+       * 那时 limits 变小了，卡片就真的越界了 —— 这里拉回来。
+       *
+       * 用 transition 做这段归位才叫「自动弹回」；没有过渡就是瞬移，
+       * 看起来像位置跳了。所以 apply() 之后要确保过渡是开着的 ——
+       * 摘 is-drag 已经恢复了 .acc-glass-card 的 transition。
+       *
+       * 注意：**只有越界才需要弹**。没越界的拖动应当停在用户松手的位置，
+       * 每次都弹回原点等于「拖了没用」，那不是用户要的。
+       */
+      const lim = limits();
+      dx = clampTo(dx, lim.minDx, lim.maxDx);
+      dy = clampTo(dy, lim.minDy, lim.maxDy);
+      apply();
+    }
+
+    card.addEventListener('pointerdown', onDown);
+    card.addEventListener('pointermove', onMove);
+    card.addEventListener('pointerup', onUp);
+    card.addEventListener('pointercancel', onUp);
+    /* 拖动结束/重置时清掉位移，下次展开是干净的 */
+    slot._accDragReset = () => { dx = 0; dy = 0; apply(); };
   }
 
   /** 绑定：滑块所在行点一下 = 展开预览；点其它地方 = 收起 */
@@ -8872,6 +9245,179 @@
       if (host && host.contains(t)) return;                     // 点在它自己的行上
       accClose();
     }, true);
+  }
+
+  /*
+   * ============================================================
+   * 设置页分组手风琴（1.5.2）
+   * ============================================================
+   *
+   * 用户反馈：「现在的设置页栏目是不是有点太多了」。
+   *
+   * 实测：7 个分组、43 行。手机上从「界面」滚到「关于」要滑 3 屏多，
+   * 而其中「歌词」「通知与后台」「网易云」「存储」「关于」这 5 组
+   * 是**低频**的（装好软件后基本不再动），却和「界面」「播放」
+   * 这两个高频组占同样的纵向空间。
+   *
+   * 方案：高频组保持常开，低频组折叠成一行标题，点一下展开、
+   * 点开另一个时自动收起上一个。
+   *
+   * ===== 为什么用 JS 包一层，而不是改 index.html 的结构 =====
+   *
+   * 7 个分组的 HTML 有 400 多行，里面夹着大量解释性注释与
+   * data-perf-only / data-desktop-hide / #grpNotify 这类被 JS 按 id
+   * 和属性查找的钩子。手工改结构必然漏改某一处，而且
+   * release-1.5.0 的测试是**按 DOM 结构断言**的（比如
+   * 「.acc-slot 必须是 .set-row 的紧邻兄弟」）。
+   *
+   * 所以这里在运行时原地包一层：把 .set-card 挪进一个 .grp-body，
+   * 在原位置留一个可点的 .grp-head。DOM 的父子关系变了，但
+   * 各个 id / 类名 / 属性一个都没动，既有测试与绑定全部照旧。
+   *
+   * ===== 折叠状态要不要持久化 =====
+   *
+   * 不持久化。理由：这是「找东西的临时状态」，不是偏好 ——
+   * 用户折叠「存储」只是这次不想看见它，下次进来又想看的话
+   * 还得先展开一次，比默认全收起更烦。而且真正的设置项
+   * （显示什么、怎么显示）才该进 store，界面折叠态进去会让
+   * 「恢复默认设置」变得含混。
+   */
+  const GROUP_FOLD = ['歌词', '通知与后台', '网易云', '存储', '关于'];
+
+  /*
+   * 折叠头配的图标。用现成的 <symbol id>，不新增图形资源。
+   * 与组内第一条设置的图标同族，看起来是「同一块内容的封面」。
+   */
+  const GRP_ICON = {
+    '歌词': 'i-lyric',
+    '通知与后台': 'i-bell',
+    '网易云': 'i-cloud',
+    '存储': 'i-folder',
+    '关于': 'i-info'
+  };
+
+  let _grpOpen = '';
+
+  /**
+   * 把低频分组折叠起来（1.5.2 第二轮重做）。
+   *
+   * ===== 上一版错在哪 =====
+   *
+   * 第一版把原来的 `.lbl`（9.5px、字距 .2em、灰色大写小标题）换成可点按钮，
+   * 收起后那一组只剩**一行小字**。用户的反馈很直接：
+   * 「不要只留一行文字，改成像软件日志那样的设置按钮，点击展开下方设置，
+   *   不让一行文字用户看不见」。
+   *
+   * 这不是"字太小"的问题，是**可点性**的问题：`.lbl` 在那个页面里的语义是
+   * 「分组标签」，它长得和不可点的标题一模一样；把它做成可点，用户依然
+   * 不会去点 —— 视觉上没有给它"可以按"的承诺。而且 9.5px 的灰色小字在
+   * 手指遮挡下确实看不见。
+   *
+   * ===== 现在长什么样 =====
+   *
+   * 折叠头换成一张和 `.set-row` 同族的卡片行：
+   *   左侧 .ic 图标方块 + 中间「组名 / N 项设置」+ 右侧箭头
+   * 也就是说，它**看起来就是一个设置项**，只不过点下去不是进二级页，
+   * 而是就地展开这一组。展开后，原卡片在它下面滑出来，箭头转 90°。
+   *
+   * 复用 `.set-row` 的类名不用新造一套：内边距、字号、图标尺寸、分割线
+   * 全部自动与页面其他行一致，改一处就全跟着变。
+   */
+  function bindGroupAccordion() {
+    const page = document.querySelector('[data-page="settings"]');
+    if (!page) return;
+
+    /*
+     * ===== 只在手机端折叠（1.5.2 第三轮）=====
+     *
+     * 用户明确：「Linux Windows 端的设置不简略，仅 Android」。
+     *
+     * 桌面端窗口本来就高（700px 起、常见 900+），设置页又是两栏布局
+     * （见 responsive.css 的 @media (min-width:1180px)），7 组摊开也只占
+     * 一屏多；折叠在那里的收益是负的 —— 每次找一项都要多点一次。
+     *
+     * 判据用的是 bridge.js 显式给的 platform 标记，与 syncSettingsUI ，
+     * 里 isDesktop 的定义**完全一致**（那个注释解释了为什么不用能力探测：
+     * 桌面桥把方法都造出来了、只是返回 false，探测会被占位实现骗到）。
+     *
+     * 浏览器 PWA 不算桌面端：它和手机一样是窄屏单栏，折叠有收益。
+     */
+    const isDesktop = !!(window.RippleNative && window.RippleNative.platform === 'desktop');
+    if (isDesktop) return;
+
+    const groups = Array.prototype.slice.call(page.querySelectorAll('.set-group'));
+    groups.forEach((grp) => {
+      if (grp._grpBound) return;
+      const lbl = grp.querySelector(':scope > .lbl');
+      const card = grp.querySelector(':scope > .set-card');
+      if (!lbl || !card) return;          // 结构不是预期的样子就跳过，别硬改
+      const name = (lbl.textContent || '').trim();
+      if (GROUP_FOLD.indexOf(name) < 0) return;
+
+      grp._grpBound = true;
+      grp.classList.add('grp-fold');
+      grp.dataset.grpName = name;
+
+      /*
+       * 这一组有几项 —— 直接数，不写死。
+       * 以后往组里加设置项不用回来改这个数字。
+       */
+      const n = card.querySelectorAll('.set-row').length;
+
+      /*
+       * 折叠头：一张与 .set-row 同族的卡片行。
+       *
+       * 外层 <button> 负责可点 / 可聚焦 / aria-expanded；
+       * 里面直接复用 .ic / .tx 的结构，所以图标方块、主副标题排版
+       * 与页面其他行完全一致 —— 它看起来就是"这一组的第一行"。
+       */
+      const head = document.createElement('button');
+      head.type = 'button';
+      head.className = 'grp-head glass';
+      head.setAttribute('aria-expanded', 'false');
+      head.setAttribute('aria-label', name);
+      head.innerHTML =
+        '<div class="ic"><svg><use href="#' + (GRP_ICON[name] || 'i-list') + '"/></svg></div>'
+        + '<div class="tx"><b>' + esc(name) + '</b>'
+        + '<span>' + esc(TT('{n} 项设置', { n: n })) + '</span></div>'
+        + '<svg class="grp-chev" aria-hidden="true"><use href="#i-chev-down"/></svg>';
+      /* 把原来的小标题文字整个换掉，避免出现两行标题 */
+      lbl.replaceWith(head);
+
+      /*
+       * 内容包一层 .grp-body。用 grid 0fr→1fr 做高度过渡，
+       * 与设置项手风琴（.acc-slot）同一套做法 —— 那里的 0fr 坑
+       * 已经踩过（必须是 minmax(0,0fr)，否则 padding 会撑出残留高度）。
+       */
+      const body = document.createElement('div');
+      body.className = 'grp-body';
+      const inner = document.createElement('div');
+      grp.insertBefore(body, card);
+      body.appendChild(inner);
+      inner.appendChild(card);
+
+      head.addEventListener('click', () => {
+        /* 手风琴语义：点已展开的就收起；点别的就换过去（上一个自动收起） */
+        const next = (_grpOpen === name) ? '' : name;
+        const prev = _grpOpen;
+        _grpOpen = next;
+        if (prev && prev !== next) setGrpOpen(page, prev, false);
+        setGrpOpen(page, next, !!next);
+      });
+    });
+  }
+
+  /** 展开 / 收起某个分组；`open` 为空字符串表示收起全部 */
+  function setGrpOpen(page, name, on) {
+    const grp = page.querySelector('.set-group[data-grp-name="' + name + '"]');
+    if (!grp) return;
+    const body = grp.querySelector(':scope > .grp-body');
+    const head = grp.querySelector(':scope > .grp-head');
+    if (!body || !head) return;
+    grp.classList.toggle('grp-open', !!on);
+    body.classList.toggle('open', !!on);
+    head.setAttribute('aria-expanded', on ? 'true' : 'false');
+    /* 箭头随状态转（CSS 按 .grp-open 也转，这里同步属性方便读屏与测试） */
   }
 
   function onSettingChange(k, v, settled) {
@@ -11119,10 +11665,61 @@
   function showLog() {
     const text = winInfoText() + '\n\n' + (Log.nativeDump() || '(日志为空)');
     const where = Log.path();
-    $('#logHint').textContent = where || '记录中';
+    /*
+     * ===== 1.5.2 第六轮：设置行副标题只放**文件名**，不放完整路径 =====
+     *
+     * 用户报的现象（截图）：「软件日志」那一行的副标题是完整路径
+     * `/storage/emulated/0/Android/data/com.ripple.app/files/Download/Ripple-log.txt`，
+     * 长度远超一行，直接把右侧「查看 ›」压住。
+     *
+     * 两层修：
+     *   · CSS 那边给副标题加了单行省略（治「溢出」这个病）
+     *   · 这里治「内容本身不该这么长」：
+     *     这一行是**入口**的说明文字，不是路径展示区。用户需要知道的只有
+     *     「日志存在本机、叫什么名字」，完整路径在点开后的弹窗里已经
+     *     完整显示了（还有「复制」按钮）。
+     *
+     * 为什么不是简单截断字符串：截断后仍然是
+     * `/storage/emulated/0/Android/data/com.ripple.app/fi…`——
+     * 前面全是所有 App 都一样的样板路径，信息量为零。
+     * 只保留文件名，右侧再接一句「点开看完整位置」，一句顶两用。
+     *
+     * 浏览器环境 Log.path() 返回的是 `(浏览器环境，日志在控制台)` ——
+     * 那不是路径，别去 split('/') 取最后一段（会得到整句）。
+     * 判定方式看它有没有目录分隔符。
+     */
+    const logName = (() => {
+      if (!where) return '';
+      if (where.indexOf('/') < 0) return where;      // 不是路径（浏览器环境那句说明）
+      const seg = where.split('/').filter(Boolean);
+      return seg.length ? seg[seg.length - 1] : where;
+    })();
+    $('#logHint').textContent = logName ? (logName + ' · 点开看完整位置') : '记录中';
+    /*
+     * ===== 1.5.2 第六轮：弹窗里的完整路径必须能换行 =====
+     *
+     * 用户报：「软件日志弹窗的路径会被截断 没有正确换行」。
+     *
+     * 根因：<code> 是 **inline** 元素，而路径是一整串没有断点的字符
+     * （没有空格，斜杠本身也不构成断行机会）。inline 元素遇到无断点的长串
+     * 不会自动换行，于是整串撑出弹窗宽度，右边直接被裁掉。
+     *
+     * 修法：把 code 改成 display:block + word-break:break-all。
+     * 选 break-all 而不是 overflow-wrap:anywhere，是因为路径这种东西
+     * 在任意字符处断开都不影响理解（不像英文单词断了会难读），
+     * 而 break-all 在所有 WebView（含老内核）上都稳定生效。
+     * 做成块级还有一个好处：路径通常要占两行，块级之后会**逐行**换，
+     * 不会让「文件位置：」这个标签跟着一起折成半句话。
+     *
+     * 对照：.log-wrap pre 本来就写了 white-space:pre-wrap;word-break:break-all
+     * —— 日志正文从来没被截断过，所以这个问题**只**出在这行路径上。
+     */
     modal(`
       <h3>软件日志</h3>
-      <p style="margin-bottom:6px">文件位置：<code style="font-family:var(--mono);font-size:10px">${esc(where)}</code></p>
+      <p style="margin-bottom:6px">文件位置：
+        <code style="display:block;font-family:var(--mono);font-size:10px;
+          margin-top:3px;line-height:1.6;word-break:break-all;overflow-wrap:anywhere;
+          white-space:normal">${esc(where)}</code></p>
       <div class="log-wrap"><pre>${esc(text)}</pre></div>
       <div class="modal-btns">
         <button class="btn ghost" id="logCopy">复制</button>
@@ -11226,6 +11823,29 @@
         _updateVal('检查 ›');
         toast('下载失败', (d && d.error) || '未知错误', 'warn');
         /*
+         * 1.5.2：把弹窗里的下载按钮**恢复成可点**，而不是直接关掉弹窗。
+         *
+         * 用户报「下载卡住不重试，一直卡着」。原生侧现在会自己重试 3 次，
+         * 三次都失败才会走到这里 —— 但走到这里之后，原来那段代码是把弹窗
+         * 整个关掉、只弹一条 toast。而 toast 几秒后就消失，
+         * 用户想再试一次只能重新点「检查更新」等它再查一遍。
+         *
+         * 现在保留弹窗，把按钮还原成「重新下载」，说明失败原因。
+         * 只有连弹窗都找不到了才退化成关掉。
+         */
+        const b = $('#updateGo');
+        if (b) {
+          b.disabled = false;
+          b.textContent = TT('重新下载');
+          const tx = $('#updateProgressTx');
+          if (tx) {
+            tx.textContent = TT('下载失败：{why}（已自动重试 {n} 次）',
+              { why: (d && d.error) || TT('未知错误'), n: 3 });
+          }
+          /* 弹窗还在 → 保持打开让用户重试；不在 → 走下面的兜底 */
+          if (modalTop()) return;
+        }
+        /*
          * 【H-2 / 1.4.5】这里原来写 `closeUpdateSheet && closeUpdateSheet()`，
          * 而 closeUpdateSheet 从不存在 —— `&&` 左边是**未声明的标识符**，
          * 求值时就抛 ReferenceError，不是「安全跳过」。这个写法是从
@@ -11274,6 +11894,32 @@
        * 任意百分比复用，不必为每种数字存一条。
        */
       if (tx) tx.textContent = TT('正在下载 {p}%', { p });
+    } catch (e) {}
+  };
+
+  /**
+   * 1.5.2：原生侧正在重试下载。
+   *
+   * 没有这个回调时，用户看到的是「进度条停在 62%，按钮写着下载中、点不动」——
+   * 原生那边其实已经在重试了，但界面完全没反应，观感和「卡死」一模一样。
+   * 所以重试必须说出去，而且要把进度条**清回 0**：
+   * 重试是从头下的，留着旧百分比会让人以为已经下到一半了。
+   */
+  window.__rippleUpdateRetry = function (d) {
+    try {
+      const a = Math.max(1, Number(d && d.attempt) || 1);
+      const m = Math.max(a, Number(d && d.max) || 3);
+      const bar = $('#updateProgressBar');
+      if (bar) bar.style.width = '0';
+      const tx = $('#updateProgressTx');
+      if (tx) tx.textContent = TT('下载中断，正在重试（{a}/{m}）', { a, m });
+      Log.add('UPDATE', 'download retry ' + a + '/' + m + ' reason=' + ((d && d.reason) || ''));
+      /*
+       * 按钮文案也要回到「下载中…」—— 上一次失败如果已经把文案改成
+       * 「重试」之类，这里不还原的话，用户会以为要自己再点一次。
+       */
+      const go = $('#updateGo');
+      if (go) { go.disabled = true; go.textContent = TT('下载中…'); }
     } catch (e) {}
   };
 
@@ -11630,6 +12276,22 @@
   /* ================= 杂项 ================= */
   /* ================= 记忆上次播放（歌曲 + 进度 + 队列） ================= */
 
+  /**
+   * 队列里每一步要留的字段。
+   *
+   * 为什么是这几个：恢复队列只需要「显示得出来」和「能重新解析音源」，
+   *   ① id / source / neId —— 三者决定怎么找回音源与判断在线与否；
+   *   ② title / artist / album / duration / cover —— 迷你播放器与列表要显示；
+   *   ③ format / vip —— 音质角标与 VIP 标记。
+   * 不存 src（直链有签名、几小时就过期，存了反而不该直接用）
+   * 也不存 lyric（几千行，是 lastQueueTracks 里最重的字段）。
+   */
+  const QUEUE_SNAP_KEYS = [
+    'id', 'source', 'neId', 'title', 'artist', 'album',
+    'duration', 'cover', 'format', 'vip',
+  ];
+
+
   /** 节流保存进度，避免每秒写 localStorage */
   let _progressAt = 0;
   /*
@@ -11661,24 +12323,84 @@
     }
     _progressAt = now;
     const pos = Math.max(0, Player.time() || 0);
-    const q = (Player.queue && Player.queue.length ? Player.queue : [t])
-      .slice(0, 200).map((x) => x.id);
+    const full = (Player.queue && Player.queue.length ? Player.queue : [t]).slice(0, 200);
+    const q = full.map((x) => x.id);
+    /*
+     * 1.5.2：除了 id 列表，再存一份**曲目快照**（queueSnap 见下方定义）。
+     *
+     * 只存 id 的话，在线曲目重启后要靠 findTrack() 找回来，而在线曲目
+     * 只有「真的播过」才进 onlineCache（上限 60）——「播一首就退出」时，
+     * 一个 30 首的在线歌单重启后只剩 1 首。这就是用户报的那个 bug。
+     */
+    const snap = queueSnap(full);
     S().lastTrackId = t.id;
     S().lastPosition = pos;
     S().lastQueue = q;
+    S().lastQueueTracks = snap;
     S().queueIndex = Player.index;
     Store.saveProgress({
-      lastTrackId: t.id, lastPosition: pos, lastQueue: q, queueIndex: Player.index,
+      lastTrackId: t.id, lastPosition: pos, lastQueue: q,
+      lastQueueTracks: snap, queueIndex: Player.index,
     });
   }
 
-  /** 把 id 列表还原成曲目对象（本地曲目、在线缓存、搜索结果都能找回来） */
-  function tracksFromIds(ids) {
+  /** 把真实队列压成可持久化的快照 */
+  function queueSnap(list) {
+    const out = [];
+    for (const t of (list || [])) {
+      if (!t || !t.id) continue;
+      const rec = {};
+      for (const k of QUEUE_SNAP_KEYS) {
+        if (t[k] !== undefined && t[k] !== null) rec[k] = t[k];
+      }
+      /*
+       * source 必须明确写出来：老版本存档里的曲目没有这个字段，
+       * 恢复时判不出「这是在线曲目、需要重新解析」，
+       * 会被当成没有地址的本地曲目而静默跳过。
+       */
+      if (rec.source !== 'online' && rec.source !== 'local') {
+        rec.source = /^ne_/.test(t.id) ? 'online' : 'local';
+      }
+      out.push(rec);
+    }
+    return out;
+  }
+
+  /**
+   * 把 id 列表还原成曲目对象（本地曲目、在线缓存、搜索结果都能找回来）。
+   *
+   * 1.5.2：优先用存档里的**曲目快照**，找不到才退回 findTrack()。
+   *
+   * 为什么顺序反过来不行：findTrack() 依赖 onlineCache，而在线曲目
+   * 只有播过才进缓存（上限 60）。一个 30 首的在线歌单只听了一首，
+   * 重启后 onlineCache 里就只有那一首 —— 另外 29 首的 id 全部还原失败，
+   * 队列塌成 1 首。这正是用户报的「歌单消失只剩一首」。
+   *
+   * @param {string[]} ids      顺序的权威来源（保持用户看到的队列顺序）
+   * @param {object[]} [snaps]  与 ids 对应的曲目快照（可选）
+   */
+  function tracksFromIds(ids, snaps) {
     if (!ids || !ids.length) return [];
+    /*
+     * 快照按 id 建索引：快照数组理论上是与 ids 一一对应同序的，
+     * 但存档可能来自旧版本 / 被裁剪过，按下标硬配会错位 ——
+     * 按 id 对齐才是不会错的做法。
+     */
+    const byId = new Map();
+    for (const r of (snaps || [])) {
+      if (r && typeof r.id === 'string' && !byId.has(r.id)) byId.set(r.id, r);
+    }
     const out = [];
     for (const id of ids) {
-      const t = findTrack(id);
-      if (t) out.push(t);
+      const snap = byId.get(id);
+      /*
+       * 实时找到的对象优先（它可能带着已解析的 src、歌词等），
+       * 快照只作为「找不到时的兜底」。反过来会让每次重启都丢掉
+       * 本进程已经拿到的信息，白多一轮解析。
+       */
+      const live = findTrack(id);
+      if (live) out.push(live);
+      else if (snap) out.push(Object.assign({}, snap));
     }
     return out;
   }
@@ -11700,10 +12422,17 @@
     const savedQueue = Array.isArray(S().lastQueue) ? S().lastQueue : [];
     let t = id ? findTrack(id) : null;
 
-    // 队列优先用上次保存的（顺序和内容都对），找不到就退回本地曲库
-    let list = tracksFromIds(savedQueue);
+    /*
+     * 队列优先用上次保存的（顺序和内容都对），找不到就退回本地曲库。
+     *
+     * 1.5.2：把曲目快照一起传进去。原来只传 ids，而在线曲目只有播过
+     * 才进 onlineCache —— 一个 30 首的在线歌单只听了一首，重启后
+     * 29 首全都 findTrack 不到，队列塌成 1 首（用户报的 bug）。
+     */
+    const savedSnaps = Array.isArray(S().lastQueueTracks) ? S().lastQueueTracks : [];
+    let list = tracksFromIds(savedQueue, savedSnaps);
     if (!list.length) {
-      // 队列丢失（例如在线曲目不在缓存里）：至少把当前这首放进去
+      // 队列丢失（例如在线曲目不在缓存里、且老存档没有快照）：至少把当前这首放进去
       list = t ? [t] : Store.all();
     } else if (t && !list.some((x) => x.id === t.id)) {
       list = list.concat([t]);
@@ -11733,8 +12462,42 @@
       return;
     }
 
-    if (!t.src && (t.source === 'online' || /^ne_/.test(t.id))) {
-      // 在线曲目重启后没有直链：先尝试解析，成功就恢复到上次位置
+    /*
+     * ===== 1.5.2 第五轮：判据从「有没有 src」改成「src 够不够新」 =====
+     *
+     * 原来这里只判 `!t.src` —— 只要**有**地址就直接拿去播。
+     * 而 playOnline()（用户主动点歌那条路）用的是 srcFresh()：
+     * 超过 URL_TTL（15 分钟）就丢掉重新解析。两条路径判据不一致，
+     * 于是**只有冷启动恢复这一条**会把过期直链当真地址喂给 <audio>。
+     *
+     * 真机日志（用户报第 1 条「播放时偶现失声」）：
+     *
+     *   19:21:19.139  PLAY: load() ... autoplay=false        ← 恢复路径
+     *   19:21:19.598  PLAY: media error code=4 (Format error)
+     *   19:21:20.339  PLAY: sourcefail ... hasSrc=true age=46671s
+     *
+     * age 46671 秒 ≈ 13 小时，而进程才启动 2 秒 —— 这个 srcAt 只可能来自
+     * 上一轮会话的存档。网易云直链 15~20 分钟就失效，13 小时前的必然 code=4。
+     * 用户感受到的就是「刚打开软件点播放，没声音，过一会儿又能放了」。
+     *
+     * 注意判据要和 playOnline 完全一致（都用 srcFresh），不要在这里
+     * 另写一份「小于多少秒算新鲜」—— 两处各写一份迟早漂移。
+     */
+    const needResolveOnline = (t.source === 'online' || /^ne_/.test(t.id)) && !srcFresh(t);
+    if (needResolveOnline) {
+      /*
+       * 过期/缺失的直链先清干净再解析。
+       * 不清的话，万一下面几档音质全部解析失败，t.src 还留着那个过期地址，
+       * 后面「if (!t.src) 只恢复界面」那条分支就走不到 —— 界面会带着
+       * 一个假地址进入可播放状态，用户一点就 code=4。
+       */
+      if (t.src) {
+        Log.add('RESTORE', 'src expired (age='
+          + Math.round((Date.now() - (t.srcAt || 0)) / 1000) + 's), re-resolve: ' + t.title);
+        t.src = '';
+        t.srcAt = 0;
+      }
+      // 在线曲目重启后没有可用直链：先尝试解析，成功就恢复到上次位置
       Log.add('RESTORE', 'resolve online ' + t.title + ' neId=' + t.neId + ' pos=' + savedPos);
       /*
        * 从设定音质往下退，但最多退 2 档。

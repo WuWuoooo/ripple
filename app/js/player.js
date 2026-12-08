@@ -77,7 +77,16 @@
         el.addEventListener('ended', () => { if (el !== this.el) return; this._onEnded(); });
         el.addEventListener('play', () => {
           if (el !== this.el) return;
-          this.playing = true; this._emit('state', true); this._loop();
+          this.playing = true;
+          /*
+           * 1.5.2：元素开始播放的这一刻必须确认 ctx 没被挂起。
+           * 这是「从后台/卡顿中恢复」最自然的落点 ——
+           * 元素能推这个事件，说明媒体已经恢复，缺的只可能是音频图。
+           */
+          this.resumeCtx();
+          this._recoverStuckFade();
+          this._emit('state', true);
+          this._loop();
         });
         el.addEventListener('pause', () => {
           if (el !== this.el) return;
@@ -132,6 +141,16 @@
       this._corsHosts = new Map();
       this._onlineGraphTried = new Set();
       this._onlineGraphOK = false;
+      /*
+       * 1.5.2 第五轮：AbortError 只重试一次的标记。
+       *
+       * 必须显式初始化成 false 而不是靠 undefined 的假值 ——
+       * 这个标记决定「重试过一次就认输」，如果哪天有人把它改成真值判断
+       * （if (this._abortRetried !== false)）就会因为 undefined 恒为真而
+       * 直接放弃重试。显式声明让它的初始语义无歧义。
+       * 换歌时在 load() 里重置：上一首的重试额度不该带进下一首。
+       */
+      this._abortRetried = false;
       this.elA.volume = 0.85;
       this.elB.volume = 0.85;
       this.elC.volume = 0.85;
@@ -166,8 +185,68 @@
        * 保证「首次播放」和「重启恢复」走同一个元素。
        */
       if (track && (track.remoteUrl || track.crossOrigin === false)) return this.elC;
-      if (track && track.source === 'online') return this.elA;
+      if (track && track.source === 'online') {
+        /*
+         * ===== 1.5.2 第六轮：elA 一旦被音频图接管，未知 CORS 的主机必须绕开它 =====
+         *
+         * 这是「Take a Walk 又没声」的最终修法。先把约束摆清楚：
+         *
+         * `createMediaElementSource(elA)` 是**元素级的永久接管** —— 接管之后
+         * elA 的输出只走 ctx.destination，而 WebAudio 对「跨域且无 CORS」的
+         * 媒体会判定污染并**静音**（不报错，元素照常解码推进）。
+         * 也就是说接管之后，elA **只能**播带 CORS 的资源。
+         *
+         * 于是对一台「还没确认返回 ACAO」的 CDN 主机，elA 上两条路都是坏的：
+         *
+         *   · 摘掉 crossOrigin → 按无 CORS 加载 → 输出被污染 → **静音**
+         *     （正是用户看到的「进度条在走、歌词在滚、就是没声音」）；
+         *   · 强行带上 crossOrigin → 该主机若不返 ACAO，媒体**加载直接失败**
+         *     （el.error → sourcefail → 跳歌），比静音更糟。
+         *
+         * 本轮实测（Range 请求抽样 m* 主机）确认「不是所有主机都返回 ACAO」：
+         *   m801 ACAO=* / m10 ACAO=* / m701 ACAO=*
+         *   **m804 无 ACAO**
+         * 所以「一律强制带 CORS」这条看似干脆的修法会让 m804 上的歌全部播不出来。
+         *
+         * 那唯一正确的出路就是：**别用那个已经被接管的元素**。
+         * elC 天生不设 crossOrigin、也从不接入音频图，它是唯一能安全播放
+         * 「CORS 状态未知」音源的元素。
+         *
+         * 代价说清楚：走 elC 的歌**用不了均衡器/归一化**（它不在音频图里）。
+         * 但这个取舍是明确划算的 —— 用户要的是先有声音；
+         * 而面板那边 eqUsable()/normalizeUsable() 会如实说「这一首不生效」，
+         * 不会谎报。有声音 + 诚实提示 > 没声音 + 假的「已生效」。
+         *
+         * 判据用 srcNodeA（元素是否已被接管）而不是 `_wantGraph()`：
+         * 前者是已经发生的事实，后者是用户设置。真正造成问题的前提是
+         * 「接管已经发生」，与此刻设置开关无关（用户可能中途关掉均衡器，
+         * 但 elA 的接管无法撤销）。
+         */
+        if (this.srcNodeA && !this._hostCorsConfirmed(track.src)) return this.elC;
+        return this.elA;
+      }
       return this.elB;
+    },
+
+    /**
+     * 这个地址所在的 CDN 主机，是否已经**确认**返回 Access-Control-Allow-Origin。
+     *
+     * 只读 _corsHosts 这个探测缓存，**不做**任何新探测（_pickEl 在同步路径上，
+     * 不能等异步结果）。缓存里存的全是确定结论：true = 有 ACAO，
+     * false = 明确没有，undefined = 还没探过。
+     *
+     * 所以「未确认」包含两种：从没探过、以及探过且明确没有 ——
+     * 对已经被接管的 elA 来说，这两种都播不了，处理方式相同。
+     */
+    _hostCorsConfirmed(src) {
+      try {
+        if (!src) return false;
+        if (!this._corsHosts) return false;
+        const host = new URL(src, location.href).host;
+        return this._corsHosts.get(host) === true;
+      } catch (e) {
+        return false;
+      }
     },
 
     /**
@@ -254,16 +333,41 @@
     _probeCors(src) {
       return new Promise((resolve) => {
         let host = '';
-        try { host = new URL(src, location.href).host; } catch (e) { return resolve(false); }
+        try { host = new URL(src, location.href).host; } catch (e) { return resolve({ ok: false, definite: true }); }
         const cached = this._corsHosts.get(host);
-        if (cached !== undefined) return resolve(cached);
+        /* 缓存里存的都是**确定结论**，所以命中时 definite 恒为 true */
+        if (cached !== undefined) return resolve({ ok: cached, definite: true });
         /*
          * 只允许 http/https：探测的是音频 CDN，不该被 blob:/data: 之类走到这里。
          * 超时给 6 秒 —— 探测本身不能拖慢起播，拿不到就当「不可接」。
+         *
+         * ===== 1.5.2：超时 / 断网**不能**写进 host 缓存 =====
+         *
+         * 用户报「音量归一化有时会一直显示正在确认…」，查到的一半根因在这里。
+         *
+         * 原来 `done()` 不区分「真的探到了回应」和「根本没探成」：
+         * 超时 abort、DNS 失败、临时断网、fetch 抛错 —— 一律 done(false)，
+         * 而 done() 会把这个 false **永久写进 _corsHosts**。
+         * 于是只要探测那一刻网抖了一下，这台 CDN 主机在整个进程生命周期里
+         * 都会被判成「没有 CORS」，之后每首歌 tryOnlineGraph 立即返回 false
+         * 并把这个曲目 id 记进 _onlineGraphTried —— 用户看到的就是
+         * 那句永远不会变的「正在确认…」，而且**切歌也不恢复**。
+         *
+         * 现在把结论分两类：
+         *   · 拿到了 HTTP 响应（不管有没有 ACAO）→ 这是**确定结论**，写缓存；
+         *   · 超时 / abort / 网络异常 → **临时失败**，不写缓存、不记 tried，
+         *     下一首歌或下一次开关会重新探测。
+         * 重探的代价是一次 Range 请求，而写错缓存的代价是这个功能整场失效 ——
+         * 两者不对等。
          */
-        const done = (ok) => {
-          this._corsHosts.set(host, ok);
-          resolve(ok);
+        const done = (ok, definite) => {
+          if (definite) this._corsHosts.set(host, ok);
+          /*
+           * 返回值带上 definite：调用方需要区分「确定不能接」和「这次没探成」。
+           * 前者该把曲目记进 _onlineGraphTried（别再白试），
+           * 后者**不能**记 —— 记了就永远不会重试，正是「一直正在确认」的来源。
+           */
+          resolve({ ok, definite: !!definite });
         };
         let ac = null;
         let timer = 0;
@@ -285,11 +389,17 @@
             const acao = r.headers.get('access-control-allow-origin');
             /* 读掉一点点 body 让连接能正常回收，不 await 也不影响结论 */
             try { r.body && r.body.cancel && r.body.cancel(); } catch (e) {}
-            done(!!acao);
-          }).catch(() => { if (timer) clearTimeout(timer); done(false); });
+            /* 拿到真实响应 = 确定结论（有头就是能接，没头就是不能接） */
+            done(!!acao, true);
+          }).catch((e) => {
+            if (timer) clearTimeout(timer);
+            /* abort / 网络错误 = 临时失败，不写缓存（见上面那段说明） */
+            if (g.Log) g.Log.add('EQ', 'CORS 探测未完成（临时失败，不缓存）: ' + host);
+            done(false, false);
+          });
         } catch (e) {
           if (timer) clearTimeout(timer);
-          done(false);
+          done(false, false);
         }
       });
     },
@@ -311,7 +421,41 @@
       const t = track || this.track;
       if (!t || t.source !== 'online' || !t.src) return false;
       if (this.el !== this.elA) return false;         // 当前不是在线元素
-      if (this.srcNodeA) return true;                 // 已经接好了
+      if (this.srcNodeA) {
+        /*
+         * ===== 1.5.2 第五轮：这条早退必须**同步状态**，不能只 return true =====
+         *
+         * srcNodeA 是「elA 这个元素已经接进音频图」的标记，它是**元素级**的
+         * 事实：elA 只有一条，接一次就永远接着（同一元素无法二次
+         * createMediaElementSource，也不会自己断开）。所以切歌之后它依然有效 ——
+         * 这正是这行早退存在的原因（不必每首歌都重探重接）。
+         *
+         * 但 _onlineGraphOK 是**曲目级**的标记，load() 每次换歌都会把它清成
+         * false（那条重置本身是对的，见 load 里的说明）。于是这里
+         * `return true` 却不写回 _onlineGraphOK，就出现了一个非常隐蔽的分裂：
+         *
+         *   · 音频图**实际上已经接好**，均衡器/归一化真的在起作用；
+         *   · 而 eqUsable() / normalizeUsable() 读的是 _onlineGraphOK，
+         *     它停在 false → 面板宣称「这首歌的音频源还不支持读取，
+         *     均衡器暂时对它不生效」。
+         *
+         * 用户这一轮报的第 3 条就是这个：
+         *   「均衡器有时会显示『这首歌的音频源还不支持读取…』，
+         *    但实际上自定义点开全部拉到最高是有效果的 并且很明显」。
+         *
+         * 「有时」的规律也完全对得上：**第一首歌**走的是完整建图路径
+         * （末尾会把 _onlineGraphOK 写成 true，所以显示正常），
+         * 从**第二首**起全部命中这条早退 → 每一首都谎报不支持。
+         *
+         * 修法就是补上这一次状态同步 + 通知界面重画（否则那一行文案
+         * 还是上一首渲染时留下的旧值）。
+         */
+        if (!this._onlineGraphOK) {
+          this._onlineGraphOK = true;
+          this._afterGraphChange();
+        }
+        return true;
+      }
       if (this._graphBroken) return false;            // 本进程建图失败过，别再试
       if (this._onlineGraphBusy) return false;        // 正在升级，别重入
       if (this._onlineGraphTried.has(t.id)) return !!this._onlineGraphOK;
@@ -320,11 +464,25 @@
 
       this._onlineGraphBusy = true;
       try {
-        const ok = await this._probeCors(t.src);
-        if (!ok) {
-          if (g.Log) g.Log.add('EQ', '在线音源无 CORS，保持直连: ' + t.title);
+        const probe = await this._probeCors(t.src);
+        if (!probe.ok) {
+          /*
+           * 日志文案保持英文常量前缀：这些只进「软件日志」，不是界面文案，
+           * 不该占用 i18n 词典（i18n 测试把 app/js 里所有中文字面量都当成
+           * 待翻译界面文案，混进去一条就会以「没有英文译文」变红）。
+           */
+          if (g.Log) {
+            g.Log.add('EQ', (probe.definite ? 'online CORS absent, keep direct: '
+              : 'CORS probe inconclusive, will retry: ') + t.title);
+          }
           this._onlineGraphOK = false;
-          this._onlineGraphTried.add(t.id);
+          /*
+           * 只有**确定**不能接时才记进 tried。
+           * 临时失败（超时 / 断网）记进去的后果是这首歌在本进程内
+           * 永远不会再探一次 —— 而重探只是一次 Range 请求，代价远小于失效。
+           */
+          if (probe.definite) this._onlineGraphTried.add(t.id);
+          this._afterGraphChange();
           return false;
         }
         /* 探测期间可能已经切歌 / 换了元素：结论只对当时那首歌有效 */
@@ -340,6 +498,7 @@
         if (!upgraded) {
           this._onlineGraphOK = false;
           this._onlineGraphTried.add(t.id);
+          this._afterGraphChange();
           return false;
         }
         if (this.el !== this.elA || !this.track || this.track.id !== t.id) return false;
@@ -353,6 +512,12 @@
           }
           if (g.Log) g.Log.add('EQ', '在线音源已接入音频图: ' + t.title);
         }
+        /*
+         * 1.5.2：结论定下来之后通知界面。
+         * 这一步是「一直显示正在确认…」的另一半根因 ——
+         * 即使探测跑完了，也没人去重画那一行文案。
+         */
+        this._afterGraphChange();
         return !!built;
       } finally {
         this._onlineGraphBusy = false;
@@ -399,8 +564,28 @@
       if (!el) return false;
       if (el.crossOrigin === 'anonymous') return true;   // 已经是带 CORS 加载的
 
+      /*
+       * ===== 1.5.2：`wasPlaying` 不能只看 el.paused =====
+       *
+       * 用户报「有些歌播不出声，切后台并且系统较卡顿的时候」。
+       * 日志里抓到了这一条真实的坏序列（20:49:30）：
+       *
+       *   30.762  play() 发起（异步，还没真正开播）
+       *   30.779  state playing
+       *   31.021  eq: 已按 CORS 重载，位置 **0.0s**   ← 位置被重载掉了
+       *
+       * 原因是探测和起播是并行的：load() 里 `if (autoplay) this.play()` 之后
+       * 立刻发起 tryOnlineGraph → 最终走到这里。而系统卡顿时这两件事的
+       * 时序会乱，`el.paused` 可能仍是 true（play() 的 Promise 还没落地），
+       * 于是 `wasPlaying=false` → `el.load()` 把刚开始的播放**打断**，
+       * 而后面「恢复播放」的分支被跳过 —— 元素停在那里，永远不出声。
+       *
+       * 判据改成「元素在播 **或** Player 认为应该在播」：
+       * Player.playing 是应用层的意图，比元素的瞬时 paused 更可靠 ——
+       * 卡顿时 paused 会短暂为 true，但用户要听歌的意图没有变。
+       */
       const pos = (() => { try { return el.currentTime || 0; } catch (e) { return 0; } })();
-      const wasPlaying = !el.paused;
+      const wasPlaying = !el.paused || !!this.playing;
 
       try {
         el.crossOrigin = 'anonymous';
@@ -417,10 +602,24 @@
       try {
         if (pos > 0.2) el.currentTime = pos;
       } catch (e) {}
-      if (wasPlaying) {
-        try { await el.play(); } catch (e) {}
+      /*
+       * 这里必须无条件尝试恢复播放，不能只在 wasPlaying 时做。
+       *
+       * 卡顿场景下 wasPlaying 的取值本来就可能错（见上），而漏掉恢复的后果是
+       * 「元素停在暂停态」—— 用户看到进度条不动、没有声音，
+       * 再点一次播放才恢复。多调一次 play() 的代价是零（已在播时它是 no-op）。
+       *
+       * 但有个例外：用户在这一小段时间里主动暂停了的话不能硬播回去 ——
+       * 所以看「应用层意图」this.playing，而不是看之前算出的 wasPlaying。
+       */
+      const wantPlay = !!this.playing || wasPlaying;
+      if (wantPlay) {
+        try { await el.play(); } catch (e) {
+          try { if (g.Log) g.Log.add('EQ', '重载后恢复播放被拒: ' + (e && e.message)); } catch (e2) {}
+        }
       }
-      if (g.Log) g.Log.add('EQ', '在线音源已按 CORS 重载，位置 ' + pos.toFixed(1) + 's: ' + t.title);
+      if (g.Log) g.Log.add('EQ', '在线音源已按 CORS 重载，位置 ' + pos.toFixed(1)
+        + 's, wantPlay=' + wantPlay + ': ' + t.title);
       return true;
     },
 
@@ -583,6 +782,39 @@
      *
      * 这个「第一首慢一拍」的取舍是刻意的：宁可均衡器晚一首歌生效，
      * 也不能因为猜错 CORS 让用户一首歌都放不出来。
+     *
+     * ===== 1.5.2 第六轮：只要 elA 已被音频图接管，就必须无条件带 CORS =====
+     *
+     * 这是本轮「Take a Walk 又没声」的根因，也是上两轮没说到的那一半。
+     * 真机日志（22:28 那次）把链条完整露出来了：
+     *
+     *   22:28:43.805  EQ: 在线音源已接入音频图: 妒恨 Beat   ← exhigh 那台 CDN
+     *   22:28:58.708  ONLINE: url ok level=standard br=128012 trial=true
+     *   22:28:58.711  PLAY: load() Take a Walk autoplay=true source=online
+     *   （之后 Take a Walk 全程没有任何 EQ 日志）
+     *
+     * `Take a Walk` 是 standard 试听版，和 `妒恨 Beat` 的 exhigh **不在同一台
+     * CDN 主机**上。于是这里发生的事是：
+     *
+     *   ① 新 host 不在 _corsHosts 缓存里 → want = false；
+     *   ② 代码把 elA 的 crossOrigin 属性**摘掉**；
+     *   ③ 但 elA 早就被 createMediaElementSource 接管了（srcNodeA 非空）——
+     *      **元素级的接管不会因为换 src 而解除**；
+     *   ④ 新地址按「无 CORS」加载，可输出还走在 WebAudio 图里 →
+     *      浏览器判定媒体被污染 → 输出静音；
+     *   ⑤ 元素本身照常解码推进 → 进度条在走、歌词在滚、就是没声音。
+     *
+     * 也就是说：**一旦接管发生，crossOrigin 就不再是「要不要」的选择题，
+     * 而是「必须有」的硬约束**。接管是元素级的永久事实，摘掉 crossOrigin
+     * 只能让下一份媒体变得不能接进那条已经接好的链。
+     *
+     * 「偶现」也解释了：下一首若落在已知 CORS 的 host 上就正常出声，
+     * 落在陌生 host 上就哑 —— 取决于歌落在哪台 CDN，用户看起来就是随机。
+     *
+     * 注意这里**不能**在 want=false 时去「拆图」重来：同一元素无法二次
+     * createMediaElementSource，拆图只能新建元素搬状态，代价与风险都高得多
+     * （见 _ensureGraph 的长注释）。既然接管已经发生，正确做法就只有一个：
+     * 保住 CORS，让新媒体能继续喂进那条链。
      */
     _applyOnlineCrossOrigin(track, resolved) {
       const el = this.elA;
@@ -590,10 +822,18 @@
       let want = false;
       try {
         if (track && track.source === 'online' && !track.remoteUrl && track.crossOrigin !== false) {
+          /*
+           * 硬约束优先：元素已被接进音频图 → 必须带 CORS。
+           *
+           * 判据用 srcNodeA（元素是否已被接管）而不是 _onlineGraphOK
+           * （当前这首接上了没）—— 前者是元素级事实，后者每首歌都会重置，
+           * 用它做判据会在「刚换歌、还没重新建图」的空档里又摘掉 crossOrigin。
+           */
+          if (this.srcNodeA) { want = true; }
           const s = g.Store.state.settings;
           const eqOn = s && s.eq && s.eq !== 'off';
           const normOn = s && s.normalize;
-          if ((eqOn || normOn) && this._corsHosts) {
+          if (!want && (eqOn || normOn) && this._corsHosts) {
             const host = new URL(resolved, location.href).host;
             want = this._corsHosts.get(host) === true;
           }
@@ -664,7 +904,42 @@
     setVolume(v) {
       const t = Math.max(0, Math.min(1, v));
       this._targetVol = t;
+      /*
+       * 先自愈一次：如果上一次淡入的定时器被系统冻死了（见 _fadeTo 的长注释），
+       * _fading 会永久停在 true，这里不救的话，用户调音量是**没有效果**的。
+       * 这是「有些歌播不出声」最强的一条根因，也是唯一能靠用户操作自愈的一条。
+       */
+      this._recoverStuckFade();
       if (this.el && !this._fading) this.el.volume = t;
+    },
+
+    /**
+     * 淡入淡出的「冻死自愈」。
+     *
+     * 判据：淡入应当在 _fadeDur 内走完。超过两倍还没结束，只可能是
+     * 推进它的 setInterval 被冻住了（WebView 后台 pauseTimers、系统卡顿、
+     * 或页面被冻结），而不是「刚好还没走完」。
+     *
+     * 处理：直接停掉定时器、把元素音量落到用户设定的目标值、清 _fading。
+     * 宁可跳过一次淡入（听感上只是音量瞬间到位），也不能永久没声音。
+     *
+     * @returns {boolean} 是否执行了自愈
+     */
+    _recoverStuckFade() {
+      if (!this._fading) return false;
+      const dur = this._fadeDur || 0;
+      if (!dur) return false;
+      const elapsed = performance.now() - (this._fadeStartAt || 0);
+      if (elapsed <= dur * 2 + 200) return false;
+      clearInterval(this._fadeTimer);
+      this._fading = false;
+      const want = this._targetVol == null ? 0.85 : this._targetVol;
+      try { if (this.el) this.el.volume = want; } catch (e) {}
+      try {
+        if (g.Log) g.Log.add('PLAY', 'stuck fade recovered after '
+          + Math.round(elapsed) + 'ms, volume=' + want);
+      } catch (e) {}
+      return true;
     },
 
     /**
@@ -682,6 +957,84 @@
       this._normalize = !!on;
       if (!this._normalize) this._rms = 0;
       this._applyGain();
+      /*
+       * ===== 1.5.2：开着归一化切到这首歌时，必须真的去建图 =====
+       *
+       * 用户报的现象：「音量归一化有时会一直显示『正在确认这首歌的音频源
+       * 能否读取…』」。
+       *
+       * 根因就是这里**少了一行**。同一类操作的另外两个入口
+       * （setEQ / setEQBands）都调了 _ensureGraphForCurrent()，
+       * 唯独 setNormalize 没有 —— 于是：
+       *
+       *   · 用户在**没有触发过 load()** 的时刻拨开归一化（设置页、
+       *     播放器面板都算），当前这首在线歌永远不会去探测/建图；
+       *   · _onlineGraphOK 一直停在 load() 里被重置的 false，
+       *     而 normalizeUsable() 对在线源读的正是这个值；
+       *   · 界面于是永远停在「正在确认…」，因为那个文案对应的
+       *     就是「开了归一化，但这一首还没确认能接」。
+       *
+       * 也就是说它不是「探测很慢」，是**根本没开始探测**。
+       *
+       * 注意 _ensureGraphForCurrent 对在线源是异步的（tryOnlineGraph），
+       * 建图成功后界面不会自动刷新 —— 那个刷新由 _afterGraphChange 负责。
+       */
+      this._ensureGraphForCurrent();
+    },
+
+    /**
+     * 音效链路有变化时通知界面重新评估「这一行到底生不生效」。
+     *
+     * 为什么需要它：tryOnlineGraph() 是异步的（要等一次真实请求的响应头，
+     * 最坏 6 秒 + 8 秒重载窗口），而界面文案是同步渲染的。
+     * 建图完成那一刻没有人去重画，用户就看着一句过时的「正在确认…」不动 ——
+     * 即使底下已经接好了。
+     *
+     * 用事件而不是让 player.js 直接调 app.js 的函数：player.js 不该知道
+     * 设置页长什么样，而且同一个结论要刷三个地方
+     * （设置页那一行、播放器面板那一行、均衡器面板）。
+     */
+    _afterGraphChange() {
+      this._emit('graph', { ok: !!this._onlineGraphOK });
+    },
+
+    /**
+     * ===== 1.5.2：AudioContext 被系统挂起后必须能救回来 =====
+     *
+     * 用户报「有些歌播不出声，切后台并且系统较卡顿的时候」。
+     *
+     * 根因：在线歌曲一旦接进音频图（开了均衡器或归一化），**声音的唯一出路**
+     * 就是 `ctx.destination` —— 元素自己的输出已被 createMediaElementSource 接管。
+     * 而 Android WebView 在切后台、系统内存吃紧或卡顿时会把 AudioContext
+     * 置为 `suspended`（这属于系统的省电/资源回收行为，不是错误）。
+     * ctx 一挂起，整条链就静音了，但媒体元素本身仍在正常推进进度 ——
+     * 于是表现为「进度条在走、歌词在滚、就是没有声音」。
+     *
+     * 原来只有四处会在「特定动作」时 resume：
+     *   · play() 开头；
+     *   · setEQ / setEQBands（用户动均衡器时）；
+     *   · tryOnlineGraph 建图成功后。
+     * 全都不覆盖「什么都没做、只是回到前台继续听」这个场景 ——
+     * 那正是用户描述的场景。
+     *
+     * 现在收成一个方法，在「回前台」「每次 play」「state 变 playing」都调一次。
+     * resume() 返回 Promise，这里不 await：调用方都在同步路径上，
+     * 而 resume 成功与否不影响任何后续判断（失败下次还会再试）。
+     */
+    resumeCtx() {
+      const c = this.ctx;
+      if (!c) return false;
+      try {
+        if (c.state === 'suspended') {
+          const p = c.resume();
+          if (p && p.catch) p.catch(() => {});
+          try { if (g.Log) g.Log.add('EQ', 'AudioContext suspended -> resume'); } catch (e) {}
+          return true;
+        }
+      } catch (e) {
+        try { if (g.Log) g.Log.err('EQ', e, 'AudioContext resume 失败'); } catch (e2) {}
+      }
+      return false;
     },
     /**
      * 归一化对当前音源是否真的有效。
@@ -885,8 +1238,23 @@
        * 不清的后果：切到新的一首（可能来自另一个 CDN 主机、或根本没有 CORS）
        * 时，eqUsable() 会照着上一首的结论回答「可以」，面板于是谎报已生效，
        * 而用户实际听不到任何变化。这正是「UI 说真话」要求避免的那类错误。
+       *
+       * ===== 1.5.2 第五轮：清完之后必须**通知界面重画** =====
+       *
+       * 这里只清标记、不发事件的话，设置页那一行文案会停在上一首渲染时的
+       * 样子（「已生效」），而实际这一首还没接图 —— 反过来也是一种谎报。
+       * 更要紧的是：清掉之后 tryOnlineGraph() 的「srcNodeA 早退」分支
+       * 会把 _onlineGraphOK 补回 true（见那里的说明），那一步是靠
+       * _afterGraphChange 把界面刷回来的；前提是这次清完先把状态发出去。
+       *
+       * 只在值真的变化时发：load 是热路径，每首歌都无条件发一次事件
+       * 会让三处文案各重画一遍，而其中绝大多数时候状态本来就没变
+       * （本地歌之间切来切去，_onlineGraphOK 一直是 false）。
        */
-      this._onlineGraphOK = false;
+      if (this._onlineGraphOK) {
+        this._onlineGraphOK = false;
+        this._afterGraphChange();
+      }
       if (!track.src) {
         // 没有地址就不要塞给 <audio>，否则会立刻触发 error
         if (g.Log) g.Log.add('PLAY', 'load() no src, skip element: ' + track.title);
@@ -926,6 +1294,45 @@
         el.src = track.src;
       }
       el.playbackRate = g.Store.state.settings.speed || 1;
+      /*
+       * ===== 1.5.2 第五轮：muted 必须每首歌显式清掉 =====
+       *
+       * 用户报：「有时候已经播放很久了，切下一首歌，下一首无法出声，
+       * 再下一首也无法出声，再下一首就可以出声了，偶现。」
+       * 界面上是「进度条在走、歌词也在滚，就是没声音」。
+       *
+       * 这个形态本身就排除了音源问题：音源坏了不会让进度条正常推进。
+       * 哑在输出链上。而输出链上只有一个开关是**元素级、且被我们复用**的：
+       * el.muted。
+       *
+       * 机理：
+       *   ① muted 是 <audio> 元素的属性，属于元素本身，**不是**曲目的；
+       *   ② 在线歌全部走同一个 elA（_pickEl 的路由），切歌只是换 el.src；
+       *   ③ 设置 src **不会**重置 muted（本轮用 jsdom 实测确认：
+       *      el.muted=true → 改 src → el.muted 仍然是 true）；
+       *   ④ 唯一会把 muted 置 true 的是 _playMuted()（自动播放策略兜底），
+       *      它靠 `await el.play()` **之后**那行 el.muted=false 复原。
+       *      可 el.play() 是异步的：只要这中间发生了什么让它 reject 或让
+       *      这段被打断（切歌、el.load() 重载、系统卡顿），
+       *      那行复位就可能没执行到 → muted 永久停在 true；
+       *   ⑤ 之后每首歌都复用这个 elA → **一路哑下去**，而且
+       *      进度条、歌词、时长全都正常，看起来完全不像是坏了。
+       *
+       * 「再下一首就可以出声」也对得上：_playMuted 的下一次成功调用
+       * 会把它复位。哑两首、第三首好，正是这个状态的进出。
+       *
+       * 原来的 load() 只重置了 volume（下一行），**从没碰过 muted** ——
+       * 因为写这段的人默认「muted 是临时状态，用完就复原了」。
+       * 但异步世界里没有「用完」。每个新曲目开始时都必须显式回到
+       * 「不静音」这个已知状态，不能依赖上一个曲目留下的世界。
+       */
+      try { el.muted = false; } catch (e) {}
+      /*
+       * 上一首的 AbortError 重试额度不能带进这一首 ——
+       * 它只用来防「同一首歌无限重试」，跨曲目累积会让第三首歌
+       * 一被打断就直接认输。
+       */
+      this._abortRetried = false;
       el.volume = this._targetVol == null ? 0.85 : this._targetVol;
       /*
        * 只有能安全接图（blob / 同源，或已探测确认 CORS 的在线源）才接 WebAudio；
@@ -969,7 +1376,22 @@
       if (g.Log) g.Log.add('PLAY', 'play() track=' + this.track.title
         + ' src=' + String(this.track.src || '').slice(-32)
         + ' fade=' + g.Store.state.settings.fade);
-      if (this.ctx && this.ctx.state === 'suspended') { try { await this.ctx.resume(); } catch (e) {} }
+      /*
+       * 1.5.2：起播前必须把可能被系统挂起的 AudioContext 救回来。
+       * 在线歌接进图之后，声音只走 ctx.destination —— ctx 一 suspended
+       * 就是「进度在走但没声」，而且元素本身不会有任何错误。
+       * 这里 await 是刻意的：resume 成功之后再 play，避免先出声再被挂起。
+       */
+      if (this.ctx && this.ctx.state === 'suspended') {
+        try { await this.ctx.resume(); } catch (e) {
+          try { if (g.Log) g.Log.err('EQ', e, 'play() 前 resume ctx 失败'); } catch (e2) {}
+        }
+      }
+      /*
+       * 1.5.2：淡入定时器可能在上一次后台期间被冻死（_fading 永久为 true）。
+       * 不救的话，起播会走淡入流程却永远写不进音量 —— 同样是「没声音」。
+       */
+      this._recoverStuckFade();
       const s = g.Store.state.settings;
       const targetVol = this._targetVol == null ? 0.85 : this._targetVol;
       try {
@@ -982,6 +1404,85 @@
         this._emit('state', true);
       } catch (e) {
         this._fadeTo(targetVol, 0);
+        /*
+         * ===== 1.5.2 第五轮：AbortError 不是「音源坏了」=====
+         *
+         * 原来这里只有两个分类：NotAllowedError（自动播放被拒）和
+         * 「其他一切 = 音源坏了，放弃」。但「其他一切」里藏了一整类
+         * **和音源无关**的正当中断，最关键的就是 AbortError。
+         *
+         * AbortError 的产生条件：play() 的 promise 还没落地时，元素被
+         * el.load() 重载、或被 el.src 改掉、或被 pause 打断。
+         * 我们的代码里有一条路径**必然**制造它：
+         *
+         *   load() 里 `if (autoplay) this.play()` 发起播放，
+         *   紧接着 `tryOnlineGraph(track)` 立刻探测 CORS；
+         *   探测通过 → _upgradeElAForGraph() → `el.load()` 重载带 CORS 重载。
+         *
+         * 也就是说：开了均衡器/归一化时，每首在线歌的「起播」和「为接图而
+         * 重载」是赛跑。系统卡顿时 play() 的 promise 还没落地，
+         * 重载就先到了 → play() 以 AbortError reject →
+         * 被这里判成「音源坏了」→ emit(sourcefail) → app 侧当成音源失效处理。
+         *
+         * 而实际上音源是好的。用户看到的就是「进度条在走、歌词在滚、
+         * 就是没声音」—— 因为媒体确实在播，只是这次判定把它当成失败，
+         * 后续状态就乱了（playing 被写成 false、sourcefail 触发跳歌逻辑）。
+         *
+         * 修法：把「被打断」和「音源真的坏」分开。
+         * AbortError 只是说「这次播放尝试作废了」，不是结论。此时不能
+         * 宣布失败、也不能直接跳到下一首，而要交给调用方重新评估当前状态：
+         * 如果元素其实已经在本曲目上正常推进（currentTime 在走、readyState 够），
+         * 那就当它没被打断，把状态纠正回 playing。
+         */
+        const aborted = e && (e.name === 'AbortError'
+          || /abort/i.test(e.name || '') || /interrupted by/i.test(e.message || ''));
+        if (aborted) {
+          /*
+           * 先看元素此刻的真实状态，而不是相信这次 reject。
+           * 判断「是不是其实已经在正常播放」的三条硬指标：
+           *   · paused === false（元素没有停在暂停态）
+           *   · readyState >= 3（HAVE_FUTURE_DATA，已有足够数据往后播）
+           *   · currentTime 确实在推进（> 0，说明媒体真的解码过至少一帧）
+           *
+           * 为什么不能只靠 paused：部分内核在 load() 重载后 paused 会短暂
+           * 为 false 而 currentTime 还是 0，那种「假活」不能当成播放成立。
+           * 加 currentTime 这一条是为了区分「真的在播」和「刚被重载、还没开始」。
+           */
+          const el = this.el;
+          const ct = (() => { try { return el ? el.currentTime || 0 : 0; } catch (e2) { return 0; } })();
+          const alive = !!(el && !el.paused && el.readyState >= 3 && ct > 0);
+          if (alive) {
+            if (g.Log) g.Log.add('PLAY', 'play() aborted but element is alive, keep playing');
+            this.playing = true;
+            this._pendingPlay = false;
+            this._emit('state', true);
+            return;
+          }
+          /*
+           * 元素确实没在动：这不是音源坏，是「被打断了」。
+           * 记一条日志、把音量恢复正常，然后重试一次播放。
+           * 不 emit sourcefail —— 那会让 app 侧把它当失效曲目跳过，
+           * 而用户明明还能听。
+           */
+          if (g.Log) g.Log.add('PLAY', 'play() aborted (element not playing), retry once');
+          try { el.muted = false; } catch (e2) {}
+          if (this._abortRetried) {
+            /* 已经重试过还是被打断：这才值得当成失败，避免死循环 */
+            this._abortRetried = false;
+            if (g.Log) g.Log.add('PLAY', 'abort retry failed, give up: ' + this.track.title);
+            this.playing = false;
+            this._pendingPlay = false;
+            this._emit('state', false);
+            this._emit('sourcefail', this.track);
+            return;
+          }
+          this._abortRetried = true;
+          setTimeout(() => {
+            this._abortRetried = false;
+            this.play();
+          }, 120);
+          return;
+        }
         const notAllowed = e && (e.name === 'NotAllowedError' || /not allowed/i.test(e.message || ''));
         if (!notAllowed) {
           // 音源本身坏了（404/格式不支持），重试没有意义
@@ -1019,17 +1520,45 @@
       const el = this.el;
       if (!el) return false;
       const want = this._targetVol == null ? 0.85 : this._targetVol;
+      /*
+       * ===== 1.5.2 第五轮：静音兜底必须走 finally =====
+       *
+       * 这个函数是 muted 唯一的开启点，也是「有没有声音」的最后一环。
+       * 原来写成 try { muted=true; await play(); muted=false; } catch { muted=false; }
+       * —— 看起来两条路都复位了，其实漏了一种：
+       *
+       *   await el.play() 期间如果元素被 el.load() 重载、或切到了别的歌，
+       *   play() 的 promise 会以 AbortError reject，但那之后**仍可能**
+       *   有别的异步路径把 el 指向同一元素并开始播 —— 而复位语句
+       *   在 catch 里只执行一次、执行完就结束了。
+       *
+       * 更要紧的是这条链上还有个不对称：成功路径里 muted=false 之后
+       * 立刻调 _fadeTo 开始淡入；如果此时 el 已经被换成另一个元素
+       * （用户切歌），_fadeTo 锁的是新元素、muted 留在旧元素上 ——
+       * 旧元素下次被复用时就是哑的。
+       *
+       * finally 保证「无论成功、失败、还是异常穿透，退出这个函数时
+       * 元素的 muted 一定已经是 false」。这是纯收益的一行：
+       * 静音只是起播那一瞬间的手段，不该有任何路径让它留到函数外。
+       */
       try {
         el.muted = true;
         el.volume = 0;
         await el.play();
-        el.muted = false;
         // 交给淡入，避免一下子爆音
         this._fadeTo(want, g.Store.state.settings.fade || 0.2);
         return true;
       } catch (e) {
-        try { el.muted = false; } catch (err) {}
         return false;
+      } finally {
+        /*
+         * ⚠️ 顺序要求：先解除静音，再返回。
+         * 这里不判断 el 是否还是 this.el —— muted 是**元素**的属性，
+         * 我们静音的就是这个 el，无论它现在是不是「当前」都得复原，
+         * 否则它下次被复用（在线歌永远复用 elA）时就是哑的。
+         * 这正是「切两首没声、第三首又好」的成因。
+         */
+        try { el.muted = false; } catch (e2) {}
       }
     },
 
@@ -1102,6 +1631,32 @@
       clearInterval(this._fadeTimer);
       if (!secs) { el.volume = target; this._fading = false; done && done(); return; }
       this._fading = true;
+      /*
+       * ===== 1.5.2：淡入淡出必须能在「定时器被冻住」之后自愈 =====
+       *
+       * 用户报「有些歌播不出声，切后台并且系统较卡顿的时候」。
+       * 查到最致命的一条就在这里，而且它是**永久性**的：
+       *
+       *   ① 淡入靠 setInterval(tick, 30) 推进；
+       *   ② Android WebView 在后台/卡顿时会 pauseTimers()，把定时器整体冻住；
+       *   ③ tick 不再运行 → k 永远到不了 1 → clearInterval 永远不执行
+       *      → this._fading 永远停在 true；
+       *   ④ 而 setVolume() 里写的是 `if (this.el && !this._fading) el.volume = t`
+       *      —— _fading 为真时**完全不写元素音量**；
+       *   ⑤ 于是元素音量永久定格在淡入的中间值（起播那一刻往往是 0 或很小），
+       *      之后不管怎么调音量、换几首歌，都听不到声音。
+       *
+       * 关键是它**不会自愈**：换歌只清 _fadeTimer 和 _fading（load 的 switching
+       * 分支）—— 而同一元素内切歌不走那条分支，所以一路哑下去。
+       *
+       * 兜底分两层：
+       *   · 起播时记下「这次的淡入开始时刻」；超过 dur 两倍还没走完，
+       *     就认为是定时器被冻住了，直接把音量落到目标值并清 _fading；
+       *   · _fadeTo 每次被调用都先做一次这个「超时自愈」检查，
+       *     所以用户下一次调音量/换歌就会立刻恢复正常声音。
+       */
+      this._fadeStartAt = performance.now();
+      this._fadeDur = secs * 1000;
       const from = el.volume;
       const t0 = performance.now();
       const dur = secs * 1000;

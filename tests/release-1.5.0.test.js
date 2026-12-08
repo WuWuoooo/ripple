@@ -66,7 +66,17 @@ test('1.5.0 均衡器：探测判据读的是响应头，不是「网易云就�
   const src = read('app', 'js', 'player.js');
   const i = src.indexOf('_probeCors(src) {');
   assert.ok(i > 0, '找不到 _probeCors');
-  const body = src.slice(i, i + 2200);
+  /*
+   * 不能按固定长度切（原来是 i+2200）。
+   * 1.5.2 给 _probeCors 补了一段「超时不能写进 host 缓存」的说明，
+   * 函数体变长，固定窗口就切不到读 ACAO 那几行 —— 测试会以
+   * 「必须读真实的 ACAO 响应头」的名义红，而代码明明是对的。
+   * 按函数真正的结尾切（4 空格缩进的 `},` 才是函数边界，
+   * 内层回调的 `});` 缩进更深，不会误判）。
+   */
+  const end = src.indexOf('\n    },', i);
+  assert.ok(end > i, '找不到 _probeCors 的结尾');
+  const body = src.slice(i, end);
   assert.match(body, /access-control-allow-origin/,
     '必须读真实的 ACAO 响应头 —— 硬编码「这个域名可以」在上游改了之后会静音整首歌');
   assert.match(body, /Range/, '探测要用 Range: bytes=0-1，避免把整个音频拉下来');
@@ -80,8 +90,13 @@ test('1.5.0 均衡器：探测判据读的是响应头，不是「网易云就�
    */
   assert.match(body, /const\s+acao\s*=\s*r\.headers\.get\('access-control-allow-origin'\)/,
     'ACAO 头要读进一个变量');
-  assert.match(body, /done\(\s*!!?\s*acao\s*\)/,
-    'done 的参数必须来自 ACAO 头（写成 done(true) 就等于关掉探测）');
+  /*
+   * 1.5.2 起 done 多了一个 definite 参数（见 player.js 里「超时不能写进 host 缓存」
+   * 那段说明），所以判据从 `done(!!acao)` 放宽到「第二个参数之前必须是 !!acao」。
+   * 不变式没变：**结论必须由那个头的值决定**，不能是常量 true。
+   */
+  assert.match(body, /done\(\s*!!?\s*acao\s*[,)]/,
+    'done 的结论必须来自 ACAO 头（写成 done(true) 就等于关掉探测）');
   /*
    * 反向断言：不能出现「按 host 结尾匹配 m*.music.126.net 就直接放行」这种写法。
    * 这是最容易被后来者当成"优化"加回来的东西。
@@ -745,40 +760,392 @@ test('1.5.0 预览：再次展开时复用已有结构，不重建（配合收�
     '复用旧结构时必须 accUpdate 刷新一次，否则显示的是收起前的旧值');
 });
 
-test('1.5.0 预览：动画速度改成一个方块循环，且调速只改播放速率、不重播', () => {
+test('1.5.2 预览：动画速度是「有重力的弹珠」，且调速只改播放速率、不重播', () => {
   const js = read('app', 'js', 'app.js');
   const comp = read('app', 'css', 'components.css');
   /*
-   * 用户要求：「动画速度改成一个方块弹入再弹出，调整动画速度时实时更新速度」。
-   * 第一版是「点脉冲两下 + 一个重播按钮」：要看速度变化必须点重播，
-   * 而重播 = 掐断正在播的、从头再来，看不到「连续调速」的效果。
+   * 这块被用户连退两次，把结论钉死免得再翻：
+   *
+   *   1.5.0 第一版：方块横向驶入 → 停稳 → 横向驶出（只能表达"多长"）
+   *   1.5.2 第一版：小球弹跳（手摆 6 个关键帧 + 每段配 cubic-bezier，
+   *                 首帧 x=−96、末帧 x=+96）
+   *   用户：「动画不自然 需要是抛物线形式的 并且需要连贯性」
+   *
+   * 那两句话是同一个根因：**在手工摆关键帧**。
+   *   · 手摆的不是抛物线，是几段 S 曲线首尾相接，接缝处速度突变；
+   *   · 首帧在左、末帧在右，循环时球瞬移那一下就是"不连贯"。
+   *
+   * 现在按物理公式采样，判据也跟着改成对着数学断言，而不是对着魔法数字。
+   * 判据分三层：
+   *   A. 源码层（本测试）：关键帧由公式生成、无 easing、闭环、撞墙反弹；
+   *   B. 数值层（下面两条）：真的把生成函数摘出来执行，逐帧核抛物线；
+   *   C. 交互层（本测试）：调速走 updatePlaybackRate（不重播、进度不跳）。
    */
   const hAt = js.indexOf("if (k === 'animSpeed') {");
   const hBody = js.slice(hAt, hAt + 900);
   assert.match(hBody, /acc-anim-track/, '动画速度预览要有轨道容器');
-  assert.match(hBody, /acc-anim-box/, '动画速度预览要有一个方块');
+  assert.match(hBody, /acc-anim-ball/, '动画速度预览要有一个小球');
+  assert.doesNotMatch(hBody, /acc-anim-box/, '方块已经被小球取代，不该再出现');
   assert.doesNotMatch(hBody, /accAnimPlay|acc-anim-btn/, '不该再有「重播动效」按钮');
+  assert.doesNotMatch(hBody, /acc-hint/,
+    '动画速度预览不能再带说明文字（1.5.2 用户要求删掉）');
 
-  /* 循环播放 + 用 updatePlaybackRate 原地变速 */
-  assert.match(js, /function accBoxPlay\(/, '缺少方块动画的启动函数');
-  assert.match(js, /iterations\s*:\s*Infinity/, '方块动画要无限循环');
+  /* ---- C. 循环播放 + 用 updatePlaybackRate 原地变速 ---- */
+  assert.match(js, /function accBoxPlay\(/, '缺少小球动画的启动函数');
+  assert.match(js, /iterations\s*:\s*Infinity/, '小球动画要无限循环');
   const rAt = js.indexOf('function accBoxRate(');
   assert.ok(rAt > 0, '缺少调速函数 accBoxRate');
   const rBody = js.slice(rAt, rAt + 400);
   assert.match(rBody, /updatePlaybackRate/,
     '调速要用 updatePlaybackRate —— 改 duration 会让进度百分比原地跳');
-  /*
-   * accUpdate 的 animSpeed 分支必须调用 accBoxRate（实时生效），
-   * 而不是重建节点或只改文字。
-   */
   const uAt = js.indexOf('function accUpdate(');
   const uBody = js.slice(uAt, js.indexOf("if (k === 'compactList')", uAt));
   assert.match(uBody, /accBoxRate\(slot\._accAnim/, '拖动滑块时要给正在播的动画换速率');
 
-  /* CSS 侧：方块与轨道 */
-  assert.match(comp, /\.acc-anim-track\s*\{[^}]*overflow\s*:\s*hidden/, '轨道要裁剪，方块才能「驶入驶出」');
-  assert.match(comp, /\.acc-anim-box\s*\{/, '缺少方块样式');
+  /* ---- A. 源码层：关键帧由公式生成 ---- */
+  assert.match(js, /function accBallKeyframes\(/,
+    '关键帧必须由函数按公式生成 —— 手摆字面量不可能摆出抛物线');
+  assert.match(js, /function accBallP\(/,
+    '缺少竖直进度函数 accBallP（抛物线本体）');
+  assert.match(js, /function accBallX\(/,
+    '缺少水平位置函数 accBallX（撞墙反弹的三角波）');
+  /*
+   * 抛物线的判据：进度 = u²。平方才是抛物线，线性是匀速下落。
+   * 这比「有几个关键帧」有意义得多 —— 关键帧数量不能证明它是抛物线。
+   */
+  const pAt = js.indexOf('function accBallP(');
+  const pBody = js.slice(pAt, js.indexOf('\n  }', pAt));
+  assert.match(pBody, /u\s*\*\s*u/,
+    'accBallP 要返回 u 的平方 —— 平方才是抛物线，线性是匀速下落');
+  assert.match(pBody, /2\s*\*\s*ph/,
+    '下落段要用 (2*ph) 归一化 —— 0→0.5 相位映射到 0→1');
+  assert.match(pBody, /2\s*-\s*2\s*\*\s*ph/,
+    '上升段要用 (2-2*ph) —— 与下落段镜像，到顶速度归零');
+
+  /*
+   * 水平必须是**撞墙反弹**（三角波），不能是正弦或"飞出画面再飞回来"。
+   *
+   * 正弦在两端减速（像荡秋千），弹珠撞墙是瞬间反向、速度大小不变；
+   * 而"飞出画面"本质上是每轮让球消失一次 —— 那正是用户说的不连贯。
+   */
+  const xAt = js.indexOf('function accBallX(');
+  assert.ok(xAt > 0, '缺少 accBallX');
+  const xBody = js.slice(xAt, js.indexOf('\n  }', xAt));
+  assert.match(xBody, /4\s*\*\s*u\s*-\s*1/,
+    '三角波前半段应是 4u−1（从左墙匀速走到右墙）');
+  assert.match(xBody, /3\s*-\s*4\s*\*\s*u/,
+    '三角波后半段应是 3−4u（从右墙匀速走回左墙，速度等值反向）');
+  assert.doesNotMatch(xBody, /Math\.sin/,
+    '水平不能用正弦 —— 正弦在两端会减速，那是荡秋千不是弹珠撞墙');
+
+  /*
+   * 闭环：末帧必须与首帧完全同值。
+   * 这是"连贯性"唯一的硬判据 —— 差一点，循环时就能看出跳。
+   */
+  const kfAt = js.indexOf('function accBallKeyframes(');
+  const kfBody = js.slice(kfAt, js.indexOf('const ACC_BALL_KF_CACHE', kfAt));
+  assert.match(kfBody, /ACC_BALL_N\s*-\s*1/,
+    '最后一帧的 t 要取到 1（i / (N-1)）—— 取 i/N 的话末帧到不了 1，闭环就是假的');
+  assert.match(kfBody, /% 1/,
+    '相位要取模 —— 一循环多次弹跳时，t=1 必须落回相位 0');
+  /*
+   * 绝不能给 easing。采样已经贴合抛物线，再叠 cubic-bezier 等于把
+   * 正确的曲线扭一次 —— 前两版越调越怪就是因为这个。
+   */
+  assert.doesNotMatch(kfBody, /easing\s*:/,
+    '关键帧不能带 easing：密采样 + 线性插值才是抛物线，叠缓动会扭成 S 曲线');
+  /*
+   * 横向行程必须按轨道实际宽度算，不能写死。
+   * 写死的后果：窄屏上球飞到轨道外被裁掉（看得到突然消失），
+   * 宽屏上又只在中间一小段晃。
+   */
+  assert.match(kfBody, /trackW/,
+    '水平行程要按轨道实际宽度算，不能写死像素');
+  /*
+   * 宽度从哪来：accBoxPlay 里读轨道的 clientWidth 再传给生成函数。
+   * 判据查调用点，不查生成函数 —— 生成函数只该是纯数学，不该碰 DOM
+   * （碰了就没法在 Node 里单测它，下面那两条数值测试正是这么跑的）。
+   */
+  const playAt = js.indexOf('function accBoxPlay(');
+  const playBody = js.slice(playAt, js.indexOf('function accBoxRate(', playAt));
+  assert.match(playBody, /clientWidth/,
+    '轨道宽度要运行时读 clientWidth（转屏、分屏时宽度会变）');
+  assert.match(playBody, /accBallKfFor|accBallKeyframes/,
+    'accBoxPlay 要把真实轨道宽度传给关键帧生成函数');
+  assert.match(js, /const ACC_BALL_MS = /, '要有小球一轮的基准时长常量');
+  assert.doesNotMatch(js, /ACC_BOX_KF|ACC_BOX_MS/, '旧方块的常量应当已经删掉');
+
+  /*
+   * ===== 单次弹跳不能太快（用户第三轮反馈「1x 的时候也这么快」）=====
+   *
+   * 判据用**单次弹跳时长** = ACC_BALL_MS / ACC_BALL_PER，而不是总时长。
+   * 总时长不能说明任何事 —— 6 次弹跳塞进 1600ms 和 4 次塞进 2400ms，
+   * 总时长差不到一半，但单次一个是 267ms、一个是 600ms，观感天差地别。
+   *
+   * 下限 450ms 的依据：人眨眼约 150~300ms。单次弹跳短于这个量级时，
+   * 球在"一次眨眼"里就落到底又弹回顶，大脑读不出"落下 → 触底 → 弹起"
+   * 三个阶段，只剩一个"抖"的印象。450ms 刚好跨过"一眼能看完整段"的门槛。
+   */
+  const numOf = (name) => {
+    const m = new RegExp('const\\s+' + name + '\\s*=\\s*(-?[\\d.]+)').exec(js);
+    assert.ok(m, '缺少常量 ' + name);
+    return Number(m[1]);
+  };
+  const ballMs = numOf('ACC_BALL_MS');
+  const ballPer = numOf('ACC_BALL_PER');
+  const perBounce = ballMs / ballPer;
+  assert.ok(perBounce >= 450,
+    '单次弹跳只有 ' + perBounce.toFixed(0) + 'ms（总时长 ' + ballMs
+    + ' / 每循环 ' + ballPer + ' 次）—— 太快要慢下来：'
+    + '短于人一眨眼（150~300ms）时，只看得见"抖"，看不出"落-触底-弹起"三个阶段');
+  /*
+   * 上限也要有：单次弹跳拉得太长（比如 >1s）会像慢动作，
+   * 而这个滑块调的是"多快"，太慢就看不出快慢差别了。
+   */
+  assert.ok(perBounce <= 900,
+    '单次弹跳 ' + perBounce.toFixed(0) + 'ms 太慢（>900ms），会像慢动作而不是"有重量"');
+
+  /* ---- CSS 侧 ---- */
+  assert.match(comp, /\.acc-anim-track\s*\{[^}]*overflow\s*:\s*hidden/,
+    '轨道要裁剪，球撞墙时才不会溢出');
+  assert.match(comp, /\.acc-anim-ball\s*\{/, '缺少小球样式');
+  const bAt = comp.indexOf('.acc-anim-ball{');
+  const bBody = comp.slice(bAt, comp.indexOf('}', bAt));
+  assert.match(bBody, /border-radius\s*:\s*50%/, '小球必须是圆的（border-radius:50%）');
+  /*
+   * 挤压拉伸必须贴地：transform-origin 要在底部中心。
+   * 默认 center 会让"触底压扁"变成"悬空压扁"，球看起来浮在半空。
+   */
+  assert.match(bBody, /transform-origin\s*:\s*50%\s+100%/,
+    '压扁要贴地（transform-origin:50% 100%），否则球看着浮在半空');
+
+  /*
+   * ===== 纯色、无反光（用户第三轮要求）=====
+   *
+   * 用户：「小球纯色的就行了 按照歌曲取色（如果不是的话） 不需要反光」。
+   *
+   * 原实现是一条 radial-gradient：左上白色高光 → 过渡到 accent。
+   * 那是"玻璃球"的画法；但这一项要表达的是快慢与重量，
+   * 一颗带高光、带内阴影的球会把注意力吸到材质上。
+   * 而且 22px 的圆里塞渐变 + 内阴影，观感上是"脏"而不是"精致"。
+   */
+  /*
+   * ⚠️ 断言前必须**剥注释**。这段 CSS 的注释里解释过「为什么要去掉
+   * radial-gradient」，那个词在注释里出现过 —— 直接 doesNotMatch 会把
+   * 解释文字当成代码命中，测试永远红。
+   *
+   * 这是同一个坑的第三次（前两次在 release-1.5.2.test.js 里，
+   * 都是「注释里提到了被禁的那个词」），所以这里就地剥，不再靠人记。
+   */
+  const cssCode = (t) => t.replace(/\/\*[\s\S]*?\*\//g, '');
+  const bCode = cssCode(bBody);
+  assert.doesNotMatch(bCode, /radial-gradient/,
+    '小球不能再用 radial-gradient —— 用户要纯色，渐变会画出反光');
+  assert.doesNotMatch(bCode, /inset\s+0/,
+    '小球不能有 inset 阴影 —— 那正是"反光/内阴影"的来源');
+  assert.match(bCode, /background\s*:\s*var\(--accent\)/,
+    '小球要用 --accent 纯色上色 —— --accent 就是当前歌曲封面算出来的主色，'
+    + '这样球会天然跟着歌曲变色，不需要另写取色逻辑');
+  /*
+   * 反向：不能拿 --accent2 做双色。两颗色相不同的颜色挤在 22px 里，
+   * 小屏上只会读成"脏"。这条是给"顺手加回渐变"的人拦一道。
+   */
+  assert.doesNotMatch(bCode, /var\(--accent2/,
+    '小球不要拼 --accent2 双色 —— 22px 里两种色相读不出渐变，只读得出脏');
+  assert.doesNotMatch(comp, /\.acc-anim-box\b/, '旧的方块样式应当已经删掉');
   assert.doesNotMatch(comp, /@keyframes accPulse/, '旧的脉冲动画可以删掉了');
+});
+
+/*
+ * ===== B. 数值层：把生成函数真的跑一遍 =====
+ *
+ * 上面那条是源码断言，只能防"有人改回手摆"。它证明不了**算出来的
+ * 关键帧真的是抛物线** —— 公式写错一行（比如少个平方）源码断言照样绿。
+ *
+ * 所以这里把 accBallP / accBallQ / accBallKeyframes 从 app.js 里**原样摘出来**
+ * 执行（不复制一份改写到测试里，那样测的就是测试自己写的代码）。
+ */
+function extractFn(src, name) {
+  const m = new RegExp('function\\s+' + name + '\\s*\\(').exec(src);
+  if (!m) return null;
+  let i = src.indexOf('{', m.index + m[0].length - 1);
+  if (i < 0) return null;
+  let depth = 0;
+  let inS = null;
+  let inLine = false;
+  let inBlock = false;
+  for (let k = i; k < src.length; k++) {
+    const c = src[k];
+    const n = src[k + 1];
+    if (inLine) { if (c === '\n') inLine = false; continue; }
+    if (inBlock) { if (c === '*' && n === '/') { inBlock = false; k++; } continue; }
+    if (inS) { if (c === '\\') { k++; continue; } if (c === inS) inS = null; continue; }
+    if (c === '/' && n === '/') { inLine = true; k++; continue; }
+    if (c === '/' && n === '*') { inBlock = true; k++; continue; }
+    if (c === '"' || c === "'" || c === '`') { inS = c; continue; }
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (depth === 0) return src.slice(m.index, k + 1); }
+  }
+  return null;
+}
+
+function ballKeyframes(js, trackW) {
+  const num = (name) => {
+    const m = new RegExp('const\\s+' + name + '\\s*=\\s*(-?[\\d.]+)').exec(js);
+    assert.ok(m, '缺少常量 ' + name);
+    return Number(m[1]);
+  };
+  const code = 'const ACC_BALL_MS=' + num('ACC_BALL_MS') + ';'
+    + 'const ACC_BALL_TRAVEL=' + num('ACC_BALL_TRAVEL') + ';'
+    + 'const ACC_BALL_PER=' + num('ACC_BALL_PER') + ';'
+    + 'const ACC_BALL_N=' + num('ACC_BALL_N') + ';'
+    + 'const ACC_BALL_SIZE=' + num('ACC_BALL_SIZE') + ';'
+    + 'const ACC_BALL_TOP=-ACC_BALL_TRAVEL;'
+    + 'const ACC_BALL_BOT=ACC_BALL_TRAVEL;'
+    + extractFn(js, 'accBallP')
+    + extractFn(js, 'accBallQ')
+    + extractFn(js, 'accBallX')
+    + extractFn(js, 'accBallKeyframes')
+    + 'return { kf: accBallKeyframes(' + trackW + '),'
+    + '  n: ACC_BALL_N, travel: ACC_BALL_TRAVEL, per: ACC_BALL_PER,'
+    + '  size: ACC_BALL_SIZE, ms: ACC_BALL_MS };';
+  return new Function(code)();
+}
+
+test('1.5.2 小球关键帧：逐帧核对，竖直位移必须落在理论抛物线上', () => {
+  const js = read('app', 'js', 'app.js');
+  const TRACK_W = 434;           // 真机（411 宽）实测的轨道宽度
+  const { kf, travel, per, size } = ballKeyframes(js, TRACK_W);
+
+  const parse = (t) => {
+    const m = /translate\((-?[\d.]+)px,(-?[\d.]+)px\) scale\(([\d.]+),([\d.]+)\)/.exec(t);
+    assert.ok(m, '关键帧 transform 要写成 translate(x,y) scale(sx,sy)，实际：' + t);
+    return { x: Number(m[1]), y: Number(m[2]), sx: Number(m[3]), sy: Number(m[4]) };
+  };
+  const P = kf.map((f) => parse(f.transform));
+
+  /*
+   * 闭环：首帧与末帧必须完全同值（位置 + 缩放）。
+   * 这是"连贯性"唯一的硬判据 —— 差一点，循环时就能看出跳。
+   */
+  assert.equal(P[0].y, P[P.length - 1].y,
+    '首末帧竖直位移必须相同，否则循环接缝处球会跳：'
+    + '首 ' + P[0].y + ' / 末 ' + P[P.length - 1].y);
+  assert.equal(P[0].x, P[P.length - 1].x,
+    '首末帧横向位移必须相同（一个循环正好走完一个来回），实际首 '
+    + P[0].x + ' / 末 ' + P[P.length - 1].x);
+
+  /* offset 必须铺满 0..1 且单调 —— 少一个点，Web Animations 会按缺省补间 */
+  assert.equal(kf[0].offset, 0, '首帧 offset 必须是 0');
+  assert.equal(kf[kf.length - 1].offset, 1, '末帧 offset 必须是 1');
+  for (let i = 1; i < kf.length; i++) {
+    assert.ok(kf[i].offset > kf[i - 1].offset,
+      '第 ' + i + ' 帧 offset 没有递增（' + kf[i - 1].offset + ' → ' + kf[i].offset + '）');
+  }
+
+  /* 逐帧核抛物线：y 必须等于 −travel + 2·travel·u²，容差 0.05px */
+  let maxErr = 0;
+  for (let i = 0; i < kf.length; i++) {
+    const t = i / (kf.length - 1);
+    const ph = (t * per) % 1;
+    const u = ph <= 0.5 ? 2 * ph : 2 - 2 * ph;
+    const want = -travel + 2 * travel * u * u;
+    maxErr = Math.max(maxErr, Math.abs(P[i].y - want));
+  }
+  assert.ok(maxErr < 0.05,
+    '竖直位移偏离理论抛物线最大 ' + maxErr.toFixed(3) + 'px —— 那就不是抛物线了');
+
+  /* 两端必须停在顶点 / 触底：行程恰好铺满 ±travel，不越界也不缩水 */
+  const yMin = Math.min.apply(null, P.map((p) => p.y));
+  const yMax = Math.max.apply(null, P.map((p) => p.y));
+  assert.ok(Math.abs(yMin + travel) < 0.02, '最高点应恰好在 −travel，实际 ' + yMin);
+  assert.ok(Math.abs(yMax - travel) < 0.02, '最低点应恰好在 +travel，实际 ' + yMax);
+
+  /*
+   * 水平：必须撞墙反弹，且**水平越界检查** —— 球心能到的最远点加上
+   * 半个球身，必须仍在轨道内。越界会被 overflow:hidden 裁掉半个球。
+   */
+  const hx = TRACK_W / 2 - size / 2 - 2;
+  const xs = P.map((p) => p.x);
+  assert.ok(Math.max.apply(null, xs) <= hx + 0.01,
+    '球向右最远 ' + Math.max.apply(null, xs) + 'px，但轨道只允许 ' + hx
+    + 'px —— 超出部分会被裁掉，看起来像球突然消失');
+  assert.ok(Math.min.apply(null, xs) >= -hx - 0.01,
+    '球向左最远 ' + Math.min.apply(null, xs) + 'px，超出轨道允许的 ' + (-hx) + 'px');
+
+  /* 撞墙反弹：水平方向必须真的折返（只在中间晃 = 没走到墙边） */
+  let bounces = 0;
+  for (let i = 1; i < P.length - 1; i++) {
+    const a = P[i].x - P[i - 1].x;
+    const b = P[i + 1].x - P[i].x;
+    if (a * b < 0) bounces++;
+  }
+  assert.ok(bounces >= 1,
+    '水平方向没有折返 —— 球没走到墙边就回头了，撞墙反弹没实现');
+
+  /*
+   * 曲线贴合度：97 段线性插值 vs 连续抛物线，段内偏差必须远小于 1px。
+   * 这条是"看不见折线"的量化依据 —— 也是为什么不给 easing 的理由。
+   */
+  let worst = 0;
+  for (let i = 0; i < kf.length - 1; i++) {
+    const t0 = i / (kf.length - 1);
+    const t1 = (i + 1) / (kf.length - 1);
+    for (let j = 1; j < 8; j++) {
+      const t = t0 + (t1 - t0) * (j / 8);
+      const ph = (t * per) % 1;
+      const u = ph <= 0.5 ? 2 * ph : 2 - 2 * ph;
+      const real = -travel + 2 * travel * u * u;
+      const lin = P[i].y + (P[i + 1].y - P[i].y) * (j / 8);
+      worst = Math.max(worst, Math.abs(real - lin));
+    }
+  }
+  assert.ok(worst < 0.5,
+    '段内线性插值偏离连续抛物线最多 ' + worst.toFixed(3) + 'px，'
+    + '超过半像素就会看出折线 —— 应该加密采样而不是加缓动');
+
+  /* 一个循环必须真的弹 per 下（触底 per 次） */
+  let hits = 0;
+  for (let i = 1; i < P.length - 1; i++) {
+    if (P[i].y > P[i - 1].y && P[i].y >= P[i + 1].y) hits++;
+  }
+  assert.equal(hits, per, '一个循环应触底 ' + per + ' 次（ACC_BALL_PER），实际 ' + hits + ' 次');
+
+  /* 挤压拉伸：必须真的变化（恒定 scale 等于没做） */
+  const syMin = Math.min.apply(null, P.map((p) => p.sy));
+  const syMax = Math.max.apply(null, P.map((p) => p.sy));
+  assert.ok(syMax - syMin > 0.15,
+    '纵向缩放变化只有 ' + (syMax - syMin).toFixed(3) + '，看不出"有重量"');
+});
+
+test('1.5.2 小球关键帧：元测试 —— 把平方改成线性，抛物线判据必须变红', () => {
+  const js = read('app', 'js', 'app.js');
+  /*
+   * 元测试：证明上面那条真的会红。
+   *
+   * 变异点：把 accBallP 的 u*u 改成 u（线性 = 匀速下落）。
+   * 这是最像"改一个字符"的那种破坏 —— 关键帧数量不变、闭环不变、
+   * 触底次数不变，只有几何形状从抛物线变成三角形。
+   */
+  const mutated = js.replace(
+    /function accBallP\(ph\) \{\n    const u = ph <= 0\.5 \? \(2 \* ph\) : \(2 - 2 \* ph\);\n    return u \* u;\n  \}/,
+    'function accBallP(ph) {\n    const u = ph <= 0.5 ? (2 * ph) : (2 - 2 * ph);\n    return u;\n  }');
+  assert.notEqual(mutated, js, '变异没生效 —— 找不到 accBallP 的原始写法，元测试失去意义');
+
+  const TRACK_W = 434;
+  const { kf, travel, per } = ballKeyframes(mutated, TRACK_W);
+  let maxErr = 0;
+  for (let i = 0; i < kf.length; i++) {
+    const t = i / (kf.length - 1);
+    const ph = (t * per) % 1;
+    const u = ph <= 0.5 ? 2 * ph : 2 - 2 * ph;
+    const want = -travel + 2 * travel * u * u;
+    const y = Number(/translate\(-?[\d.]+px,(-?[\d.]+)px\)/.exec(kf[i].transform)[1]);
+    maxErr = Math.max(maxErr, Math.abs(y - want));
+  }
+  assert.ok(maxErr >= 0.5,
+    '把平方换成线性之后，偏离抛物线的量仍只有 ' + maxErr.toFixed(3) + 'px —— '
+    + '说明上面那条判据抓不住这种变异，它是一条假绿的防线');
 });
 
 test('1.5.0 预览：玻璃强度必须是「彩色光晕垫在玻璃按钮底下」', () => {
@@ -905,9 +1272,16 @@ test('1.5.0 预览：横向留白读卡片变量，不能用负边距把自己�
   const demoBody = comp.slice(demoAt, comp.indexOf('}', demoAt));
   assert.doesNotMatch(demoBody, /var\(--set-pad-l/,
     '.acc-demo 不该再重复承担横向留白（已经挂在 slot 上了）');
-  /* 玻璃项是唯一允许用负边距的：它抵的是 slot 那层真实存在的留白 */
-  const gAt = comp.indexOf('.acc-glass{');
-  assert.ok(gAt > 0);
+  /*
+   * 玻璃项是唯一允许用负边距的：它抵的是 slot 那层真实存在的留白。
+   *
+   * ⚠️ 不能用 indexOf('.acc-glass{') —— 1.5.2 加了一条
+   * `.acc-slot>.acc-glass{min-height:...}`（为了压过 .acc-slot>div 的权重），
+   * 它会先被命中，取到的是那条的声明块、里面没有 margin。
+   * 按行首精确找独立的 `.acc-glass{` 声明块。
+   */
+  const gAt = comp.search(/\n\.acc-glass\{/);
+  assert.ok(gAt > 0, '找不到独立的 .acc-glass 样式块');
   const gBody = comp.slice(gAt, comp.indexOf('}', gAt));
   assert.match(gBody, /margin:0 calc\(var\(--set-pad-l[^)]*\) \* -1\)/,
     '玻璃项要靠负边距抵掉 slot 的留白才能贴边');

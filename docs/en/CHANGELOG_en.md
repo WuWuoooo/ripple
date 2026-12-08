@@ -8,6 +8,492 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.5.2 — Twenty-sixth Version
+
+- **Settings page (Android only) is folded up**: "Lyrics", "Notifications & background", "NetEase Cloud", "Storage" and "About" collapse into card buttons that look just like settings rows — tap to open the group below, and opening another one closes the previous
+- **Three sliders now show their effect on the spot**: glass intensity — the card can be dragged, and dragging it over the text below shows how much blur you are getting; animation speed — a ball bounces in a box, flat colour taken from the current cover; lyric size — the three lyric lines themselves
+- **Fixed "intermittently no sound"**: mid-playback several tracks in a row could come out silent, then the next one worked again. It turned out to be several different causes stacked (backgrounding or a slowdown, the muted state being left on the player, an expired playback link, and some tracks sitting on servers that cannot feed the audio-effect chain) — all fixed separately, and it now recovers by itself
+- **The equalizer no longer lies**: it used to say "this track's audio source cannot be read yet" while pushing the custom bands up clearly did work; the panel now reflects what is actually happening
+- **The playlist survives a restart**: listening to a single track and quitting used to leave you with only that one track on return; now the whole queue is restored, heart mode included
+- Volume normalisation no longer gets stuck on "checking…"; a stalled update download retries automatically, and after a failure you can tap "Download again"
+- The "Software log" row no longer has its path run into and cover "View", and the full path in the popup wraps properly
+
+---
+
+## 1.5.2 details (technical record)
+
+### ① Glass preview: draggable, bounded, 45° backdrop
+
+**Requirement**: the card can be dragged, the range is inside the expanded accordion, it cannot leave that area, and going out of bounds pulls it back automatically; plus some text placed at a 45° angle in the background.
+
+**Why the backdrop text is not decoration**: this preview shows the `backdrop-filter` blur value. The backdrop used to be a smooth gradient — blurring a smooth gradient by 2 px versus 4 px is visually almost identical, so dragging the slider looked like it did nothing. With a layer of angled small text, "can you still make out the strokes through the glass" becomes a comparable criterion, which is what this parameter actually controls.
+
+**How the boundary works** (there is an easy way to get this wrong): CSS `overflow:hidden` alone gives you "the card is sliced in half", not "the card is pulled back". So the offset is clamped during the drag: allowed half-range = (container size − card size) / 2, recomputed on every pointer-down (reading it while the expand animation is still running gives 0).
+
+**Release does not zero the offset unconditionally**: the user asked for "**out of bounds** pulls it back". Dragging within bounds should stop where you let go. Snapping back to the origin every time means "dragging does nothing", the opposite of the request — there is an explicit reverse assertion for this, and the mutation that makes `onUp` set `dx=dy=0` must go red.
+
+**A fake parameter dating from 1.5.0 got fixed along the way**: `.acc-glass{min-height:112px}` computed to **0 px** and never took effect — `.acc-demo` is also a direct child of `.acc-slot`, and `.acc-slot>div{min-height:0}` (specificity 0,2,0) beats `.acc-glass` (0,1,0) and flattened it. The symptom: the preview was only its natural content height of 76 px, leaving an 18 px vertical drag range — barely draggable. Writing it as `.acc-slot>.acc-glass` overrides that properly; height is 132 px (about 46 px of travel).
+
+**Fourth round (real-device feedback): the dragged glass card does not cover the caption below it.**
+
+> "when dragging the glass card the caption 'drag the slider…' below it is not covered by the glass"
+
+That turned out to be **two independent defects stacked**, and fixing only one is not enough:
+
+**Defect 1: z-index was the wrong way round.**
+The caption had `z-index:2` while the glass card had only `position:relative` with
+z-index auto(0) — so **the text painted above the card**. Dragging the card down over
+it left the text sitting crisply on top of the glass, as if the card had been sliced.
+
+This is not merely a layering slip; it destroyed the point of the preview. The whole
+idea is "look at things through the glass", and that caption is exactly the content
+that **should** end up blurred behind it. Now three explicit layers:
+background 0 → caption 1 → glass card 2.
+
+Why the card must use z-index rather than DOM order: its displacement is a
+`transform`, and transform **does not change paint order**. Only z-index decides who
+is on top; being later in the DOM does nothing.
+
+**Defect 2: the card could not reach the caption at all (the subtler one).**
+After fixing z-index, measurement showed that at the bottom of its travel the card's
+bottom edge was 631.3 while the caption's top edge was 643.3 — 12 px short. No amount
+of glass gets to blur a line it never reaches.
+
+Root cause: the travel range was wrong. It was written as a symmetric half-extent:
+
+```
+my = (container height − card height) / 2
+```
+
+That assumes the card sits dead centre. Horizontally that holds (flex column +
+align-items:center), but vertically it does not: below the card there is a gap of 12
+plus 15 px of caption, and the parent is flex column with
+`justify-content:center` — so "card + gap + caption" is centred **as one group** and
+the card's resting centre sits 13.5 px above the container centre.
+
+The symmetric half-extent therefore under-counted the reachable travel by half. Now
+each of the four directions (up / down / left / right) is computed separately, with
+the rule that the card's edges may not leave the container's edges. Travel went
+46 → 56.5 px, and the card now covers the caption.
+
+Verified by simulating a real pointer drag to the limit: card bottom edge 687.8,
+caption top edge 643.3 (44.5 px of overlap), and `elementFromPoint` at the caption's
+centre resolves to `.acc-glass-card` — the glass really is on top.
+
+A related fix: `limits()` must subtract the current offset to recover the resting
+position. Without that the range drifts as you drag, which feels like "the further I
+push, the less room I get".
+
+### ② Animation speed: three attempts, landing on "a marble with gravity"
+
+This one was sent back twice, and both times the root cause was the same.
+
+**First attempt (the 1.5.2 initial build): box → ball.**
+Following the reference image it became "ball springs in from the top-left → hits the bottom → bounces back up → falls again", written as six hand-placed keyframes each with its own `cubic-bezier`.
+
+**The user's feedback: "the animation is unnatural, it needs to be parabolic, and it needs continuity."**
+Those two sentences are two faces of one problem, and both come from **hand-placing keyframes**:
+
+- **It is not a parabola.** Free fall displaces by y = ½g·t², a quadratic. Six hand-placed points with per-segment easing produce several S-curves stitched end to end, with velocity discontinuities at every join — it reads as having no weight, as if something is pushing it.
+- **It is not continuous.** The first frame is `x = −96 px` and the last is `x = +96 px`, and `iterations: Infinity` restarts every 1.4 s — the ball **teleports** back to the left. That is the most visible source of "incoherent".
+
+**Second attempt: bounce in place.** That killed the teleport, but only two bounces and 17.5 px of travel still looked thin.
+
+**Third attempt (final): sample the physics, place no keyframes by hand at all.**
+
+```
+vertical:  p = (2u)² falling, (2−2u)² rising   ← a true parabola, zero speed at both ends
+horizontal: constant-speed straight line, bouncing off the left and right walls (triangle wave)
+```
+
+- Constant horizontal speed plus a quadratic vertical curve means **every flight arc is a real parabola**, and six of them in sequence give the classic "marble bouncing in a box".
+- Wall bouncing solves continuity: the ball never leaves the frame, position is continuous, and velocity only changes direction, never magnitude. One loop covers exactly one round trip and an integer number of bounces, returning to the start position **with the same velocity direction** — mathematically closed, so there is no seam to hide.
+
+**Why no per-segment easing.** 96 linear segments approximate the quadratic with a measured maximum in-segment error of 0.28 px (far below one pixel). The sampling already follows the curve; adding a `cubic-bezier` on top twists a correct parabola a second time, which is exactly why the first two attempts got worse the more they were tuned. A reverse assertion goes red if `easing:` ever appears in the keyframes.
+
+**How it was verified (not by eye).** In a real browser the animation is `pause()`d and sampled at successive `currentTime` values through `getComputedStyle().transform`, then **second differences** are taken:
+
+| Quantity | Measured | Theory | Result |
+|---|---|---|---|
+| Vertical acceleration | 8.100e-3 px/ms² | 8.100e-3 px/ms² | ratio 1.0000 |
+| Worst single-sample deviation | — | — | 0.44% |
+| Displacement across the loop seam (2 ms) | 1.03 px | a normal step is also 1.03 px | no teleport |
+
+One note about a **criterion that was itself wrong**: the first version of the verification script wrote the theoretical acceleration as `32T/bounce²` when the correct value is `16T/bounce²`, so the measurement was judged to be "only half of theory". The ball was not wrong; the criterion was. Recorded here so nobody suspects the implementation next time.
+
+The track also grew from 60 px to 96 px: at 60 px the travel was 19 px, and a ball bouncing in that short a range reads as "shivering in place"; 96 px gives a readable arc.
+
+**Fourth round (after the user saw it on a real device): still too fast, and drop the highlight.**
+
+> "the ball is too fast, even at 1x it is this fast, and a flat solid colour is fine,
+>  take the colour from the song (if it isn't already), no reflection needed"
+
+**Speed**: 1600 ms / 6 bounces = 267 ms each. What is 267 ms — a human blink is
+150–300 ms, so the ball dropped and returned within a single blink. That is not a
+bounce, that is a twitch. (For reference, a real marble on a desk takes roughly
+400–600 ms from launch to impact.)
+
+Now 2400 ms / **4** bounces = **600 ms** each. Both numbers change together; you
+cannot only stretch the total duration: keeping the count and doubling the total
+makes it look like slow motion (each move stretched thin) rather than heavier.
+Fewer bounces is what makes each one feel unhurried.
+
+The criterion is **per-bounce duration** (`ACC_BALL_MS / ACC_BALL_PER`), not the
+total — 6 bounces in 1600 ms and 4 in 2400 ms differ by less than 2× in total, yet
+one is 267 ms and the other 600 ms per bounce. Lower bound 450 ms (past the "can
+take in the whole arc at a glance" threshold), upper bound 900 ms (beyond that it
+looks like slow motion).
+
+**Flat colour + song-derived**: it used to be a `radial-gradient` (white highlight
+top-left fading into accent), the way you would paint a glass or plastic ball. But
+this control is about speed and weight; a ball with a highlight and an inner shadow
+pulls attention to its material. And a gradient plus inner shadow inside a 22 px
+circle reads as "muddy", not "refined".
+
+Now `background: var(--accent)` flat, the `inset` inner shadow removed (that was the
+"reflection"), leaving only a very faint outer drop shadow to separate the ball from
+the backdrop.
+
+**On "take the colour from the song"**: this already exists — `--accent` is the
+dominant colour `applyPaletteFrom()` computes from the current song's cover art
+(falling back to theme purple when "cover-derived accent" is off). The ball uses it
+directly, so no separate colour extraction is needed and the ball can never disagree
+with the UI accent.
+
+`--accent2` is deliberately not blended in: two different hues inside 22 px read as
+muddy rather than as a gradient.
+
+### ③ The two root causes of normalisation sticking on "checking…"
+
+**Symptom**: the user reported volume normalisation sometimes showing "checking whether this track's audio source can be read" forever.
+
+That string means "normalisation is on, but this track has not been confirmed as connectable to the audio graph". Two independent causes:
+
+**Cause 1: toggling it never built the graph.**
+`setEQ()` and `setEQBands()` both call `_ensureGraphForCurrent()`; `setNormalize()` did not. So when normalisation is switched on at a moment that did not go through `load()` (either the settings page or the player panel), the current online track never probes or builds a graph, and `_onlineGraphOK` stays at the `false` written by `load()` — so the UI says "checking" forever. **It is not that probing is slow; probing never started.**
+
+**Cause 2: a transient probe failure became a permanent verdict.**
+`_probeCors()`'s `done()` did not distinguish "a response really arrived" from "the probe never completed": abort on timeout, DNS failure, a brief disconnect — all became `done(false)`, and that `false` was written into `_corsHosts` **permanently** (host-level cache). So a single network blip at probe time marked that CDN host as "no CORS" for the rest of the process, and the track was recorded in `_onlineGraphTried` — **not even changing tracks recovers**.
+
+Now the two cases are separated: an HTTP response (with or without ACAO) is a definite verdict and is cached; a timeout or network error is a transient failure that writes no cache entry and no `tried` record, so it will be re-probed. Re-probing costs one Range request; caching a wrong verdict costs the feature for the whole session — the asymmetry is obvious.
+
+**Cause 3 (related): nothing repainted the UI when the verdict arrived.**
+`tryOnlineGraph()` is asynchronous (a real response header plus up to 8 s of reload window), while the UI text is rendered synchronously. Nothing refreshed after `_onlineGraphOK` was written, so even when the graph was already connected the "checking…" string never changed. A new `_afterGraphChange()` event fires on every verdict branch (no CORS / reload failed / graph built), and `app.js` listens and repaints the settings row, the equaliser panel and the playback-settings panel.
+
+### ④ Update download: automatic retries + a no-progress watchdog
+
+**Symptom**: the user reported that downloading a new version sometimes hangs with no retry.
+
+**Cause 1: there was no retry at all.** The whole `download()` was a single try/catch; any network hiccup, CDN reset or network switch went straight to `onError`. Meanwhile the front end had set the button to `disabled` with the text "Downloading…" — the user's only option was to tap "Check for updates" again, which looks like a hang. It is now split into `download()` (retry shell) and `attemptDownload()` (single attempt), retried with 2 s / 5 s backoff up to 3 times, and the new `onRetry` callback reports each retry to the UI.
+
+**Cause 2: `readTimeout` cannot stop a trickle.** `setReadTimeout(30000)` means "no bytes for more than 30 seconds between two `read()` calls", not "more than 30 seconds in total". A server dribbling one byte every 29 seconds can keep the download alive indefinitely — neither succeeding nor failing. A stall watchdog thread now samples the received byte count every 5 s and, after 45 s with no growth, throws so the retry logic takes over.
+
+**Cause 3 (front end): after a failure the user could not try again.**
+When all three attempts failed, the old code closed the whole dialog and showed a toast — a toast disappears after a few seconds, so trying again meant tapping "Check for updates" and waiting for another GitHub round trip. The dialog now stays open, the button is restored to "Download again", and the failure reason plus retry count are shown.
+
+### ④.5 The queue collapsing after a restart (reported by the user)
+
+**Symptom**: after quitting and reopening, the previously playing playlist had disappeared, leaving a single track.
+
+**Reproduce first, do not guess.** A script drove the **real `store.js`**: build a 30-track online playlist, play only track 3, quit and reopen. The saved `lastQueue` really did contain all 30 ids, yet the restart restored **1 track** — matching the report.
+
+**The root cause is not "the queue was not saved", it is "the queue cannot be restored"**:
+
+- `lastQueue` has always stored a **list of ids**, and `restoreLast()` resolves each id through `findTrack()`;
+- for online tracks `findTrack()` depends on `onlineCache`, and that cache only holds **tracks that actually played** (capped at 60);
+- so after listening to one track and quitting, only 1 of the 30 is in the cache and the other 29 make `findTrack()` return null — the queue collapses to a single track.
+
+**Fix**: store a **minimal track snapshot** (`lastQueueTracks`) alongside the ids, and fall back to it when the live lookup fails (live objects still win, so anything already resolved in this session is not thrown away).
+
+The snapshot fields are deliberate (`QUEUE_SNAP_KEYS`): `id / source / neId / title / artist / album / duration / cover / format / vip`. It does **not** store `src` — NetEase stream URLs are signed and expire within hours, so replaying a stored one later returns 403 and is harder to diagnose than re-resolving (the user just sees one track that will not play). It does **not** store `lyric` — thousands of LRC lines times 200 tracks reaches several MB, would blow the localStorage quota, and that failure would in turn stop **settings** from being saved.
+
+`source` has to be normalised explicitly: tracks in older saves have no such field, and without it they are treated as "local tracks with no source" and silently skipped.
+
+**A TDZ crash avoided along the way**: `QUEUE_SNAP_KEYS` is a `const` and `rememberProgress` runs during startup restore. The first version declared the constant **after** `rememberProgress` — `queueSnap` is a hoisted function declaration, but the `const` it reads is not initialised yet, so the call throws `ReferenceError: Cannot access 'QUEUE_SNAP_KEYS' before initialization`. The constant now sits above `rememberProgress`.
+
+**The third false-green caught by mutation testing**: the `saveProgress` assertion did not strip comments, so deleting the two lines that write the snapshot left the test green — because the explanatory comment beside them contains the word `lastQueueTracks`. Every "does this code contain X" assertion in this release now runs through `stripComments()` first.
+
+### ④.6 "Some tracks play with no sound" after backgrounding / a slowdown (reported by the user)
+
+**Symptom**: after switching to the background, while the system is somewhat slow, some tracks play with no sound.
+
+The log contained a clean bad sequence (the 20:49:30 track change):
+
+```
+30.752  PLAY: state paused
+30.762  PLAY: play() ...                     ← play() issued (async)
+30.779  PLAY: state playing                  ← element really starts
+31.021  EQ: reloaded for CORS, position 0.0s ← ★ element interrupted by load()
+31.025  EQ: online source connected to graph
+```
+
+Following that thread turned up **three** independent root causes, each of which alone produces "no sound".
+
+**Cause 1: a frozen fade timer leaves `_fading` true forever (worst, and it never self-heals)**
+
+1. the fade advances the volume with `setInterval(tick, 30)`;
+2. Android WebView calls `pauseTimers()` in the background or under load, freezing all timers;
+3. `tick` stops running → `k` never reaches 1 → `clearInterval` never runs → `_fading` stays `true`;
+4. and `setVolume()` reads `if (this.el && !this._fading) this.el.volume = t` — with `_fading` true it **never writes the element volume**;
+5. so the element volume stays frozen at whatever mid-fade value it had (usually 0 at start), and from then on no amount of volume changes or track changes produces sound.
+
+Crucially it never recovers: `load()` clears `_fading` only when the **element changes**, and changing tracks on the same element does not take that branch.
+
+Fix: record when the fade started and how long it should take; if more than twice that has elapsed, the timer must have been frozen — stop it, write the target volume and clear `_fading`. This recovery runs from `setVolume`, `play()`, the `'playing'` event and the return to foreground — skipping one fade (heard as the volume snapping into place) is far better than permanent silence.
+
+**Cause 2: nobody resumes a suspended AudioContext**
+
+Once an online track is connected to the audio graph (equaliser or normalisation on), **the only output path** is `ctx.destination` — the element's own output has been taken over by `createMediaElementSource`. WebView sets the AudioContext to `suspended` in the background or under memory pressure (resource reclamation, not an error). While suspended the whole chain is silent, yet the media element keeps advancing: the user sees "progress moving, lyrics scrolling, no sound".
+
+Only three places used to resume: the start of `play()`, `setEQ` / `setEQBands`, and right after building the graph. None of them covers "did nothing, just came back to the foreground to keep listening" — exactly the reported scenario.
+
+Fix: one `resumeCtx()` called on **return to foreground**, in `play()`, on the `'playing'` event and after a successful graph build.
+
+**Cause 3: the graph-upgrade reload decides "should I resume playback?" from `el.paused`, which is wrong under load**
+
+`_upgradeElAForGraph()` computes `const wasPlaying = !el.paused`, while probing and playback run in parallel: `load()` calls `play()` and immediately kicks off `tryOnlineGraph`. Under load their ordering gets scrambled — the `play()` promise has not settled, `el.paused` is still `true`, so `wasPlaying = false` → `el.load()` **interrupts** the playback that just started, and the "restore playback" branch is skipped: the element sits paused and never makes a sound. The `position 0.0s` in the log above is the trace of that interruption.
+
+Fix: the criterion is now "the element is playing **or** the app believes it should be playing" (`!el.paused || this.playing`) — under load `paused` flickers to true, but the user's intent to listen has not changed. Restoring playback no longer hangs off `wasPlaying` either, but off the live intent `this.playing`: an extra `play()` while already playing is a no-op, whereas missing one costs all the sound.
+
+### ④.7 Fifth round: two dead tracks in a row + the equalizer lying (reported by the user)
+
+**Symptom** (user's words):
+
+> "sometimes after the app has been playing for a long while, I skip to the next track and it makes no sound, and the one after that makes no sound either, and the one after that works. It's intermittent."
+
+Follow-up confirmation: on screen it is **the progress bar moving and the lyrics scrolling, just no sound**.
+
+That one detail rules out the source by itself — a broken source does not keep the progress bar advancing cleanly. The sound is dying in the **output chain**. Two switches on that chain were found, each capable of causing it alone.
+
+**Cause 1: `el.muted` is left on the element and is never reset when the track changes (the closest match to the symptom)**
+
+`muted` is a property of the `<audio>` **element**, not of the track. And online tracks all reuse the same element (`_pickEl()` routes them to `elA`), so switching tracks only reassigns `el.src`.
+
+This round confirmed a premise that is easy to assume wrongly, using jsdom:
+
+```
+el.muted = true  →  el.setAttribute('src', newUrl)  →  el.muted is still true
+```
+
+The only place that turns it on is `_playMuted()` — the autoplay-policy fallback that starts muted to obtain permission, then restores it with the `el.muted = false` line **after** `await el.play()`. And that `await` is the hole: if anything interrupts it (a track change, an `el.load()` reload, a system slowdown), the restore may never run and muted stays true for good.
+
+After that every track reuses the same element → **it stays silent all the way down**, while the progress bar, lyrics and duration all look perfectly normal, so it does not look broken at all. "And the one after that works" fits too: the next successful `_playMuted` restores it in passing.
+
+The old `load()` only reset `volume` and **never touched `muted`** — whoever wrote it assumed "muted is a temporary state, it gets restored when we're done". But in an asynchronous world there is no "done". Fix: at the start of every new track, explicitly set `el.muted = false`, returning the element to a known audible state instead of relying on the world the previous track left behind.
+
+**Cause 2: `_playMuted` did not guarantee the restore runs**
+
+The same problem, fixed inside the function: `el.muted = false` moved from "one line on the success path plus one in catch" into `finally`. Whether it succeeds, fails, or throws through, the element's muted is false by the time the function exits. Muting is only a means for the instant of starting playback; no path should let it escape the function.
+
+**Cause 3: `AbortError` treated as "the source is broken"**
+
+`play()`'s catch had exactly two categories: `NotAllowedError` (autoplay refused) → muted start; **everything else → "source error, giving up" + `emit('sourcefail')`**.
+
+And the code contains a path that **necessarily** produces an AbortError:
+
+```
+load() calls if (autoplay) this.play()   ← playback starts (promise not settled)
+        ↓ immediately after
+        tryOnlineGraph()                 ← probes CORS
+        ↓ probe passes
+        _upgradeElAForGraph() → el.load() ← reload, aborting the pending play()
+```
+
+So with the equalizer or normalization on, every online track's "start playback" and "reload to attach the graph" are racing. Under load `play()` has not settled, the reload arrives first → `AbortError` → judged a dead source → `sourcefail` → the app treats it as an unplayable track. The source was fine.
+
+Fix: separate "interrupted" from "the source really is broken". An AbortError only says this attempt was voided, it is not a verdict — so check the element's real state first (not paused + readyState ≥ 3 + currentTime > 0): if it is genuinely playing, correct the state and carry on; if it really is not moving, retry once (once only, to avoid a loop), and never emit `sourcefail`.
+
+**Also fixed: the equalizer claiming "this track's audio source cannot be read yet" (user's item 3)**
+
+> "but in fact with custom mode opened and everything pushed to the top it clearly has an effect, and a very obvious one"
+
+Two flags with **different granularity**, treated by the code as one:
+
+- `srcNodeA`: **element-level** — true forever once elA is attached to the graph, unaffected by track changes;
+- `_onlineGraphOK`: **track-level** — reset to false by `load()` on every track change.
+
+`tryOnlineGraph()` opens with an early return `if (this.srcNodeA) return true;` that returns true **without writing back** `_onlineGraphOK`. So from the second track onwards: the graph really is attached (the user hears an obvious effect), while the panel says it is not in effect.
+
+The "sometimes" pattern matches too: the first track takes the full graph-building path and sets the flag to true (correct display), from the second one on everything hits the early return → every track lies. Fix: set `_onlineGraphOK = true` on the early return and notify the UI to repaint.
+
+**Also fixed: the press-scale on the collapse headers (user's item 2)**
+
+> "the collapsed settings don't need a press animation"
+
+`.grp-head:active{transform:scale(.985)}` shrank the whole card on press. The problem is not the amount, it is the vocabulary: press-scaling is the expression of a **button**, whereas this header means **a container opening** (a whole block grows below it) — scaling cannot express that, and it makes a card holding an icon, two lines of text and an arrow all move together, which reads as the page twitching. The row's feedback is already carried by the arrow rotating 180° plus the expand animation below; another layer is a third redundant signal.
+
+The `:active` rule is gone, and `transform` was dropped from `.grp-head`'s `transition` along with it — once the scaling is gone, keeping it leaves a transition declaration that can never fire, and anyone reading the code would assume that line still animates. The `:focus-visible` ring stays: keyboard users still need to see where they are.
+
+**Also fixed: the track snapshot silently emptied by `coerceSettings` (the real cause of the user's item 4)**
+
+Last round added a `lastQueueTracks` snapshot to fix "the playlist collapses to one track after a restart". **That fix never actually took effect** — it wrote correctly and read back as empty every time.
+
+Cause: `coerceSettings` coerces field by field according to the **type in `DEFAULTS`**. `lastQueueTracks` defaults to `[]` (an array), so it takes the array branch, and that branch applies this to every non-`eqCustom` array:
+
+```js
+out[k] = v.filter((x) => typeof x === 'string');
+```
+
+Each snapshot entry is `{id, source, neId, title, ...}` — an object, never equal to `'string'` — so **every entry is filtered out** and the snapshot becomes `[]`.
+
+So `restoreLast()` always got an empty snapshot and fell back to the old `findTrack(id)` logic, while online tracks only enter `onlineCache` once they have actually been played (cap 60) → the queue collapsed to one track. Heart mode's queue is generated on the spot and is almost entirely unplayed online tracks, so it shows the problem most clearly: after a restart only the single playing track can be recovered, while `playMode` still says `heart`, and the moment `needmore` fires on a track change it pulls in a fresh batch of heart-mode tracks — so what the user sees is not "the same playlist as last time" but **a new playlist**.
+
+Fix: `lastQueueTracks` gets its own branch with the criterion "an object with a string id", the **same rule** used by the `KEY_PROGRESS` path in `load()` — two read paths with different rules turn into "the small key reads fine, the main one does not", a problem that only reproduces under particular timing.
+
+**What is worth recording here is not the fix but why it slipped past six assertions.**
+
+Last round wrote six tests for `lastQueueTracks`, all of the form "does this string appear in the source": is there `lastQueueTracks: Array.isArray(...)` in `saveProgress`, is there `this.state.settings.lastQueueTracks =` in `load`, is there `queueSnap(full)` in `rememberProgress`… **All green, and the feature was broken.**
+
+Because the bug was not in any of those places — it was in `coerceSettings`, which no test had ever looked at. "It is written" and "it reads back" are two different things, and the assertions only checked the first. This round switches to **actually running store.js**: build a fake `window` with `new Function`, call the real `load()`, then assert on the length of the array that comes back. Mutation testing proves this one goes red.
+
+**Also fixed: the cold-start restore using an expired direct link (hard log evidence)**
+
+A real-device log left hard evidence:
+
+```
+19:21:19.139  PLAY: load() Normal no more (sped up) autoplay=false
+19:21:19.598  PLAY: media error code=4 msg=MEDIA_ELEMENT_ERROR: Format error
+19:21:20.339  PLAY: sourcefail ... hasSrc=true trial=false age=46671s
+```
+
+`age=46671s` ≈ 13 hours, while the process had only been up for 2 seconds — that `srcAt` can only have come from the previous session's save file. NetEase direct links expire in 15–20 minutes, so a 13-hour-old one is bound to be code=4.
+
+Two problems stacked:
+
+1. `Store.cached()` returned, for online items, **the very same object reference** held in `state.onlineCache`. Callers write `src` / `srcAt` onto it (that is what `playOnline` does), and that object is the one in the save file — so the next `Store.save()` writes the expired link to disk. Fix: every return is now a shallow copy.
+2. `restoreLast()` checked `if (!t.src)` — only whether an address **exists**, not whether it is fresh. `playOnline()` (the user picking a track) uses `srcFresh()` (15-minute TTL). Two paths with different criteria, so **only the cold-start restore** handed an expired direct link to `<audio>` as if it were real. Fix: use `srcFresh()` throughout, and clear the link before re-resolving when it is stale.
+
+**Note**: this one explains "no sound when you tap play right after opening the app", which is a **different symptom** from "silent after skipping tracks during a long session" above. The first fix mixed the two into one, which was a misdiagnosis; they are handled separately this round.
+
+### ④.8 Sixth round: once elA is taken over by the audio graph, tracks from an unfamiliar CDN are guaranteed to be silent
+
+**Symptom** (user's words): "Take a Walk again came up with no sound. Still the progress bar is normal, the lyrics scroll normally, just no sound."
+
+The device log exposed the whole chain:
+
+```
+22:28:43.785  EQ: 在线音源已按 CORS 重载，位置 67.7s, wantPlay=true: 妒恨 Beat
+22:28:43.805  EQ: 在线音源已接入音频图: 妒恨 Beat          ← elA permanently taken over
+22:28:58.708  ONLINE: url ok level=standard br=128012 trial=true
+22:28:58.711  PLAY: load() Take a Walk autoplay=true source=online
+(then not a single EQ line for the whole of Take a Walk)
+```
+
+**The key line is `level=standard`.** `Take a Walk` is the trial version (`trial=true`), while the previous track `妒恨 Beat` was `exhigh` — on NetEase Cloud different quality levels are served from **different CDN hosts**.
+
+**Cause: the takeover is a permanent, element-level fact, while the crossOrigin decision is made per host.**
+
+1. Once `createMediaElementSource(elA)` succeeds, **elA's output goes only to `ctx.destination` from then on** — changing src does not undo the takeover, and the same element cannot be taken over twice (it throws `InvalidStateError`; see the notes in `_ensureGraph`).
+2. After the takeover elA **can only** play CORS-enabled resources: WebAudio treats "cross-origin with no CORS" media as tainted and **silences** it — no error, the element keeps decoding, the progress bar keeps moving.
+3. Meanwhile `_applyOnlineCrossOrigin()` decides on "is **this host** true in the probe cache?". `Take a Walk` landed on an unfamiliar host → not cached → `want=false` → the code **removes** elA's `crossorigin` attribute → loads with no CORS → but the output still goes through the already-attached graph → **silent**.
+4. Worse still, `tryOnlineGraph()` opens with `if (this.srcNodeA) return true;` — the early return fires, so it never probes and never reloads, which is why **this track produced not one EQ log line**. The state stays stuck until the next track happens to land on a host with known CORS.
+
+That fully explains "intermittent": **it depends on which CDN the track lands on.** Same host → sound; unfamiliar host → silence. To the user it looks random.
+
+**Why "just force CORS on everything" is wrong** (the first idea I had, and the one the measurements killed)
+
+After the takeover, both options are broken on an unknown host:
+
+| Approach | Outcome |
+|---|---|
+| Remove crossOrigin (the old code) | Output is tainted → **silence** (what the user saw) |
+| Force crossOrigin on | If that host does not send ACAO → media **fails to load** → `sourcefail` → skip, which is worse |
+
+And the premise "every host sends ACAO" **does not hold**. Range-request sampling this round:
+
+```
+m801  ACAO=*      m10   ACAO=*      m701  ACAO=*
+m804  no ACAO
+```
+
+So forcing CORS would make every track on m804 unplayable. **This measurement is the most important step in this section**: shipping without it would have traded "intermittently silent" for "some tracks silently skipped", which is far harder to diagnose.
+
+**The actual fix: stop using the element that has been taken over.**
+
+`_pickEl()` gains a route: when `srcNodeA` is non-empty (elA already taken over) **and** the host's CORS is unconfirmed, route to `elC`. elC never sets `crossOrigin` and is never attached to the graph (`_ensureGraph` explicitly rejects it), making it the only element that can safely play a source of "unknown CORS status".
+
+The cost, stated plainly: tracks played through elC **cannot use the equalizer or normalization**. That trade is clearly worth it — the user wants sound first, and `eqUsable()` / `normalizeUsable()` will honestly report "not in effect for this track" rather than lying. **Sound plus an honest hint beats silence plus a fake "in effect".**
+
+The guard uses two conditions, not one (`this.srcNodeA && !this._hostCorsConfirmed(...)`): looking at `srcNodeA` alone would push **every** online track to elC and kill the equalizer entirely; looking at CORS alone would misfire early on, before the element has been taken over, when elA playing directly is harmless.
+
+**Why this is the third fix for "no sound"**
+
+The previous two rounds fixed real, independent defects (frozen fade timer, suspended AudioContext, the `wasPlaying` misjudgement, the muted leak, the AbortError misjudgement), but all of them assumed the element itself could produce sound. This round is the **architectural** half: the coupling between the takeover and crossOrigin. Three reports, three different root causes, and the logs differ too — the earlier ones had `wantPlay` / `state playing` lines, this one has **not a single EQ line**, which is the fingerprint of "early return + silence".
+
+### ④.9 The software-log path overflows in two places (reported by the user)
+
+**Two different places with opposite requirements** — fixing only one breaks the other:
+
+1. **The settings row's subtitle** (the user's screenshot): it showed the full path `/storage/emulated/0/Android/data/com.ripple.app/files/Download/Ripple-log.txt`, long enough to push out of the row and cover the "View ›" label on the right.
+
+   Two layers to the cause: in CSS `.set-row .tx span` only set font-size/colour/spacing and had **no overflow handling at all**. The `min-width:0` on `.tx` only lets the flex child shrink; the text inside still has to be truncated explicitly. Fix: `overflow:hidden` + `text-overflow:ellipsis` + `white-space:nowrap`.
+
+   The content was also wrong: this row is the **entry point's** caption, and all the user needs to know is "the log is on this device, here is its name". It now shows just the filename, `Ripple-log.txt · tap to see the full path`. The full path was always displayed in the popup anyway, with a Copy button.
+
+   Path-like text is truncated with `direction:rtl` so the ellipsis appears at the **start**, combined with `unicode-bidi:plaintext` — that keeps the filename rather than the `/storage/emulated/0/Android/...` prefix that is identical for every app.
+
+2. **The full path in the popup** (the user's follow-up): cut off, not wrapping correctly.
+
+   Cause: `<code>` is an **inline** element, and the path is one uninterrupted run of characters (no spaces; a slash is not a line-break opportunity). An inline element does not wrap an unbroken long run, so the whole string overflowed the popup width and was clipped on the right.
+
+   Fix: `display:block` + `word-break:break-all` + `white-space:normal`. `break-all` rather than `overflow-wrap:anywhere`, because a path is equally readable broken at any character (unlike an English word), and break-all is stable across all WebViews. Being block-level has a second benefit: the path usually needs two lines, so it wraps line by line instead of dragging the "File location:" label along into half a sentence.
+
+For contrast: `.log-wrap pre` already had `white-space:pre-wrap;word-break:break-all` — the log body was never truncated, so this problem was **only** in that one path line.
+
+### ⑤ Settings page: low-frequency groups fold
+
+Measured: 7 groups (plus 1 account card), 43 rows — on a phone you scroll more than 3 screens from "Appearance" to "About". Five of them ("Lyrics", "Notifications & background", "NetEase Cloud", "Storage", "About") are low-frequency (set once, rarely touched) yet took the same vertical space as "Appearance" and "Playback".
+
+**What was wrong with the first version (rejected outright by the user).** The first version turned the old `.lbl` (9.5 px, .2em tracking, grey uppercase caption) into a tappable button, so a collapsed group left a single line of small text:
+
+> "don't leave just one line of text for the collapsed settings — make it a settings button like the app-log row, tap to expand the settings below, don't make a line of text that the user can't see"
+
+That feedback is right, and the reason is **not that the text is small** — it is that it does not look tappable. The established meaning of `.lbl` on this page is "group caption", and captions are not tappable; making it tappable does not make hands reach for it.
+
+**The header is now a settings card row**: icon square + group name + "N settings" + a right chevron, directly reproducing the `.set-row` layout. Rules are shared through **grouped selectors** such as `.set-row .ic, .grp-head .ic`, not written twice — so tuning one can never leave the other half a pixel off.
+
+- The count is **counted**, not hardcoded: `card.querySelectorAll('.set-row').length`. Hardcoding means the subtitle keeps claiming the old number after someone adds a setting, and nobody remembers to change it.
+- The chevron is `i-chev-down` and rotates 180° on expand, not `chev-right` — the meaning is "content grows downward", not "navigate into a subpage".
+- On expand the header's bottom corners and the content card's top corners are flattened so the two join into one card; leaving them rounded shows a background-coloured seam, making them look like two unrelated blocks.
+
+**Collapsing happens on phones only (added in the third round).** The user was explicit: "the Linux/Windows settings should not be simplified, Android only". Desktop windows are tall (700 up, commonly 900+) and the settings page is two-column there, so seven groups spread out take barely more than one screen; collapsing is a net loss on desktop — every lookup costs an extra tap.
+
+The criterion is `RippleNative.platform === 'desktop'`, **exactly** the definition `syncSettingsUI` uses for `isDesktop` (whose comment explains why capability probing is avoided: the desktop bridge implements every method and merely returns false, so probing is fooled by the stubs). The browser PWA does not count as desktop — it is narrow and single-column like a phone, so collapsing pays off there.
+
+**Why wrap at runtime in JS instead of editing `index.html`**: those 400-plus lines contain a lot of explanatory comments plus hooks that JS looks up by id and attribute (`data-perf-only`, `data-desktop-hide`, `#grpNotify`), so hand-editing the structure is guaranteed to miss something; and the 1.5.0 tests assert **DOM structure** (for example "`.acc-slot` must be the immediate sibling of `.set-row`"). Wrapping a `.grp-body` at runtime leaves every id, class and attribute untouched, so all existing bindings and tests keep working.
+
+The fold body uses `grid-template-rows: minmax(0,0fr) → minmax(0,1fr)`: the 1.5.0 accordion was fixed three times for exactly this trap (a bare `0fr` leaves residual height, mismatched track functions kill the transition), so the new one uses the correct form from the start and has a reverse assertion against reverting to a bare `0fr`.
+
+The fold state is **not persisted**: it is a temporary "where did I leave that" state, not a preference; putting it in the store would also make "Restore defaults" ambiguous.
+
+Real-browser measurements (411×914): all five headers are 64 px tall with icon, title and subtitle present; the expand transition goes 0 → 611.6 → 651 px smoothly; opening the second group closes the first; after collapsing everything each body height is exactly 0.
+
+### ⑥ Tests and guards
+
+- JS tests 541 → **555** (14 added across the fifth and sixth rounds), 0 fail / 0 skip
+- Rust unit tests unchanged at **38** (this release only touches the front end and Android Java)
+- All 47 new guards in this release were **mutation-checked**, each one confirmed to go red when the thing it guards is broken
+
+The three guards from the fifth round that matter most:
+
+| Mutation | Must go red |
+|---|---|
+| Remove `el.muted = false` from `load()` | Fifth-round ① (muted leaking onto the element) |
+| Move `_playMuted`'s restore from `finally` back into `catch` | Fifth-round ② |
+| Stop recognising `AbortError` | Fifth-round ③ |
+| Revert the `coerceSettings` array branch to string filtering | Fifth-round ⑤ (snapshot emptied) |
+| Restore `.grp-head:active{transform:scale(.985)}` | Fifth-round ⑦ (press scale) |
+| Add `transform` back to `.grp-head`'s `transition` | Fifth-round ⑧ |
+| Delete the state sync in the `srcNodeA` early return | Fifth-round ⑨ (the equalizer lying) |
+| Remove the "taken over + CORS unconfirmed → elC" route from `_pickEl` | Sixth-round ① (silent track) |
+| Make the guard check `srcNodeA` only, ignoring CORS | Same test (incomplete condition) |
+| Remove overflow/ellipsis/nowrap from the subtitle | Sixth-round ④ |
+| Remove `word-break:break-all` from the popup path | Sixth-round ⑤ |
+
+**The lesson from the fifth round**: the six assertions written for `lastQueueTracks` last round were all "does this string appear in the source", and all of them passed while the feature was completely broken. The bug lived in `coerceSettings`, which none of those assertions ever looked at. The fix for the guards themselves is to **actually run store.js** (build a fake `window` with `new Function`, call the real `load()`, assert on what comes back) rather than pattern-matching source text.
+
+---
+
 ## 1.5.1 — Twenty-fifth Version
 
 - **Faster cold start**: the song-identification engine (`vendor/afp-wasm.js`, 301 KB of inlined wasm, plus `vendor/afp.js` at 64 KB and `js/recognize.js`) now loads **after the first screen has rendered**. Those three files make up **46% (381 KB / 823 KB)** of the JS on the startup path, yet they are only needed when you tap "Identify song"

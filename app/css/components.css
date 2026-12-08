@@ -662,17 +662,61 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
  *
  * .acc-glass 只负责定位与高度，自己不铺任何底色（否则又变成「卡片里套卡片」）。
  */
-.acc-glass{position:relative;min-height:96px;
+/*
+ * ===== 这个 min-height 必须写成 .acc-slot>.acc-glass（1.5.2 实测）=====
+ *
+ * 原来写的是 `.acc-glass{min-height:96px}`，实测取到的计算值是 **0px** ——
+ * 它从来没生效过。根因是 .acc-demo 本身就是 .acc-slot 的直接子元素，
+ * 而 `.acc-slot>div{min-height:0}` 的选择器权重（0,2,0）高于
+ * `.acc-glass`（0,1,0），于是 min-height 一直被压成 0。
+ * 表现是预览只有 76px 高（内容自然高度），卡片能上下拖的范围只有 18px。
+ *
+ * 用同权重带子选择器的写法压过它。高度 132 是为了给「卡片上下拖」
+ * 留出体面的行程（(132 - 39) / 2 ≈ 46px），同时不至于把设置页撑太高。
+ */
+.acc-slot>.acc-glass{min-height:132px}
+.acc-glass{position:relative;
   /* 抵掉 .acc-slot 的横向留白（上面那条注释解释了为什么这次是有东西可抵的） */
   margin:0 calc(var(--set-pad-l,14px) * -1);
   /*
    * 纵向要留出「光晕之外」的空间给说明文字。
    * 实测过一版 gap:0 + min-height:82px：说明文字和光晕重叠 15px、
    * 并且紧贴按钮下沿（gap=0），文字压在半透明色块上糊成一片。
+   *
+   * 1.5.2 高度从 96 提到 112：卡片现在可以上下拖，
+   * 可拖范围 = 容器高 - 卡片高，96 时纵向只剩 40px 左右，一拖就顶到边、没有手感。
    */
-  justify-content:center;align-items:center;gap:12px;padding-top:6px;padding-bottom:4px}
+  justify-content:center;align-items:center;gap:12px;padding-top:6px;padding-bottom:4px;
+  /*
+   * 拖动越界时卡片要「被挡住」，不能溢出到别的手风琴行上。
+   * 注意这只是**视觉兜底**：真正的边界由 accGlassDrag 在拖动过程中夹紧位移，
+   * 只靠 overflow 会把卡片切掉一半，那不是「自动拉回」。
+   */
+  overflow:hidden;
+  /* 拖动手势不能被浏览器的滚动/缩放抢走 */
+  touch-action:pan-y}
+/*
+ * 背景斜排文字（1.5.2）。
+ *
+ * 这不只是装饰：这一项预览的是**模糊强度**，而模糊要有细节才看得出差别。
+ * 原来底下只有一块平滑渐变，2px 和 4px 肉眼几乎分不出来；
+ * 铺一层斜 45° 的小字之后，「透过玻璃还能不能认出笔划」就成了一条可比的判据。
+ *
+ * 实现用一整块 rotate(-45deg) 的网格，比给每个 span 单独写 transform 更省：
+ * 旋转发生在合成层上，不参与每次重排；文字密度靠 grid 的 gap 控制。
+ * 中心不透明度刻意压得很低（.20）—— 它是背景纹理，不该抢卡片的注意力。
+ */
+.acc-glass-bg{position:absolute;left:50%;top:50%;
+  width:320px;height:320px;
+  transform:translate(-50%,-50%) rotate(-45deg);
+  display:grid;grid-template-columns:repeat(3,1fr);gap:10px 14px;
+  align-content:center;justify-items:center;
+  font-size:9px;font-weight:600;letter-spacing:.06em;
+  color:var(--text);opacity:.20;
+  pointer-events:none;user-select:none}
+.acc-glass-bg span{white-space:nowrap}
 /* 彩色光晕：比按钮大一圈，居中垫在按钮正下方 */
-.acc-glass-glow{position:absolute;left:50%;top:38%;
+.acc-glass-glow{position:absolute;left:50%;top:44%;
   width:190px;height:54px;border-radius:16px;
   transform:translate(-50%,-50%);
   background:
@@ -681,6 +725,7 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
     linear-gradient(120deg, rgba(80,220,180,.7), rgba(150,130,255,.55));
   filter:blur(6px);
   pointer-events:none}
+
 /*
  * 玻璃按钮：padding 要比光晕小一圈才有「玻璃悬在色块上」的层次。
  *
@@ -702,8 +747,21 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
  * 底色是半透明白，能透出下面那层彩色光晕，观感与真磨砂在这么小的面积上
  * 几乎看不出差别，但省掉一整套 backdrop-filter。
  */
-.acc-glass-card{position:relative;padding:11px 20px;border-radius:13px;font-size:11.5px;
+.acc-glass-card{position:relative;z-index:2;padding:11px 20px;border-radius:13px;font-size:11.5px;
   color:var(--text);text-align:center;
+  /*
+   * 1.5.2：可以拖，所以光标要表态；touch-action 交给 JS 那边设（它更清楚
+   * 这次拖动要不要吃掉手势）。这里只给鼠标用户一个「能拖」的提示。
+   */
+  cursor:grab;
+  will-change:transform;
+  /*
+   * 拖动过程中必须**没有**过渡，否则位移会滞后于手指（几百毫秒的拖影）。
+   * 松手后才需要过渡 —— 那一下是「越界自动弹回」，有过渡才叫弹回，
+   * 没过渡就是瞬移，看起来像位置跳了。
+   * 所以 transition 只挂在非拖动态上，靠 is-drag 类切换。
+   */
+  transition:transform var(--dur) var(--ease);
   /* 半透明白底：透出下面的光晕，模拟玻璃盖在色块上的观感 */
   background:rgba(255,255,255,calc(.16 + var(--glass-strength) * .10));
   /*
@@ -720,25 +778,113 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
   -webkit-backdrop-filter:blur(calc(var(--glass-blur) * .5));
   backdrop-filter:blur(calc(var(--glass-blur) * .5))}
 /*
- * 说明文字：横向留白（否则顶到屏幕边缘），并压在光晕之上。
- * 光晕是 absolute、按钮是 relative，说明文字在文档流里位于两者之后，
- * 给 z-index 才能稳定盖在光晕上层 —— 否则半透明色块会透上来，字看不清。
+ * 拖到边界外（被夹住）时的提示：卡片边缘的环收紧一点。
+ *
+ * 为什么需要：边界夹紧之后手指继续外推，卡片纹丝不动 ——
+ * 没有任何反馈时用户会觉得「拖不动 / 卡了」，而实际上边界是对的。
+ * 这里只改 inset 描边，不碰布局，拖动帧率不受影响。
  */
-.acc-glass .acc-hint{position:relative;z-index:2;padding:0 calc(var(--set-pad-l,14px) * 2)}
+.acc-glass-card.is-edge{
+  box-shadow:
+    inset 0 0 0 2px rgba(255,255,255,.42),
+    inset 0 1px 0 rgba(255,255,255,calc(.55 + var(--glass-strength) * .30)),
+    0 2px 10px rgba(0,0,0,.10)}
+/* 拖动中：去掉过渡、光标变抓握、抬一点层次 */
+.acc-glass-card.is-drag{transition:none;cursor:grabbing;
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,calc(.55 + var(--glass-strength) * .30)),
+    inset 0 -1px 0 rgba(255,255,255,.12),
+    inset 0 0 0 1px rgba(255,255,255,calc(.18 + var(--glass-strength) * .18)),
+    0 8px 20px rgba(0,0,0,.18)}
+/*
+ * ===== 层叠顺序（1.5.2 第四轮修）=====
+ *
+ * 用户反馈：「玻璃卡片拖动时下方『拖动滑块调通透度…』时没有被玻璃覆盖到效果」。
+ *
+ * 根因是 z-index 给反了：说明文字原来是 `z-index:2`，而玻璃卡片
+ * 只有 `position:relative`、z-index 是 auto(0)。于是**文字画在卡片上面** ——
+ * 卡片往下拖盖到文字上时，玻璃底下的字反而清清楚楚地压在玻璃头顶，
+ * 看起来像卡片被切成了两半。
+ *
+ * 这不只是"层级写错"，它把这个预览的核心表达毁掉了：
+ * 这一项想让人看的就是「隔着玻璃看下面的东西」，
+ * 而叠在上面的文字恰好是**最该被玻璃糊掉**的那部分内容。
+ *
+ * 现在三层各自显式给 z-index，从下到上：
+ *
+ *   0  光晕 / 斜排文字背景（.acc-glass-glow / .acc-glass-bg）
+ *   1  说明文字（.acc-glass .acc-hint）
+ *   2  玻璃卡片（.acc-glass-card）
+ *
+ * 为什么卡片必须在最上面而不是"和文字同一层、靠 DOM 顺序"：
+ * 卡片拖动时位移是 transform，它**不改变绘制顺序** ——
+ * 想让它盖住谁，只能靠 z-index，DOM 里谁在后没用。
+ *
+ * 为什么文字仍然高于背景（而不是也压到 0）：
+ * 光晕是一块半透明彩色，字该在它上面才读得清；
+ * 但字应该在玻璃**下面**，因为玻璃才是这个预览的主体。
+ */
+.acc-glass-glow{z-index:0}
+.acc-glass-bg{z-index:0}
+.acc-glass .acc-hint{position:relative;z-index:1;padding:0 calc(var(--set-pad-l,14px) * 2)}
 /* ---- 动画速度 ---- */
 /*
- * 一个方块弹入 → 停稳 → 弹出，循环（1.5.0 第二轮实测反馈）。
+ * 1.5.2 第四轮：一个「有重力的弹珠」在盒子里跳。
+ *
+ * 这块被用户连退两次，最后定下来的是最朴素也最难做错的那种：
+ * 小球原地上下弹（抛物线） + 水平匀速撞墙反弹 + 触底压扁。
  *
  * 时长与速率都由 JS 驱动（accBoxPlay / accBoxRate）：Web Animations 的
  * updatePlaybackRate 能在**不重播**的前提下改正在播的这一段 ——
  * 用 CSS animation-duration 做不到，改时长会让进度百分比原地跳。
+ *
+ * 轨道高度 96、小球 22：上下各留 (96-22)/2 = 37px 行程，
+ * 减去 1px 余量后关键帧里 ±36px 的 translateY 才不会顶出轨道。
+ *
+ * 为什么轨道从 60 加高到 96：60 高时行程只有 19px，
+ * 球在这么短的区间里弹，看着像"在原地抖"而不是"在跳"。
+ * 96px 让行程翻倍，抛物线才有可读的弧度。
  */
 .acc-anim{align-items:stretch}
-.acc-anim-track{position:relative;height:44px;overflow:hidden;display:flex;
-  align-items:center;justify-content:center}
-.acc-anim-box{width:26px;height:26px;border-radius:8px;
-  background:linear-gradient(135deg,var(--accent),var(--accent2,var(--accent)));
-  box-shadow:0 2px 8px rgba(0,0,0,.18)}
+.acc-anim-track{position:relative;height:96px;overflow:hidden;
+  display:flex;align-items:center;justify-content:center;
+  /*
+   * 轨道底边给一道极淡的"地面"：球触底时有个参照，才看得出它弹了多高。
+   * 没有参照线时，纯色背景上的上下运动容易被读成"整块在晃"。
+   */
+  background:linear-gradient(to bottom,
+    transparent calc(100% - 1px), var(--line) calc(100% - 1px))}
+.acc-anim-ball{width:22px;height:22px;border-radius:50%;flex:none;
+  /*
+   * ===== 纯色，不要反光（用户第三轮反馈）=====
+   *
+   * 用户：「小球纯色的就行了 按照歌曲取色（如果不是的话） 不需要反光」。
+   *
+   * 原来是一条 radial-gradient：左上角白色高光 → 过渡到 accent。
+   * 那是"玻璃/塑料球"的做法，而这一项要表达的是**快慢与重量**，
+   * 一颗有高光、有内阴影的球会把注意力吸到材质上 ——
+   * 球越小、越简单，"什么时候落地"才越清楚。
+   *
+   * 颜色直接取 --accent：它就是当前歌曲封面算出来的主色
+   * （见 app.js 的 applyPaletteFrom / paletteFor，关掉动态取色时回落到主题紫）。
+   * 所以这里不需要额外写取色逻辑 —— 球天然跟着歌曲变色。
+   *
+   * 不用 --accent2 做渐变：两颗色相不同的颜色挤在 22px 的圆里，
+   * 在小屏上只会读成"脏"，读不出"渐变"。
+   */
+  background:var(--accent);
+  /*
+   * 只留一层很淡的外部投影，让球和底色分开；
+   * 内阴影（inset）已经去掉了 —— 那正是"反光"的来源。
+   */
+  box-shadow:0 1px 4px rgba(0,0,0,.18);
+  /*
+   * transform-origin 放在底部中心：挤压拉伸时球是"贴地压扁"，
+   * 不是"悬空压扁"。默认的 center 会让压扁后的球往上浮一截。
+   * 纯色之后这条更明显 —— 有高光时压扁还能靠高光位置看出"贴地"，
+   * 纯色球只能靠压扁后的底边判断。
+   */
+  transform-origin:50% 100%}
 
 /* ---- 列表密度 ---- */
 .acc-density{flex-direction:column;gap:0;padding:2px 2px 0}

@@ -716,6 +716,26 @@ public class HttpBridge {
                                     + "window.__rippleUpdateDownloaded(" + o + ")");
                         } catch (Throwable ignored) {}
                     }
+
+                    /**
+                     * 1.5.2：重试中的状态也要送到网页。
+                     *
+                     * 用户报「下载卡住不会自动重试」——现在原生侧会自己重试，
+                     * 但如果网页完全不知道，进度条就停在失败那一刻的百分比，
+                     * 用户看到的仍然是「卡住」。所以每次重试都要推一条上去，
+                     * 让界面能说「第 2/3 次重试」。
+                     */
+                    @Override
+                    public void onRetry(int attempt, int max, String reason) {
+                        try {
+                            JSONObject o = new JSONObject();
+                            o.put("attempt", attempt);
+                            o.put("max", max);
+                            o.put("reason", reason == null ? "" : reason);
+                            act.runJs("window.__rippleUpdateRetry && "
+                                    + "window.__rippleUpdateRetry(" + o + ")");
+                        } catch (Throwable ignored) {}
+                    }
                 });
     }
 

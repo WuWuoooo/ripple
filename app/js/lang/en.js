@@ -293,6 +293,7 @@
     /* 【H-3 / 1.4.5】#libCount 的计数改成插值模板（见 app.js 里那段说明）：
        标签内只留数字，避免 `' 首</span>'` 这种畸形片段被覆盖率测试收进文案。 */
     "{n} 首": "{n} songs",
+    "{n} 项设置": "{n} settings",
     "未知": "Unknown",
     "<div class=\"empty\"><b>还没有专辑</b><p>导入本地音乐或播放网易云曲目后会出现在这里</p></div>": "<div class='empty'><b>No albums yet</b><p>Import local music or play a NetEase Cloud track and it will show up here</p></div>",
     " 张专辑": " albums",
@@ -653,6 +654,7 @@
     "[设备] ": "[Device] ",
     "\\n[版本] ": "\\n[Version] ",
     "记录中": "Recording",
+    " · 点开看完整位置": " · tap to see the full path",
     "已复制日志": "Logs copied",
     "可以粘贴给开发者": "Paste them to the developer",
     "检查更新失败": "Update check failed",
@@ -669,6 +671,11 @@
      * （碎片那条已删，见下。）
      */
     "正在下载 {p}%": "Downloading {p}%",
+    /* ===== 更新下载的重试与恢复（1.5.2）===== */
+    "下载中断，正在重试（{a}/{m}）": "Download interrupted, retrying ({a}/{m})",
+    "重新下载": "Download again",
+    "下载失败：{why}（已自动重试 {n} 次）":
+      "Download failed: {why} (retried automatically {n} times)",
     /*
      * 【1.4.6】封面加载失败的汇总提示（见 app.js 的 noteCoverFail）。
      * 文案刻意不指责用户 —— 它可能根本不知道自己在代理后面，
@@ -977,20 +984,16 @@
     "回复 @": "Reply to @",
     "回复 @{u}": "Reply to @{u}",
 
-    /* ===== 设置项预览（1.5.0）===== */
-    "拖动滑块看这张卡片的通透度变化":
-      "Drag the slider to see how translucent this card becomes",
+    /* ===== 设置项预览（1.5.0，文案 1.5.2 调整过）===== */
+    "拖动滑块调通透度 · 卡片可以随手拖，超出范围会自动弹回":
+      "Drag the slider for translucency · the card can be dragged around and springs back at the edge",
     "动画速度 {x}×": "Animation speed {x}×",
-    "方块弹入再弹出一轮的快慢，就是所有界面动效的速度":
-      "How fast the box springs in and out is how fast every interface animation runs",
     "玻璃卡片": "Glass card",
     "当前：紧凑": "Current: compact",
     "当前：标准": "Current: standard",
     "当这句是正在唱的一句": "This line is the one currently playing",
     "下一句会比它小一号": "The next line is one size smaller",
     "再下一句更小": "The line after that is smaller still",
-    "{n} px · 播放页三行歌词就是这么大":
-      "{n} px · this is how large the three lyric lines on the player page are",
     "白线 = 歌词时间轴，蓝线 = 播放进度；偏移 {(x)} 会整体前后挪":
       "White line = lyric timeline, blue line = playback position; an offset of {(x)} shifts it back or forth",
 

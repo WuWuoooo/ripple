@@ -1782,6 +1782,104 @@ html.no-karaoke .lyric .ln.on{color:var(--text)!important}
 .set-group{margin:18px 0 0}
 .set-group>.lbl{font-size:9.5px;letter-spacing:.2em;text-transform:uppercase;color:var(--text3);
   padding:0 4px 8px}
+/*
+ * ===== 设置页分组折叠（1.5.2，第二轮重做）=====
+ *
+ * 用户反馈「设置页栏目是不是有点太多了」。实测 7 组 43 行，
+ * 手机上要滑 3 屏多。所以低频的 5 组（歌词 / 通知与后台 / 网易云 /
+ * 存储 / 关于）折叠起来，只留「界面」「播放」常开。
+ *
+ * ⚠️ 只在手机端折叠（app.js 的 bindGroupAccordion 里按 platform 判断）。
+ * 桌面端窗口高、设置页还是两栏，摊开只占一屏多，折叠是净损失。
+ *
+ * ===== 折叠头为什么长得像一张卡片行（第二轮修正）=====
+ *
+ * 第一版把原来的 .lbl（9.5px 灰色大写小标题）做成可点按钮，收起后只剩
+ * 一行小字。用户：「不要只留一行文字，改成像软件日志那样的设置按钮」。
+ *
+ * 这反馈是对的，而且原因不是"字小"而看不清 ——
+ * **是它长得不像能点的东西**。.lbl 在这个页面里的既有语义就是"分组标签"，
+ * 而且是不可点的标签；把它做热，用户的手也不会去碰。
+ *
+ * 所以折叠头现在**复刻 .set-row 的排版**（图标方块 + 主标题 + 副标题 +
+ * 右箭头），下面直接复用 .set-row .ic / .tx 的样式，尺寸与页面其他行
+ * 逐像素一致。视觉上它就是一个设置项 —— 用户会去点它。
+ *
+ * 为什么把 <button> 的内边距/排版写在 .grp-head 里而不是套 .set-row 类：
+ * button 有 UA 默认样式（底色、边框、居中文本），必须先清干净；
+ * 清完再按 .set-row 的数值重新给。这一段是"清 UA 样式 + 抄 set-row"，
+ * 两个目的混在一条规则里是刻意的 —— 拆开写会让 button 的默认外观
+ * 在两条规则之间短暂出现（首帧闪一下灰底）。
+ */
+.grp-head{
+  display:flex;align-items:center;gap:12px;
+  width:100%;margin:0;padding:13px 14px;min-height:52px;
+  border:0;border-radius:18px;
+  font-family:inherit;text-align:left;color:inherit;
+  cursor:pointer;-webkit-appearance:none;appearance:none;
+  /*
+   * transition 里原本还有 transform，配合下面那条 :active 的 scale 用。
+   * 1.5.2 第五轮把按压缩放整条删掉了（原因见下方），
+   * 这里如果继续留着 transform，就成了一条「永远等不到变化」的过渡声明 ——
+   * 读代码的人会以为这行还会动。现在只留 background。
+   */
+  transition:background var(--dur) var(--ease);
+}
+/*
+ * 折叠头**不做**按压缩放（1.5.2 第五轮，用户反馈「被折叠的那几个设置不需要按压动画」）。
+ *
+ * 有 :active 的是 .grp-head 这一条；它原来写 `transform:scale(.985)`，
+ * 加上 .grp-head 自己的 transition 里带 transform，按下时整张卡片会缩一圈。
+ *
+ * 为什么该去掉而不是调小幅度：
+ *   · 按压缩放是**按钮**语汇，表达的是「这一下点到了某个动作」。
+ *     而这个折叠头的语义是**容器开合**——它下面会长出一整块内容，
+ *     缩放表达不了这件事，反而像「按钮被按下去」的廉价反馈；
+ *   · 整张卡片缩 1.5%，卡片里有图标、两行字、箭头，这些东西一起动，
+ *     用户读到的是「页面抖了一下」，不是「我按到了」；
+ *   · 而且这一行的反馈已经由箭头 180° 旋转 + 下方展开动画表达，
+ *     再叠一层缩放属于三重反馈，喧哗。
+ *
+ * 注意这不是「删掉所有反馈」：焦点环（:focus-visible）保留，
+ * 键盘/无障碍用户仍然能看到当前位置。
+ */
+.grp-head:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+/*
+ * 箭头：用 i-chev-down，收起时朝下（"可以展开"），展开时转 180° 朝上。
+ * 不用 chev-right，因为这一行的语义是"往下长出内容"，不是"进二级页面"。
+ */
+.grp-head .grp-chev{width:14px;height:14px;flex:none;opacity:.55;
+  transition:transform var(--dur) var(--ease)}
+.grp-open>.grp-head .grp-chev{transform:rotate(180deg)}
+/*
+ * 展开时折叠头与内容连成一体：头部的下方圆角收平。
+ * 不收平的话，头是圆角卡片、下面是另一张圆角卡片，中间露出一道
+ * 背景色的缝 —— 看起来像两个不相干的块，而不是"头 + 它管的那些设置"。
+ */
+.grp-open>.grp-head{border-radius:18px 18px 0 0}
+/*
+ * 折叠体的高度过渡。
+ *
+ * 两端必须是**同一种**轨道函数（minmax(0,0fr) / minmax(0,1fr)）——
+ * 一端裸 0fr、一端 1fr 时 Chrome 认为轨道结构变了、不做插值，
+ * 会一帧跳到终态（表现为「没有展开动画」）。
+ * 裸 0fr 还有另一个坑：flex 轨道最小尺寸是 min-content，
+ * 卡片里的 padding 不受 min-height 约束，会留一道残留高度。
+ * 这两条都是 1.5.0 手风琴实测踩出来的（见 components.css 的长注释）。
+ */
+.grp-body{display:grid;grid-template-rows:minmax(0,0fr);
+  transition:grid-template-rows var(--dur-l) var(--ease)}
+.grp-body.open{grid-template-rows:minmax(0,1fr)}
+.grp-body>div{overflow:hidden;min-height:0}
+/*
+ * 展开后内容卡片的上圆角收平，与折叠头的下圆角拼成一张卡。
+ * 用 .grp-body 的后代选择器覆盖 .set-card 的 18px。
+ */
+.grp-open>.grp-body .set-card{border-radius:0 0 18px 18px}
+/* 过渡期间才开 will-change，常驻会让浏览器为一个折叠元素保留合成层 */
+.grp-body{contain:layout paint}
+.grp-body.open{will-change:grid-template-rows}
+
 .set-card{border-radius:18px;overflow:hidden;--set-pad-l:14px}
 .set-row{display:flex;align-items:center;gap:12px;padding:13px 14px;min-height:52px}
 /*
@@ -1798,14 +1896,63 @@ html.no-karaoke .lyric .ln.on{color:var(--text)!important}
  * 这一条写在 components.css 的 .acc-slot 规则里（它归预览管，不归这里）。
  */
 .set-row~.set-row{border-top:1px solid var(--line)}
-.set-row .tx{flex:1;min-width:0}
-.set-row .tx b{display:block;font-size:12.5px;font-weight:520}
-.set-row .tx span{display:block;font-size:10px;color:var(--text3);margin-top:3px;line-height:1.5}
+/*
+ * 1.5.2 第二轮：分组折叠头（.grp-head）与设置行（.set-row）**共用**这一组
+ * 排版规则，不是各写一份。
+ *
+ * 为什么必须共用：折叠头的整个设计意图就是「让它看起来像一个设置项」
+ * （见上面 grp-head 那段注释）。如果两边的字号 / 图标尺寸各写一份，
+ * 以后调其中一处就会让两者差半像素 —— 那种偏差在界面上读出来就是
+ * 「这张卡片有点不对劲」，但没人能说清哪里不对。共用选择器直接消灭这种可能。
+ */
+.set-row .tx,.grp-head .tx{flex:1;min-width:0}
+.set-row .tx b,.grp-head .tx b{display:block;font-size:12.5px;font-weight:520}
+/*
+ * ===== 1.5.2 第六轮：副标题必须能截断，不能溢出到右侧「查看 ›」上 =====
+ *
+ * 用户报的现象（截图）：设置页「软件日志」那一行，副标题显示的是日志文件的
+ * **完整路径** `/storage/emulated/0/Android/data/com.ripple.app/files/Download/Ripple-log.txt`，
+ * 而这一行没有宽度约束 —— 长路径直接顶到右侧，和「查看 ›」叠字，
+ * 看起来像两行字互相压着。
+ *
+ * 根因有两层，都要修：
+ *   ① 这一条规则只给了 font-size / color / margin-top，**没有 overflow 处理**。
+ *      `.tx` 上虽然有 `min-width:0`（flex 子项能收缩的必要条件），
+ *      但那只是让容器肯收缩；子元素里的文本本身仍需显式截断，
+ *      否则它会按内容自然宽度撑出去，把右边的 .val 挤到外面或叠上来。
+ *   ② 副标题的内容本身也不该放完整路径（见 app.js 里 showLog 的改动）。
+ *
+ * 这里用「单行省略」而不是换行：这一行的语义是**说明**，说明过长时
+ * 让人一眼看出"还有更多"（省略号）比折成三行把整张卡片撑高更合适，
+ * 而完整内容点进弹窗就能看到。
+ *
+ * 为什么同时写 width:100%：span 是 block，但在 flex 容器里它的可用宽度
+ * 由父级 .tx 决定；不加这条在部分 WebView 上 block 子元素会按 max-content
+ * 参与计算，省略号不生效（这条在真机上是会踩到的）。
+ */
+.set-row .tx span,.grp-head .tx span{display:block;font-size:10px;color:var(--text3);margin-top:3px;line-height:1.5;
+  width:100%;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+/*
+ * 「软件日志」那一行的副标题是**路径**，不是普通说明文字。
+ *
+ * 路径里没有天然断点（没有空格、`/` 在长串中间），普通 ellipsis 会把它
+ * 从尾巴截掉 —— 保留下来的是 `/storage/emulated/0/Android/data/...`，
+ * 而用户真正想看的文件名 `Ripple-log.txt` 反而被截没了。
+ * 用 `direction:rtl` 让截断发生在**开头**：显示成 `…/Download/Ripple-log.txt`，
+ * 末尾的文件名完整保留。这是显示路径的常规做法。
+ *
+ * 必须配 `text-align:left` 兜回来：rtl 会把文本整体右对齐，
+ * 那会和左边的图标错位。只借它「截断发生在哪一端」这一个行为。
+ * 用 unicode-bidi 保证路径里的拉丁字母/数字顺序不被 rtl 打乱。
+ */
+.set-row .tx span.path,#logHint{
+  direction:rtl;text-align:left;unicode-bidi:plaintext}
 .set-row .val{font-size:11px;color:var(--text3);white-space:nowrap;display:flex;align-items:center;gap:4px}
 .set-row .val svg{width:13px;height:13px;opacity:.6}
-.set-row .ic{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;flex:none;
+.set-row .ic,.grp-head .ic{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;flex:none;
   background:var(--panel);border:1px solid var(--line);color:var(--text2)}
-.set-row .ic svg{width:15px;height:15px}
+.set-row .ic svg,.grp-head .ic svg{width:15px;height:15px}
 
 /* 开关
  * 它现在是 <button role="switch">，不再是 label：label 天生没有按钮外观，

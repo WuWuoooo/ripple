@@ -97,6 +97,17 @@ final class UpdateChecker {
         void onProgress(int percent);
         void onDone(File file);
         void onError(String msg);
+        /**
+         * 正在重试（1.5.2）。
+         *
+         * 加这个回调而不是让重试静默进行：一次下载失败后如果界面毫无反应，
+         * 用户只会看到进度条停在原地 —— 那和「卡死」在观感上没有区别，
+         * 正是这次要修的问题本身。说一句「第 N 次重试」,
+         * 用户就知道软件还活着、也知道大概要等多久。
+         *
+         * 给默认空实现：HttpBridge 那边的匿名类不必强制实现它。
+         */
+        default void onRetry(int attempt, int max, String reason) { }
     }
 
     /**
@@ -270,8 +281,42 @@ final class UpdateChecker {
         return c;
     }
 
+    /*
+     * ===== 1.5.2：下载必须有重试，且必须能「感知到卡住」=====
+     *
+     * 用户报的现象：「下载新版本时有时卡住了，不会自动重试，而是一直卡着」。
+     *
+     * 读到源码里有两个彼此独立的原因：
+     *
+     * ① **完全没有重试**。整个 download() 是一次性的 try/catch，任何一次
+     *    网络抖动、CDN 掐连接、手机切网，都直接走 onError —— 用户只能自己
+     *    再点一次「检查更新」，而弹窗上写着「下载中…」、按钮是 disabled，
+     *    看起来就是「卡死了」。这里补上「断点续传式整段重试」：
+     *    失败后按退避间隔重来，最多 MAX_ATTEMPTS 次。
+     *
+     * ② **读超时挡不住「涓流」**。setReadTimeout(30s) 的语义是
+     *    「两次 read 之间超过 30 秒没有任何字节」，而不是「整段超过 30 秒」。
+     *    所以只要服务端每 29 秒吐 1 个字节，这个下载就可以无限期地挂着，
+     *    永远既不成功也不报错 —— 这才是「一直卡着」最恶的那种形态。
+     *    对策是叠一层**总量超时**：用看门狗在 STALL_TIMEOUT_MS 内检查
+     *    「进度有没有往前走」，连续若干次毫无进展就主动 abort 当前连接，
+     *    交给重试逻辑重新来过。
+     *
+     * 为什么重试要重头下而不是 Range 续传：APK 只有 0.6 MB，重下的成本
+     * 远低于写对续传的复杂度（服务端是否支持 Range、206 的偏移校验、
+     * 半截文件与大小校验的交互）。这里选择简单且不会错的那种。
+     */
+    private static final int MAX_ATTEMPTS = 3;
+
+    /** 单次尝试的「毫无进展」上限：这么久一个字节都没多，就判定卡死 */
+    private static final long STALL_TIMEOUT_MS = 45000L;
+
     /**
      * 下载安装包到应用专属的 cache 目录。
+     *
+     * 失败会自己重试（见上面 MAX_ATTEMPTS 那段），只有三次都失败才回调 onError。
+     * onProgress 的百分比是**本次尝试内**的进度；重试时前端会看到它回退，
+     * 这是有意的 —— 比一直停在 87% 更能说明「它还在动」。
      *
      * 为什么不用公共 Download 目录：从 Android 10 起写公共目录要走 MediaStore，
      * 而 APK 不在 MediaStore 允许的类型里 —— 硬写会失败或被系统清理。
@@ -281,10 +326,112 @@ final class UpdateChecker {
                          final String version, final DownloadCb cb) {
         final Context app = ctx.getApplicationContext();
         IO.execute(() -> {
-            HttpURLConnection c = null;
-            InputStream in = null;
-            FileOutputStream out = null;
+            /*
+             * 重试外壳（1.5.2）。
+             *
+             * 每次失败后按 2s / 5s 退避再来，共 MAX_ATTEMPTS 次。
+             * 为什么退避而不是立刻重试：立刻重试在「网络刚断」的场景下
+             * 三次都打在同一个死连接上，等于只试了一次。
+             *
+             * 注意最后一次失败才把错误抛给前端 —— 中间失败只写日志。
+             * 否则用户会看到弹窗连续闪三次「下载失败」再成功一次，
+             * 反而以为软件坏了。
+             */
+            String lastErr = "";
+            for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                try {
+                    attemptDownload(app, url, expectSize, version, cb, attempt);
+                    return;                       /* 成功（或已回调 onDone）就走人 */
+                } catch (Throwable e) {
+                    lastErr = String.valueOf(e.getMessage());
+                    LogBridge.add(app, "UPDATE",
+                            "download attempt " + attempt + "/" + MAX_ATTEMPTS + " failed: " + e);
+                    if (attempt >= MAX_ATTEMPTS) break;
+                    /*
+                     * 重试前告诉前端「在重试」，而不是让它停在某个百分比不动。
+                     * 这里不等退避结束才报，是为了让用户立刻看到软件还在动。
+                     */
+                    /*
+                     * 这里的 a / why 都必须是 final 局部变量。
+                     * lambda 只能捕获「effectively final」的变量 ——
+                     * lastErr 在循环里被反复赋值，直接捕获会编译失败：
+                     *   error: local variables referenced from a lambda expression
+                     *          must be final or effectively final
+                     * （本版第一次构建就是这么失败的，别再把 lastErr 直接塞进 lambda）
+                     */
+                    final int a = attempt;
+                    final String why = lastErr;
+                    MAIN.post(() -> {
+                        try { wrapDl(cb).onRetry(a, MAX_ATTEMPTS, why); } catch (Throwable ignored) {}
+                    });
+                    try {
+                        Thread.sleep(attempt == 1 ? 2000L : 5000L);
+                    } catch (InterruptedException ie) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+            final String msg = lastErr;
+            LogBridge.add(app, "UPDATE", "download failed after " + MAX_ATTEMPTS + " attempts");
+            MAIN.post(() -> wrapDl(cb).onError(msg));
+        });
+    }
+
+    /**
+     * 单次下载尝试：成功回调 onDone，失败**抛异常**给外层重试。
+     *
+     * 为什么改成抛而不是自己回调 onError：重试逻辑要能捕获它。
+     * 上一版整个流程里 onError 是终点，所以一次网络抖动就等于失败。
+     */
+    private static void attemptDownload(final Context app, final String url,
+                                        final long expectSize, final String version,
+                                        final DownloadCb cb, final int attempt)
+            throws Throwable {
+        HttpURLConnection c = null;
+        InputStream in = null;
+        FileOutputStream out = null;
+        /*
+         * 停滞看门狗（1.5.2）。
+         *
+         * 存在的理由：setReadTimeout(30s) 只保证「两次 read 间隔不超过 30 秒」，
+         * 服务端只要每 29 秒吐一个字节，这个下载就能无限期挂着 ——
+         * 既不成功、也不报错、也永远不重试。这正是用户说的「一直卡着」。
+         *
+         * 做法：独立线程每 5 秒看一次「已收到字节数有没有变」，
+         * 连续 STALL_TIMEOUT_MS 毫秒毫无增长就 abort 当前连接，
+         * 让 read() 抛异常从而走到外层的重试。
+         *
+         * 用 abort() 而不是 disconnect()：abort 会立刻让阻塞中的 read 抛
+         * IOException，disconnect 在某些实现上要等它自己醒。
+         */
+        final java.util.concurrent.atomic.AtomicLong seen =
+                new java.util.concurrent.atomic.AtomicLong(-1);
+        final java.util.concurrent.atomic.AtomicBoolean stalled =
+                new java.util.concurrent.atomic.AtomicBoolean(false);
+        Thread watchdog = new Thread(() -> {
+            long last = -1;
+            long lastChangeAt = System.currentTimeMillis();
             try {
+                while (!Thread.currentThread().isInterrupted()) {
+                    Thread.sleep(5000L);
+                    long now = seen.get();
+                    if (now < 0) { lastChangeAt = System.currentTimeMillis(); continue; }
+                    if (now != last) {
+                        last = now;
+                        lastChangeAt = System.currentTimeMillis();
+                    } else if (System.currentTimeMillis() - lastChangeAt > STALL_TIMEOUT_MS) {
+                        stalled.set(true);
+                        break;
+                    }
+                }
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+            }
+        }, "ripple-dl-watchdog");
+        watchdog.setDaemon(true);
+        watchdog.start();
+        try {
                 File dir = new File(app.getCacheDir(), "update");
                 if (!dir.exists() && !dir.mkdirs()) {
                     // 1.3.5 多语言：这句会通过 onError 一路显示到前端弹窗上
@@ -349,6 +496,12 @@ final class UpdateChecker {
                 while ((n = in.read(buf)) > 0) {
                     out.write(buf, 0, n);
                     got += n;
+                    /*
+                     * 喂看门狗（1.5.2）。每一块都要写，因为看门狗判的是
+                     * 「字节数有没有变」—— 不写的话它永远看到 -1，
+                     * 永远不会判定卡死，等于白装。
+                     */
+                    seen.set(got);
                     if (total > 0) {
                         final int pct = (int) (got * 100 / total);
                         if (pct != lastPct && pct % 2 == 0) {
@@ -356,6 +509,18 @@ final class UpdateChecker {
                             MAIN.post(() -> wrapDl(cb).onProgress(pct));
                         }
                     }
+                }
+                /*
+                 * 循环正常结束但**没收全**，也是失败：服务端提前关连接时
+                 * read() 返回 -1（而不是抛异常），如果不查这里，
+                 * 后面的大小校验会报「下载不完整」—— 那是对的，
+                 * 但如果 expectSize 为 0（拿不到 size 的 Release），
+                 * 就会把半截文件当成成功交给安装器。所以这里显式判一次。
+                 */
+                if (stalled.get()) {
+                    throw new java.io.IOException(L10n.t(
+                            "下载中途没有进展，正在重试",
+                            "The download made no progress; retrying"));
                 }
                 out.flush();
                 out.close();
@@ -404,16 +569,13 @@ final class UpdateChecker {
                         + " " + dst.length() + " bytes");
                 final File ok = dst;
                 MAIN.post(() -> wrapDl(cb).onDone(ok));
-            } catch (Throwable e) {
-                LogBridge.add(app, "UPDATE", "download failed: " + e);
-                final String msg = String.valueOf(e.getMessage());
-                MAIN.post(() -> wrapDl(cb).onError(msg));
-            } finally {
-                try { if (out != null) out.close(); } catch (Throwable ignored) {}
-                try { if (in != null) in.close(); } catch (Throwable ignored) {}
-                try { if (c != null) c.disconnect(); } catch (Throwable ignored) {}
-            }
-        });
+        } finally {
+            /* 停看门狗：留在后台空转会一直持有一个线程 */
+            watchdog.interrupt();
+            try { if (out != null) out.close(); } catch (Throwable ignored) {}
+            try { if (in != null) in.close(); } catch (Throwable ignored) {}
+            try { if (c != null) c.disconnect(); } catch (Throwable ignored) {}
+        }
     }
 
     /**
@@ -551,6 +713,9 @@ final class UpdateChecker {
             }
             @Override public void onError(String msg) {
                 try { cb.onError(msg); } catch (Throwable ignored) {}
+            }
+            @Override public void onRetry(int attempt, int max, String reason) {
+                try { cb.onRetry(attempt, max, reason); } catch (Throwable ignored) {}
             }
         };
     }

@@ -67,6 +67,19 @@
     lastTrackId: '',
     lastPosition: 0,
     lastQueue: [],
+    /*
+     * 队列的**曲目快照**（1.5.2）。
+     *
+     * 为什么需要它：lastQueue 里只有 id，重启后靠 findTrack() 一个个找回来。
+     * 而在线曲目只有「真的播过」才会进 onlineCache（上限 60），
+     * 于是「播一首就退出」时，那个 30 首的在线歌单重启后只能还原出 1 首 ——
+     * 这就是用户报的「退出重进时上次播放的歌单会消失，只剩一首歌」。
+     *
+     * 快照只存展示与重播必需的字段（约 120 字节/首），200 首约 24KB，
+     * 对 localStorage 可接受；超过 200 首的部分本来也不会被保存。
+     * 恢复时**快照优先**，快照里没有的才退回 findTrack()。
+     */
+    lastQueueTracks: [],
     /* ---------- 状态栏歌词 ---------- */
     sbLyric: false,           // 开关
     sbLocked: true,           // 锁定：不可拖动、不可改
@@ -444,7 +457,7 @@
       /* 布尔项：只接受真正的布尔，其余按"宁可关掉"处理
          （开着一个用户不认识的开关，比关掉更难排查） */
       if (typeof def === 'boolean') { if (typeof v === 'boolean') out[k] = v; return; }
-      /* 数组项（eqCustom / lastQueue）：必须是数组，否则回落默认 */
+      /* 数组项（eqCustom / lastQueue / lastQueueTracks）：必须是数组，否则回落默认 */
       if (Array.isArray(def)) {
         if (Array.isArray(v)) {
           if (def.length && k === 'eqCustom') {
@@ -458,6 +471,35 @@
             const out5 = v.slice(0, def.length).map((n) => (Number.isFinite(Number(n)) ? Number(n) : 0));
             while (out5.length < def.length) out5.push(0);
             out[k] = out5;
+          } else if (k === 'lastQueueTracks') {
+            /*
+             * ===== 1.5.2 第五轮：快照是**对象**数组，不能按字符串过滤 =====
+             *
+             * 这里原来是共用的 `v.filter((x) => typeof x === 'string')`，
+             * 而 lastQueueTracks 的每一项是 `{id, source, neId, title, ...}`
+             * —— 一个对象，永远不等于 'string'。于是**每一项都被滤掉**，
+             * 整个快照变成空数组。
+             *
+             * 这个 bug 让 1.5.2 上一轮「退出重进歌单不再消失」的修复
+             * **实际上没有生效**：写进去是好的（rememberProgress 里 snap
+             * 是对象数组，落盘正常），读回来变成 []，restoreLast() 拿到的
+             * lastQueueTracks 恒为空，只能退回 findTrack(id) 那套老逻辑 ——
+             * 而在线曲目只有播过才进 onlineCache，「播一首就退出」时
+             * 29 首全部还原失败，队列塌成 1 首。
+             *
+             * 这正是用户这一轮报的第 4 条「心动模式退出重进歌单变成新的」：
+             * 心动队列是 applyHeartMode 现生成的，队列里绝大多数是没播过的
+             * 在线曲目 → 快照被清空 → 重启后只能靠 findTrack 找回正在播的
+             * 那一首 → 队列塌成 1 首 → 而 playMode 还记着 'heart'，
+             * 切歌时 needmore 一触发，又拉一批新的心动歌进来。
+             * 用户看到的不是「上次那个歌单」，就是一个「新歌单」。
+             *
+             * 过滤规则改成「必须是带字符串 id 的对象」，与 load() 里
+             * KEY_PROGRESS 那一路（`typeof x.id === 'string'`）同一判据 ——
+             * 两条读取路径必须用同一套规则，否则会变成「小键读得进、
+             * 整份读不进」这种只在特定时机复现的鬼问题。
+             */
+            out[k] = v.filter((x) => x && typeof x === 'object' && typeof x.id === 'string');
           } else {
             out[k] = v.filter((x) => typeof x === 'string');
           }
@@ -545,6 +587,15 @@
       if (prog && typeof prog === 'object') {
         if (Number(prog.lastPosition) >= 0) this.state.settings.lastPosition = Number(prog.lastPosition);
         if (Array.isArray(prog.lastQueue)) this.state.settings.lastQueue = prog.lastQueue.filter((x) => typeof x === 'string');
+        /*
+         * 1.5.2：曲目快照也读回来。这里不做字段校验太细的过滤 ——
+         * 恢复端的 tracksFromIds 会再核一次每个对象有没有 id，
+         * 两层都写死严格规则的话，加一个字段就要改两处。
+         */
+        if (Array.isArray(prog.lastQueueTracks)) {
+          this.state.settings.lastQueueTracks = prog.lastQueueTracks.filter(
+            (x) => x && typeof x === 'object' && typeof x.id === 'string');
+        }
         if (Number(prog.queueIndex) >= 0) this.state.settings.queueIndex = Number(prog.queueIndex);
       }
       return this.state;
@@ -617,6 +668,13 @@
           lastTrackId: prog.lastTrackId || '',
           lastPosition: Number(prog.lastPosition) || 0,
           lastQueue: Array.isArray(prog.lastQueue) ? prog.lastQueue.slice(0, 200) : [],
+          /*
+           * 1.5.2：连同曲目快照一起写。只写 id 的后果见 DEFAULTS 里
+           * lastQueueTracks 那段说明 —— 在线歌单重启后只剩一首。
+           * 每首只留展示与重播必需的字段，不存 lyric / src（直链会过期）。
+           */
+          lastQueueTracks: Array.isArray(prog.lastQueueTracks)
+            ? prog.lastQueueTracks.slice(0, 200) : [],
           queueIndex: Number(prog.queueIndex) || 0,
         }));
         this._progFailed = false;
@@ -804,9 +862,43 @@
     },
     /** 曾经播放过的在线曲目（无直链，播放时重新解析） */
     cached() {
-      // 老版本存下的缓存没有 source 字段，这里补齐，避免恢复时判不出是在线曲目
+      /*
+       * ===== 1.5.2 第五轮：必须返回**副本**，不能把存档里的对象原样递出去 =====
+       *
+       * 原来是 `t.source === 'online' ? t : Object.assign(...)` —— 在线项
+       * 直接把 state.onlineCache 里的**同一个对象引用**交出去。
+       * 调用方拿到它之后会往上写 `src` / `srcAt`（playOnline 就是这么做的，
+       * 见 app.js 的 `track.src = got.url; track.srcAt = Date.now()`），
+       * 而这个对象就是存档里那一份 —— 下一次 Store.save() 落盘时，
+       * 那个**过期直链连同它的 srcAt 一起被写进了 localStorage**。
+       *
+       * 用户这一轮报的第 1 条「播放时偶现失声 无法播放音乐」，
+       * 真机日志里留下了铁证：
+       *
+       *   19:21:19.139  PLAY: load() Normal no more (sped up) autoplay=false
+       *   19:21:19.598  PLAY: media error code=4 msg=...Format error
+       *   19:21:20.339  PLAY: sourcefail: ... hasSrc=true trial=false
+       *                 **age=46671s**
+       *
+       * `autoplay=false` + 出现在启动 2 秒内 = 这条是 restoreLast() 走的。
+       * 而 age 46671 秒 ≈ 13 小时 —— 进程才刚起来 2 秒，本会话根本不可能
+       * 写出这么老的 srcAt。唯一的解释是：它来自**上一轮会话落盘的存档**。
+       * 网易云直链大约 15~20 分钟就失效，13 小时前的地址必然 404/格式错误，
+       * 元素直接 code=4。日志紧接着出现
+       *   「retry with fresh src」→「ONLINE: resolve ...」→ 20 秒后才出声，
+       * 就是用户听到的那段「偶现失声」。
+       *
+       * 为什么以前没暴露：1.4.x 的 restoreLast 直接走 findTrack 拿曲目、
+       * 不碰 onlineCache 的引用；1.5.2 上一轮为了修「歌单只剩一首」加了
+       * lastQueueTracks 快照，恢复路径变多、拿到缓存对象的机会也变多。
+       *
+       * 修法：**所有**返回都给一份浅拷贝（不只是非 online 那一支）。
+       * 这样调用方无论怎么改它拿到的对象，都碰不到 state.onlineCache 里那份，
+       * 也就不会把一次性直链写进长期存档。
+       * 浅拷贝足够：src/srcAt/format 都是标量，没有嵌套结构需要深拷。
+       */
       return (this.state.onlineCache || []).map((t) => (
-        t.source === 'online' ? t : Object.assign({}, t, { source: 'online' })
+        Object.assign({}, t, { source: 'online' })
       ));
     },
     byId(id) {
