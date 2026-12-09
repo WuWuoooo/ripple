@@ -671,11 +671,32 @@ public class HttpBridge {
         long sz = 0;
         try { sz = Long.parseLong(String.valueOf(expectSize).trim()); } catch (Throwable ignored) {}
         LogBridge.add(ctx, "UPDATE", "downloadUpdate: " + version + " " + url);
+        /*
+         * 1.5.3 · D-5：进入下载就把待安装槽位清掉。
+         *
+         * pendingApk 是 static 字段，跨下载会话存活。旧实现只在 onDone 里赋值、
+         * 从不失效，于是「上一次成功下好旧包 → 这次三次重试全失败」时，
+         * pendingApk 仍然指着那个旧包；失败弹窗上的「重试下载」按钮如果被
+         * 用户理解成「继续安装」，installUpdate() 就会把**旧版本**装回去
+         * （versionCode 甚至可能比当前还低，装必失败，或者同版本重装）。
+         * 在入口清空之后，这种「指向历史产物」的状态不可能存在：
+         * 本次会话没有 onDone，就没有任何可安装的包。
+         */
+        pendingApk = null;
         UpdateChecker.download(ctx, url, sz, version == null ? "new" : version,
                 new UpdateChecker.DownloadCb() {
                     @Override
                     public void onProgress(int percent) {
                         try {
+                            /*
+                             * 1.5.3 · D-6：percent == -1 表示「总量未知」。
+                             *
+                             * 旧实现只透传 0~100，而原生侧在拿不到 Content-Length
+                             * 时一次都不推 → 进度条永远 0%。现在原生会推 -1，
+                             * 这里原样透传，由前端切「不确定进度」样式
+                             * （见 app.js 的 __rippleUpdateProgress 补丁）。
+                             * 原生不做判断、前端不做猜测，语义只有一处定义。
+                             */
                             act.runJs("window.__rippleUpdateProgress && "
                                     + "window.__rippleUpdateProgress(" + percent + ")");
                         } catch (Throwable ignored) {}
@@ -706,12 +727,27 @@ public class HttpBridge {
                         }
                     }
 
+                    /**
+                     * 三次都失败后的终点（1.5.3 · D-4）。
+                     *
+                     * attempts 是**实际**尝试次数：原生侧退避被中断时可能只跑了
+                     * 1 次。旧实现里前端文案写死「已自动重试 3 次」，与实际脱钩；
+                     * 现在把 n 一起送上去，前端用 d.attempts（老 APK 的 JS 用
+                     * `|| 3` 兜底，见 app.js 的 patch）。
+                     */
                     @Override
-                    public void onError(String msg) {
+                    public void onError(String msg, int attempts) {
                         try {
+                            /*
+                             * 1.5.3 · D-5：失败即失效 pendingApk。
+                             * 理由见方法入口那段注释 —— 失败之后「可安装的包」
+                             * 这个概念必须归零，否则下一次点安装会装旧版本。
+                             */
+                            pendingApk = null;
                             JSONObject o = new JSONObject();
                             o.put("ok", false);
                             o.put("error", msg == null ? "" : msg);
+                            o.put("attempts", attempts);
                             act.runJs("window.__rippleUpdateDownloaded && "
                                     + "window.__rippleUpdateDownloaded(" + o + ")");
                         } catch (Throwable ignored) {}
@@ -724,6 +760,11 @@ public class HttpBridge {
                      * 但如果网页完全不知道，进度条就停在失败那一刻的百分比，
                      * 用户看到的仍然是「卡住」。所以每次重试都要推一条上去，
                      * 让界面能说「第 2/3 次重试」。
+                     *
+                     * 1.5.3 · D-7：reason 现在是**归类文案**（网络错误 /
+                     * 校验失败 / 写入失败 / 下载停滞），不是异常原文。
+                     * 异常原文只进原生 LogBridge —— 它是系统英文原话，
+                     * 送进中文「软件日志」弹窗属于 1.5.0 H-1 禁止的那种混排。
                      */
                     @Override
                     public void onRetry(int attempt, int max, String reason) {
@@ -734,6 +775,46 @@ public class HttpBridge {
                             o.put("reason", reason == null ? "" : reason);
                             act.runJs("window.__rippleUpdateRetry && "
                                     + "window.__rippleUpdateRetry(" + o + ")");
+                        } catch (Throwable ignored) {}
+                    }
+
+                    /**
+                     * 1.5.3 · D-3：退避期间的倒计时心跳。
+                     *
+                     * 旧实现只有 onRetry 一条静态文案，接下来 5 秒界面完全静止。
+                     * 现在每 500ms 推一次剩余毫秒，前端画「还剩 3 秒」这类反馈。
+                     *
+                     * 为什么单独一条回调而不是复用 onRetry：语义不同 ——
+                     * onRetry 是「这次失败了，要重试」，onRetryTick 是
+                     * 「还在等，还剩多久」。混在一条里前端要靠猜（比如
+                     * remainingMs > 0 才算 tick），等于把契约藏在数值约定里。
+                     */
+                    @Override
+                    public void onRetryTick(int attempt, int max, long remainingMs) {
+                        try {
+                            JSONObject o = new JSONObject();
+                            o.put("attempt", attempt);
+                            o.put("max", max);
+                            o.put("remainMs", remainingMs);
+                            act.runJs("window.__rippleUpdateRetryTick && "
+                                    + "window.__rippleUpdateRetryTick(" + o + ")");
+                        } catch (Throwable ignored) {}
+                    }
+
+                    /**
+                     * 1.5.3 · D-3：退避结束、重新开始下载。
+                     *
+                     * 与 onRetryTick 配对。没有它的话，倒计时停在 0 秒之后
+                     * 界面不会有任何变化，用户会以为卡在最后一秒了。
+                     */
+                    @Override
+                    public void onRetryResume(int attempt, int max) {
+                        try {
+                            JSONObject o = new JSONObject();
+                            o.put("attempt", attempt);
+                            o.put("max", max);
+                            act.runJs("window.__rippleUpdateRetryResume && "
+                                    + "window.__rippleUpdateRetryResume(" + o + ")");
                         } catch (Throwable ignored) {}
                     }
                 });
@@ -762,6 +843,71 @@ public class HttpBridge {
             } catch (Throwable ignored) {}
             return;
         }
+        /*
+         * 1.5.3 · D-5：安装前再验一次「这真是能装的包」。
+         *
+         * 为什么下载流程已经校验过大小，这里还要再验：
+         *   · pendingApk 是 static，可能指向**上一次会话**下好的文件，
+         *     而 cache 目录会被系统在存储紧张时清理（Android 对 cache 的
+         *     清理不做通知）→ 拿到的是一个 0 字节或残缺的文件；
+         *   · 上一轮 onDone 授权出去的 content:// URI 可能还被外部 App 持着，
+         *     而残包清理把底层文件删了 → 安装器报「解析包错误」，用户完全
+         *     看不懂发生了什么。
+         *
+         * 两道判据，都便宜：
+         *   ① 大小 < 100KB → 正常 APK 不可能这么小（本 App 本体约 0.6MB），
+         *      基本就是 HTML 错误页 / 半截文件；
+         *   ② getPackageArchiveInfo 解析 versionCode：
+         *        - 解析失败 → 不是合法 APK（或被截断，zip 目录读不出来）；
+         *        - versionCode 比当前 App 低或相等 → 这是旧包/同版本包，
+         *          装了没有意义，Android 还可能直接拒绝（降级安装）。
+         *
+         * 为什么用 getPackageArchiveInfo 而不是自己解 zip：平台自带、
+         * 只看清单，不解压不执行，是这条链路上最轻且最权威的判据。
+         */
+        final long len = f.length();
+        if (len < 100 * 1024) {
+            LogBridge.add(ctx, "UPDATE", "installUpdate: 包太小 " + len + " 字节，拒绝安装");
+            pendingApk = null;
+            try {
+                act.runJs("window.__rippleUpdateInstallResult && "
+                        + "window.__rippleUpdateInstallResult(false,'"
+                        + L10n.t("安装包不完整，请重新下载", "The package is incomplete; download it again")
+                        + "')");
+            } catch (Throwable ignored) {}
+            return;
+        }
+        final android.content.pm.PackageInfo pi = archiveInfo(ctx, f);
+        if (pi == null) {
+            LogBridge.add(ctx, "UPDATE", "installUpdate: 无法解析安装包清单，拒绝安装");
+            pendingApk = null;
+            try {
+                act.runJs("window.__rippleUpdateInstallResult && "
+                        + "window.__rippleUpdateInstallResult(false,'"
+                        + L10n.t("安装包已损坏，请重新下载", "The package is corrupted; download it again")
+                        + "')");
+            } catch (Throwable ignored) {}
+            return;
+        }
+        final int cur = UpdateChecker.currentCode(ctx);
+        if (pi.versionCode <= cur) {
+            /*
+             * 注意：这里**不删文件**。只是拒绝装 —— 用户可能正想重装同版本
+             * 来修故障（虽然本 App 没提供这个入口，但删了就更没法救了）。
+             * 只把「待安装」槽位失效，避免他反复点到同一个旧包。
+             */
+            LogBridge.add(ctx, "UPDATE", "installUpdate: 版本不高于当前 "
+                    + pi.versionCode + " <= " + cur + "，拒绝安装");
+            pendingApk = null;
+            try {
+                act.runJs("window.__rippleUpdateInstallResult && "
+                        + "window.__rippleUpdateInstallResult(false,'"
+                        + L10n.t("这个安装包不比当前版本新，请重新检查更新",
+                        "This package is not newer than the current version; check for updates again")
+                        + "')");
+            } catch (Throwable ignored) {}
+            return;
+        }
         act.runOnUiThread(() -> {
             try {
                 UpdateChecker.install(act, f);
@@ -778,6 +924,26 @@ public class HttpBridge {
                 } catch (Throwable ignored) {}
             }
         });
+    }
+
+    /**
+     * 读一个 APK 文件内的清单（1.5.3 · D-5）。
+     *
+     * 抽成独立方法而不是内联，是为了让两件事一眼可见：
+     *   ① `getPackageArchiveInfo(path, flags)` 从 API 1 就有，不必按版本分支；
+     *   ② 它是**只读元数据**（平台解析 APK 的 AndroidManifest），
+     *      不安装、不解压、不执行任何代码，解析 0.6MB 的包是毫秒级，
+     *      所以 installUpdate 里不另开线程。
+     *
+     * @return 解析失败（不是 APK、被截断、zip 损坏）或字段缺失时返回 null
+     */
+    private static android.content.pm.PackageInfo archiveInfo(Context c, File f) {
+        try {
+            return c.getPackageManager().getPackageArchiveInfo(f.getAbsolutePath(), 0);
+        } catch (Throwable e) {
+            LogBridge.add(c, "UPDATE", "getPackageArchiveInfo failed: " + e);
+            return null;
+        }
     }
 
     /** 当前版本信息（网页侧显示用；比读 version.js 更准，因为来自安装包本身） */

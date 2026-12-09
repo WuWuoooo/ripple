@@ -75,8 +75,27 @@
      * 于是「播一首就退出」时，那个 30 首的在线歌单重启后只能还原出 1 首 ——
      * 这就是用户报的「退出重进时上次播放的歌单会消失，只剩一首歌」。
      *
-     * 快照只存展示与重播必需的字段（约 120 字节/首），200 首约 24KB，
-     * 对 localStorage 可接受；超过 200 首的部分本来也不会被保存。
+     * 快照只存展示与重播必需的字段，**但别拿「约 120 字节/首、200 首约 24KB」
+     * 这个旧估值当依据** —— 那是审查 1.5.2 的 S-4 揪出来的假数字，实测差了
+     * 一倍以上。本机 2026-12-09 用真实字段值与真实封面 URL 造 200 首量过
+     * （脚本：按 netease.js 的 mapSong 产物形态 + cover(picUrl, 500) 的
+     * `?param=500y500` 产物，再走 app.js 的 queueSnap 挑字段）：
+     *
+     *   · 典型（中文歌名 / 多艺人 / 真实 86 字节封面）：54600 字节 ≈ 53.3 KiB，273 字节/首
+     *   · 最短（单艺人 / 空专辑）：                      51300 字节 ≈ 50.1 KiB，257 字节/首
+     *   · 最长（超长中文歌名）：                          64152 字节 ≈ 62.6 KiB，321 字节/首
+     *
+     * 也就是说量级是 **50~63 KiB**，不是 24KB。旧注释离真实值差了一倍多，
+     * 原因是当时按「短名字 + 占位封面」估的：把 cover 当 `https://x/y.jpg`
+     * 这种十几字节的串量出来约 37KB，而真实产物是 86 字节的
+     * `https://pN.music.126.net/<24 位 hash>/<18 位 id>.jpg?param=500y500`，
+     * 单这一项就占掉单条的 1/3。中文按 UTF-8 3 字节/字也比按 ASCII 估的大。
+     *
+     * 结论仍然成立（对 localStorage 的 5MB 配额来说 60KB 可接受），但
+     * 「可接受」的余量比旧注释说的小 2 倍多，写清楚实测值是为了让下一个人
+     * 加字段时算得准：QUEUE_SNAP_KEYS 里每多一个 20 字节的字段，200 首就是 +4KB。
+     * 超过 200 首的部分本来也不会被保存（写入侧 saveProgress 与读取侧
+     * coerceSnaps 都封在 200）。
      * 恢复时**快照优先**，快照里没有的才退回 findTrack()。
      */
     lastQueueTracks: [],
@@ -438,6 +457,45 @@
     return out;
   }
 
+  /*
+   * 队列曲目快照（lastQueueTracks）的**统一**收敛函数（审查 1.5.2 的 S-7）。
+   *
+   * 为什么必须抽出来：快照有两条**同时存在**的读取路径，读的是同一种数据 ——
+   *   ① load() 读整份存档 KEY 的 settings.lastQueueTracks，它会经过
+   *      coerceSettings 的数组分支；
+   *   ② load() 读进度小键 KEY_PROGRESS 的 lastQueueTracks，它**绕过**
+   *      coerceSettings，在 load() 里自己写了一段 filter。
+   *
+   * 以前这两处各写一遍判据，注释里自己都写着「加一个字段就要改两处」。
+   * 这不是笔误而是设计缺陷：两处一旦漂移，症状极其刁钻 ——
+   * 小键读得进、整份读不进（或反过来），只在上游某次写入时机不同才复现。
+   * 1.5.2 第五轮那个「快照被静默清空、在线歌单重启后只剩一首」的 bug
+   * 就出在这类「两处各说各话」上（当时是 coerceSettings 一支把对象全滤了）。
+   *
+   * 现在两条路径都调这里，**单一来源**。改一处就是改两条，不存在漏改的可能。
+   *
+   * 判据（只许加强，不许削弱）：
+   *   · 必须是**对象**且非 null、非数组 —— null 会让 x.id 抛 TypeError，
+   *     数组的 id 是 undefined 会被下面的 id 判据滤掉，但显式挡掉更省事；
+   *   · id 必须是**非空字符串** —— 恢复端 tracksFromIds 要拿 id 去 findTrack()，
+   *     数字 id 或空 id 会造出一行空白曲目，点了还播不了。
+   *     空串这一条是 1.5.3 收严的：`typeof '' === 'string'` 为真，旧判据会放它过去，
+   *     队列里就多一行「有卡片、没歌名、点不动」的空行，而且看不出是哪来的。
+   *     写入侧 queueSnap 第一句就是 `if (!t || !t.id) continue`，空 id 从来不会
+   *     被写进快照 —— 所以这条判据收严不会丢任何合法数据。
+   *   · 封顶 200，与写入侧 saveProgress 的 slice(0,200) 对称（S-6）。
+   *     读侧不封顶 = 存档里塞了多少就读多少：实测 2 万条快照的坏存档
+   *     JSON 有 5.8MB，冷启动时整份 parse + 逐条 filter 会直接卡住主线程。
+   *     正常写入永远不超过 200，所以这条上限碰不到任何合法数据。
+   */
+  function coerceSnaps(v) {
+    if (!Array.isArray(v)) return [];
+    return v
+      .filter((x) => x && typeof x === 'object' && !Array.isArray(x)
+        && typeof x.id === 'string' && x.id !== '')
+      .slice(0, 200);
+  }
+
   /**
    * @param {object} saved 存档里的 settings 对象
    * @param {object} [root] 整个存档（用来读 schema 这类**不属于 settings** 的元数据）
@@ -498,10 +556,31 @@
              * KEY_PROGRESS 那一路（`typeof x.id === 'string'`）同一判据 ——
              * 两条读取路径必须用同一套规则，否则会变成「小键读得进、
              * 整份读不进」这种只在特定时机复现的鬼问题。
+             *
+             * ===== 1.5.2 审查的 S-7：上一段说的「同一套规则」当时是**手抄**的 =====
+             *
+             * 上面那段注释已经把「两条路径必须一致」写成了要求，但实现是
+             * 在 coerceSettings 和 load() 里各写了一遍同样的 filter ——
+             * 要求靠人力维持，下一轮加字段必然漏一边。
+             * 现在两处都调 coerceSnaps()（见本文件上方），判据只有一份。
+             * 这里不再内联 filter：内联就等于又开了一条会漂移的分支。
+             *
+             * S-6 也一并在这里修掉：写入侧 saveProgress 有 slice(0,200)，
+             * 读取侧原来没有 —— 存档里塞了多少条就读多少条回来。
+             * 上限也挪进 coerceSnaps，读侧不再自己管。
              */
-            out[k] = v.filter((x) => x && typeof x === 'object' && typeof x.id === 'string');
+            out[k] = coerceSnaps(v);
           } else {
-            out[k] = v.filter((x) => typeof x === 'string');
+            /*
+             * 其余字符串数组（现在只有 lastQueue：一串 id）。
+             *
+             * S-6 的同一个边界：写入侧 saveProgress 对 lastQueue 有
+             * slice(0, 200)，读取侧也必须封顶，否则「写侧封 200、读侧不封」
+             * 这种不对称会让一份被外部污染的存档把几万条 id 整个读进内存
+             * （随后 restoreLast 的 tracksFromIds 还要逐条 findTrack，
+             * 冷启动直接卡住）。上限与写侧、与 coerceSnaps 一致。
+             */
+            out[k] = v.filter((x) => typeof x === 'string').slice(0, 200);
           }
           return;
         }
@@ -552,13 +631,40 @@
     load() {
       let saved = {};
       try { saved = JSON.parse(localStorage.getItem(KEY) || '{}'); } catch (e) { saved = {}; }
+      /*
+       * ===== 审查 1.5.2 的 S-1：JSON.parse('null') 不抛，返回的是 null =====
+       *
+       * 上面那句 try/catch 只挡「**解析失败**」这一种情况。而 `'null'`
+       * 是**合法 JSON**，parse 成功、返回字面 null —— catch 根本不会进。
+       * 紧接着 `saved.settings` 就是 `null.settings` → TypeError，
+       * 而 app.js 的 boot() 里 `Store.load()` 没有 try/catch，
+       * 于是整个启动链在这一行断掉：界面停在 index.html 的初始壳，
+       * 白屏，连错误提示都没有（控制台外什么都看不到）。
+       *
+       * 触发面很窄但后果致命：正常 save() 永远写对象，只有
+       * 手工改存档 / 外部脚本污染 / 极少数 WebView 写一半才出现字面 null。
+       * 概率低不等于可以不管 —— 用户遇到就是「App 打不开了」，而且没有任何
+       * 自救路径（清应用数据是唯一解，等于丢掉全部设置与历史）。
+       *
+       * 修法与下面进度小键的防护（`if (prog && typeof prog === 'object')`）
+       * **同口径**：解析出来不是「真对象」就一律当空存档。
+       * 注意三个反例都不能漏：
+       *   · null        —— S-1 本体，`typeof null === 'object'` 会骗过类型判断；
+       *   · 数组        —— typeof 也是 'object'，`[].settings` 是 undefined，
+       *                    虽然不抛，但会让整份 state 全是默认值，语义上等于
+       *                    「存档没了」却不留任何痕迹，不如归一成 {} 更好排查；
+       *   · 字符串/数字 —— `'x'.settings` 是 undefined（不抛），同理归一。
+       * 归一成 {} 之后所有字段都有兜底默认值，最坏结果只是「设置回默认」，
+       * 比打不开 App 好得多。
+       */
+      if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};
       // 进度小对象独立读取；老版本没有这个键就退回整份 state 里的值
       let prog = null;
       try { prog = JSON.parse(localStorage.getItem(KEY_PROGRESS) || 'null'); } catch (e) { prog = null; }
       /*
        * localStorage 可能被写坏（手工改、版本升级、配额写一半）。
        * 以前这里直接用 saved.history，一旦它变成非数组，
-       * 后面 h.slice() / for...of 就会抛错 → boot 整个失败、界面白屏。
+       * 后面 h.slice() / for..of 就会抛错 → boot 整个失败、界面白屏。
        * 这里逐项兜底成数组。
        */
       const arr = (v) => (Array.isArray(v) ? v : []);
@@ -584,17 +690,39 @@
        * 加载时旧的赢，用户「听着 B、重启回到 A」，lastPosition 也一起被
        * 拽回 A 的进度。lastTrackId 交给整份存档负责即可，那里是即时写的。
        */
-      if (prog && typeof prog === 'object') {
+      /*
+       * `typeof prog === 'object'` 挡不住字面 null（typeof null === 'object'），
+       * 但这里后面每次取字段都是 `Number(prog.x)` / `Array.isArray(prog.x)`，
+       * 对 null 取属性会抛 —— 所以还是补一个 `!prog`。KEY_PROGRESS 的写入方
+       * （saveProgress）永远写对象，字面 null 同样只可能来自外部污染，
+       * 但这条路径的防护要与上面 S-1 同口径，不能一处严一处松。
+       */
+      if (prog && typeof prog === 'object' && !Array.isArray(prog)) {
         if (Number(prog.lastPosition) >= 0) this.state.settings.lastPosition = Number(prog.lastPosition);
-        if (Array.isArray(prog.lastQueue)) this.state.settings.lastQueue = prog.lastQueue.filter((x) => typeof x === 'string');
         /*
-         * 1.5.2：曲目快照也读回来。这里不做字段校验太细的过滤 ——
-         * 恢复端的 tracksFromIds 会再核一次每个对象有没有 id，
-         * 两层都写死严格规则的话，加一个字段就要改两处。
+         * S-6 同一处：读侧也要 slice(0, 200)，与写入侧 saveProgress 对称。
+         * 「写侧封顶、读侧不封顶」= 被污染的存档要塞多少条就读多少条。
+         */
+        if (Array.isArray(prog.lastQueue)) {
+          this.state.settings.lastQueue = prog.lastQueue
+            .filter((x) => typeof x === 'string').slice(0, 200);
+        }
+        /*
+         * 1.5.2：曲目快照也读回来。
+         *
+         * ===== 审查 1.5.2 的 S-7：判据已抽成 coerceSnaps()，别再内联 =====
+         * 本段和下面对应的整份存档一支（coerceSettings → coerceSnaps）
+         * 读的是同一种数据、必须用同一套判据。以前两处各写一遍 filter，
+         * 这里的这句注释当时自己都写着「两层都写死严格规则的话，加一个字段
+         * 就要改两处」—— 那就是 S-7 指出的设计缺陷：要求靠注释维持。
+         * 现在两处都调 coerceSnaps()，判据与 200 上限都只有一份。
+         *
+         * 那条「不做字段校验太细的过滤，恢复端 tracksFromIds 会再核一次」
+         * 的考虑仍然成立：coerceSnaps 只保证「是对象 + 有字符串 id」，
+         * 不校验 title/cover 这类展示字段是否存在（缺了自然显示占位）。
          */
         if (Array.isArray(prog.lastQueueTracks)) {
-          this.state.settings.lastQueueTracks = prog.lastQueueTracks.filter(
-            (x) => x && typeof x === 'object' && typeof x.id === 'string');
+          this.state.settings.lastQueueTracks = coerceSnaps(prog.lastQueueTracks);
         }
         if (Number(prog.queueIndex) >= 0) this.state.settings.queueIndex = Number(prog.queueIndex);
       }
@@ -667,11 +795,21 @@
         localStorage.setItem(KEY_PROGRESS, JSON.stringify({
           lastTrackId: prog.lastTrackId || '',
           lastPosition: Number(prog.lastPosition) || 0,
+          /*
+           * 两个数组的上限（200）与**读取侧**必须成对：
+           *   · lastQueue      —— load() 里 prog.lastQueue 一路也是 200；
+           *   · lastQueueTracks —— 读侧走 coerceSnaps()，同样封 200。
+           * 审查 1.5.2 的 S-6 就是这条不对称：写侧有 slice(0,200)、读侧没有，
+           * 于是一份被污染的存档能塞几万条进来，冷启动整份读入并逐条
+           * findTrack()，界面直接卡在启动画面。以后改这个上限，
+           * 记得三处一起（这里两处 + coerceSnaps）。
+           */
           lastQueue: Array.isArray(prog.lastQueue) ? prog.lastQueue.slice(0, 200) : [],
           /*
            * 1.5.2：连同曲目快照一起写。只写 id 的后果见 DEFAULTS 里
            * lastQueueTracks 那段说明 —— 在线歌单重启后只剩一首。
            * 每首只留展示与重播必需的字段，不存 lyric / src（直链会过期）。
+           * 体积实测值（200 首约 50~63 KiB）见 DEFAULTS 里那段，别用旧估值。
            */
           lastQueueTracks: Array.isArray(prog.lastQueueTracks)
             ? prog.lastQueueTracks.slice(0, 200) : [],

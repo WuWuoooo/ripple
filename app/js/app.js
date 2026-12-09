@@ -77,7 +77,57 @@
     if (_booted) return;
     _booted = true;
     Log.add('BOOT', 'start, mode=' + Netease.mode + ' native=' + !!window.RippleNative);
-    Store.load();
+    /*
+     * ===== 1.5.2 审查 S-1 的第二层：启动不能被存档问题整死 =====
+     *
+     * store.js 那边已经把 S-1 修了（JSON.parse('null') 现在会归一成 {}），
+     * 所以正常路径下这里不会抛。但这层防御仍然要加，理由是**故障面不在
+     * store.js 内部，而在它和 localStorage 之间**：
+     *
+     *   · localStorage.getItem 在某些 WebView 上会直接抛（隐私模式、
+     *     配额已满、跨进程写冲突）；
+     *   · 以后任何一条**新增的解析路径**出问题，都不该让整屏白掉。
+     *
+     * 上一轮审查的定性很准确：S-1 的后果是「App 打不开了，用户唯一的
+     * 自救路径是清应用数据，等于丢掉全部设置与历史」。一层 try/catch
+     * 就能把「打不开」降级成「设置回默认」，性价比极高。
+     *
+     * ⚠️ 关键：**不能只写 try/catch 就完事**。
+     *
+     * Store.state 的初始值是 null（见 store.js 的 `state: null`），而全仓
+     * 有几百处 `S()` → `Store.state.settings`。如果这里 catch 完什么都不做，
+     * 异常确实不再往上传了，但 state 会停在 null —— 紧接着 boot 里第一句
+     * 读设置就是 `null.settings` 的 TypeError，而且**抛在更靠后的位置**，
+     * 表现同样是白屏，只是报错栈更难懂。
+     *
+     * 也就是说「catch 但不兜底」= 把一次清晰的白屏换成一次隐蔽的白屏，
+     * 比不修更糟。所以 catch 里必须真的把 state 建出来：
+     * 用导出的 DEFAULTS 拼一份最小可用状态（结构与 load() 的返回值对齐，
+     * 缺的历史/导入/缓存全部给空数组 —— 它们是「用户数据」，丢了不崩）。
+     *
+     * 这里刻意**不调** Store.load() 的重试：load 抛了说明环境有问题，
+     * 立刻重试大概率同样抛，白多一次异常。
+     */
+    try {
+      Store.load();
+    } catch (e) {
+      if (window.Log) Log.err('BOOT', e, 'Store.load failed, falling back to defaults');
+      try {
+        const D = window.DEFAULTS || {};
+        Store.state = {
+          settings: Object.assign({}, D),
+          liked: [], history: [], playedSec: 0, imports: [], onlineCache: [],
+        };
+      } catch (e2) {
+        /*
+         * 连兜底都失败（DEFAULTS 缺失 / state 只读）—— 这时已经没有别的
+         * 手段了，但至少要让用户看到一句话而不是纯白屏。用原生 alert 而
+         * 不是 toast：此刻 toast 依赖的 DOM/设置链可能也不可用。
+         */
+        if (window.Log) Log.err('BOOT', e2, 'fallback state failed');
+        try { window.alert('设置读取失败，已用默认设置启动。'); } catch (e3) {}
+      }
+    }
     /*
      * 界面语言（1.3.5）。
      *
@@ -2878,7 +2928,58 @@
      * 两个地方要刷：设置页那一行（syncNormalizeRow）和播放器面板那一行。
      * 面板只在打开时渲染，这里顺手在它开着时也重刷一次，成本可以忽略。
      */
+    /*
+     * ===== 1.5.2 审查 A-8：这个监听必须防抖，不能每条事件都真重画 =====
+     *
+     * 先看一段事件里做了什么，才知道它贵不贵：
+     *   · refreshEQUI() 会**整体重建 innerHTML**（均衡器那一排在设置页和
+     *     播放器面板各有一份），不是改几个字的文本；
+     *   · renderOptSheet() 同样整块重建播放设置面板。
+     *
+     * 一次事件里重建两处 DOM，在「开均衡器 + 打开面板 + 连续切歌」这个组合下
+     * 就会叠起来：player.js 的 tryOnlineGraph() 每首歌要发好几轮结论
+     * （无 CORS / 重载失败 / 建图完成 —— 见 release-1.5.2 那条「每条结论分支
+     * 都要通知界面」的断言），连续切 10 首就是几十轮，每轮两次 innerHTML 重建。
+     * 用户看到的是面板可感知的闪烁，而且每次都把滚动位置与焦点扔掉。
+     *
+     * 但**不能只是少调**：结论必须最终落到界面上，否则就退回 1.5.2 修过的
+     * 「正在确认…」永远不变。所以这里用的是「合并突发的、保留最后一次」：
+     * 50ms 窗口内的所有事件合并成一次重画，窗口结束后一定会画一次。
+     *
+     * 为什么是 50ms 而不是 0（queueMicrotask）：
+     *   microtask 只能合并**同一个任务里**连续 emit 的那几条；而这里的多条
+     *   结论来自不同的异步回调（fetch 响应头、重载成功），彼此隔着事件循环，
+     *   microtask 一条都合并不掉，等于没防。50ms 是「人眼看不出延迟」与
+     *   「能吃掉一次切歌引发的连环事件」之间的折中：切歌后 50ms 就刷新，
+     *   比一帧多一点。
+     *
+     * 为什么不用 requestAnimationFrame：安卓 WebView 切后台时 rAF 会被冻结，
+     * 结论就一直挂着不画；定时器虽然也会被节流，但回到前台必然补跑一次。
+     *
+     * 定时器存在模块级的 _graphPaintT 上（不是每次事件新建闭包变量）：
+     * 连续事件要能认出「已经排过一次」，否则就成了「来一条排一个」的反向效果。
+     */
+    let _graphPaintT = 0;
     Player.on('graph', () => {
+      /*
+       * 折叠：已经排了一次就不再排。事件负载 {ok} 本版刻意不读 ——
+       * player.js 侧的早退去重保证「状态真变了才发」，重画本身又是幂等的，
+       * 读负载只会多出一条可能与 DOM 不一致的并行状态源。
+       */
+      if (_graphPaintT) return;
+      _graphPaintT = setTimeout(paintGraphState, 50);
+    });
+    /*
+     * 真正干活的这一段**必须写在 Player.on 之后**，而且必须留在它附近：
+     *
+     *   · 放在注册点旁边是给人读的 —— 改防抖窗口的人一眼就能看到被延迟的
+     *     到底是哪几行，不用满文件搜；
+     *   · 用 function 声明（而不是 const 箭头函数）是为了利用函数提升：
+     *     上面那个 setTimeout(paintGraphState, 50) 在同一个作用域里引用它，
+     *     声明写在后面也拿得到（const 有 TDZ，写在后面会抛 ReferenceError）。
+     */
+    function paintGraphState() {
+      _graphPaintT = 0;
       try {
         syncNormalizeRow();
         refreshEQUI();
@@ -2892,7 +2993,7 @@
       } catch (e) {
         if (window.Log) Log.err('EQ', e, 'graph 事件刷新失败');
       }
-    });
+    }
     /*
      * 播放失败按 MediaError 分类提示（Linux 实测报告 P1）。
      *
@@ -4020,9 +4121,7 @@
           ${optRow('i-cloud', '音质偏好', qName,
             `<div class="val">${qName} ›</div>`).replace('class="opt-row"', 'class="opt-row" data-optact="quality"')}
           ${optRow('i-eq', '音量归一化',
-            Player.normalizeUsable()
-              ? '按实测响度拉平（本地/同源音源）'
-              : '当前是在线流，对它不生效（只能在本机音源上用）',
+            normalizePanelSub(),
             optSwitch('normalize'))}
         </div>
       </div>
@@ -4145,9 +4244,13 @@
         r.style.opacity = Player.normalizeUsable() ? '' : '0.55';
         const t = r.querySelector('.tx span');
         if (t) {
+          /* 与 syncNormalizeRow 同一套三态口径，两处文案不许各说各的 */
+          const st = graphStateOf('normalize');
           t.textContent = !s.normalize
             ? '仅对本地/同源音源生效（在线流跨域不可测）'
-            : (Player.normalizeUsable() ? '已启用 · 按实测响度拉平' : '当前是在线流，对它不生效');
+            : (Player.normalizeUsable()
+              ? '已启用 · 按实测响度拉平'
+              : (st.online && !st.pending ? '这一首的音频源读不了，归一化对它不生效' : '正在确认这首歌的音频源能否读取…'));
         }
       }
     }
@@ -4437,14 +4540,23 @@
     const custom = s.eq === 'custom';
     const bands = currentEQBands();
     const usable = Player.eqUsable();
+    /*
+     * 三态（见 graphStateOf 的长注释）：usable=false 有两种完全不同的含义，
+     * 上一版把它们混成一句「音频源还不支持读取」，等于把「还在探」和
+     * 「已经确定不行」都说成后者 —— 探测中的那一刻其实还没结论。
+     * 现在 pending 单独一句，用户知道「再等一下会变」，而不是以为坏了。
+     */
+    const eqState = graphStateOf('eq');
     const body = $('#eqBody');
     body.innerHTML = `
       <div class="eq-note${usable ? '' : ' warn'}" id="eqNote">
         ${usable
           ? TT('均衡器已生效（走 WebAudio 滤波链）')
-          : (Player.track && Player.track.source === 'online'
-            ? TT('这首歌的音频源还不支持读取，均衡器暂时对它不生效。<br>换一首、或换成「从手机导入」的本地歌曲即可听到效果。')
-            : TT('均衡器作用于本地 / 同源音源（走 WebAudio 滤波链）'))}
+          : (!eqState.online
+            ? TT('均衡器作用于本地 / 同源音源（走 WebAudio 滤波链）')
+            : (eqState.pending
+              ? TT('正在确认这首歌的音频源能否读取…')
+              : TT('这首歌的音频源不支持跨域读取，均衡器对它不生效。<br>换一首、或换成「从手机导入」的本地歌曲即可听到效果。')))}
       </div>
       <div class="eq-presets" id="eqPresets">
         ${EQ_PRESETS_UI.map(([k, n]) =>
@@ -4469,13 +4581,135 @@
     bindEQ();
   }
 
+  /* ================= 音频图「三态」文案判据（唯一来源） ================= */
+
+  /**
+   * 当前这首歌对「均衡器 / 音量归一化」到底处在哪一种状态。
+   *
+   * ===== 为什么必须是三态、不能是 yes/no（1.5.3 A-3 的连带修法）=====
+   *
+   * player.js 那边 1.5.3 把 `_onlineGraphOK` 的语义修对了：
+   *   · 早退路径不再无条件写 true（那是 A-3 的「反向谎报」）；
+   *   · 现在只有在「当前曲目确实在 elA、srcNodeA 已接管、该 host 的 CORS
+   *     已确认」三条同时成立时才写 true。
+   *
+   * 于是 `_onlineGraphOK === false` 变成了一个**有歧义**的值，它覆盖了
+   * 两种完全不同的处境：
+   *
+   *   ① 「还没结论」—— 探测在飞 / 重载还没回来。用户该看到的是
+   *      「正在确认…」，等一会儿自然会变；
+   *   ② 「结论是：这一首不走音频图」—— CORS 明确没有、建图失败、
+   *      或者按 elC 绕行播放。这一首**永远**不会有效果，
+   *      再等一万年也不会变。用户该看到的是「这一首不生效」。
+   *
+   * 上一版把这两个合并成一句「正在确认…」。这在行为上不会崩，但在
+   * 语义上是**又一种谎报**：把已经确定的失败说成还在努力。而这正是
+   * 1.5.0 以来反复被审查打的那类问题（「一直显示正在确认」的原始用户
+   * 反馈就是它）。所以 A-3 修好判据之后，文案必须跟着分三态。
+   *
+   * ===== 为什么不去要 player 的新 API =====
+   *
+   * 「探测是否还在飞」在 player.js 里没有导出，但用现有信号可以直接推：
+   * 在线歌的结论只可能由 tryOnlineGraph() 给出，而那条路径
+   * 「要么已经写过结论（_onlineGraphTried 里有这首 / _onlineGraphOK 为真），
+   *  要么这首歌从没被处理过（load() 刚把它重置成 false）」。
+   * 换句话说：**在线歌 + _onlineGraphOK=false + 这首没进 tried 集合
+   * = 还在等结论**。这个推断比问一遍 API 更稳，因为它不依赖对方肯不肯
+   * 加字段（跨模块契约越少越好，这是 1.5.x 反复出事的地方）。
+   *
+   * @returns {{on:boolean, pending:boolean, usable:boolean, online:boolean}}
+   *   on:      用户是否开着这个功能
+   *   online:  当前曲目是不是在线流
+   *   pending: 结论还没出来（只有这种才该说「正在确认…」）
+   *   usable:  当前这一首是否真的接进音频图、效果是否生效
+   */
+  function graphStateOf(kind) {
+    const t = Player.track || null;
+    const online = !!(t && t.source === 'online');
+    const usable = kind === 'eq'
+      ? !!(Player.eqUsable ? Player.eqUsable() : false)
+      : !!(Player.normalizeUsable ? Player.normalizeUsable() : false);
+    /*
+     * pending 只对在线流有意义：本地/同源曲目走的是同步的 _canGraph()，
+     * 没有「探测在飞」这个中间态，false 就是确定的 false。
+     */
+    let pending = false;
+    if (online && !usable) {
+      /*
+       * ===== `_graphBroken` 必须先判（lead 复核时发现的洞）=====
+       *
+       * tryOnlineGraph() 开头有一句 `if (this._graphBroken) return false;` ——
+       * 本进程建图彻底失败过就再也不会尝试，而且**不写 tried**。
+       * 如果只按「不在 tried 集合里 = 还没结论」推断，那么一旦 _graphBroken
+       * 为真，后续**每一首**在线歌都会被判成「正在确认…」，永远不变。
+       *
+       * 这不是罕见路径：建图失败通常是进程级的（整个 WebAudio 图没建成），
+       * 一次失败之后用户会看到「正在确认」卡死到重启为止 —— 比原来那句
+       * 「一直显示正在确认」更糟，因为这次是我们**主动**写死的。
+       *
+       * 所以 _graphBroken 为真 = 已有确定结论（这条路走不通），不是探测中。
+       */
+      const broken = !!Player._graphBroken;
+      if (broken) {
+        pending = false;
+      } else {
+        try {
+          const tried = Player._onlineGraphTried;
+          /* 进过 tried = 已经下过结论（确定不行）；没进过 = 还没结论 */
+          pending = !(tried && typeof tried.has === 'function' && tried.has(t.id));
+        } catch (e) {
+          /* 拿不到内部集合时保守当成「还没结论」：说正在确认，比谎报失败好 */
+          pending = true;
+        }
+      }
+    }
+    return { on: true, online, pending, usable, broken: !!Player._graphBroken };
+  }
+
+  /**
+   * 播放设置面板里「音量归一化」那一行的副标题 —— 三态口径的**唯一实现**。
+   *
+   * 为什么单独抽一个函数，而不是在内联模板里写 `(() => {...})()`：
+   *   ① 那个模板是反引号里套 `${}` 的，在 `${}` 里写块注释会让构建期的
+   *      注释剥离器（scripts/strip-comments.js）切错边界、留下未剥离的
+   *      `/*`，release-1.5.0 那条「整个 app.js 剥完必须不留注释」立刻变红。
+   *      这不是剥离器的 bug，是我们不该在那种位置塞注释；
+   *   ② 三处文案（设置页那一行 / 面板那一行 / 面板同步时那一行）必须同一套
+   *      判据。复制三份也就是三次漂移机会 —— 1.5.x 反复出事的地方。
+   */
+  function normalizePanelSub() {
+    if (Player.normalizeUsable()) return TT('按实测响度拉平（本地/同源音源）');
+    const st = graphStateOf('normalize');
+    if (!st.online) return TT('当前音源不支持接入音频图，对它不生效');
+    return st.pending
+      ? TT('正在确认这首歌的音频源能否读取…')
+      : TT('这一首的音频源读不了，归一化对它不生效');
+  }
+
   /** 把均衡器状态同步回「我的」页那一行（面板和设置页必须一致） */
   function syncEQHint() {
     const s = S();
     const EQ_LABELS = { off: '关闭', pop: '流行', rock: '摇滚', vocal: '人声', bass: '低频', night: '夜间', custom: '自定义' };
     const v = $('#eqVal'); if (v) v.textContent = (EQ_LABELS[s.eq] || '关闭') + ' ›';
     const h = $('#eqHint');
-    if (h) h.textContent = s.eq === 'off' ? '关闭' : '已启用 · 对本地/同源音源生效';
+    if (!h) return;
+    if (s.eq === 'off') { h.textContent = TT('关闭'); return; }
+    /*
+     * 三态（见 graphStateOf 的长注释）：
+     *   · 生效中 → 说生效；
+     *   · 还有结论没出 → 「正在确认…」（只有这一种能这么说）；
+     *   · 已经确定这首不行（CORS 明确没有 / elC 绕行）→ 说「这一首不生效」。
+     *
+     * 上一版这里是无条件写「已启用 · 对本地/同源音源生效」，对在线歌是
+     * 又一种谎报：用户正在听的这首可能根本没进音频图。1.5.3 A-3 修好
+     * _onlineGraphOK 的语义之后，文案必须跟上，否则真话变成了新的错话。
+     */
+    const st = graphStateOf('eq');
+    h.textContent = st.usable
+      ? TT('已启用 · 正在对这首歌生效')
+      : st.online
+        ? (st.pending ? TT('正在确认这首歌的音频源能否读取…') : TT('这一首的音频源读不了，均衡器对它不生效'))
+        : TT('已启用 · 对本地/同源音源生效');
   }
 
   function bindEQ() {
@@ -4547,6 +4781,258 @@
   function closeEQ() {
     $('#eqMask').classList.remove('on');
     $('#eqSheet').classList.remove('on');
+  }
+
+  /* ================= 识曲确认卡（1.5.3 新功能②） ================= */
+
+  /**
+   * 识曲出结果后，先问一句「是否是这首？」再决定要不要切歌。
+   *
+   * ===== 为什么必须加这个确认（不是「多此一举」）=====
+   *
+   * 旧行为是识别成功后**立刻**执行
+   *     App.context = r.songs; playTrack(first, r.songs); go('home');
+   * 也就是：用户点一下识曲，当前正在听的歌就被**直接换掉**了。
+   *
+   * 识曲本身是有误差的：环境嘈杂、外放串音、候选取错版本（原版 / 现场 /
+   * remix）都可能命中一首「长得像」的歌。旧行为下用户没有任何否决权 ——
+   * 他失去的是「正在听到一半的那首歌」，而且连「刚才在听什么」都不一定
+   * 记得起来。这是典型的「功能成功、体验失败」。
+   *
+   * 所以改成两段式：识别 → 确认 → 播放。否定路径**不产生任何副作用**，
+   * 这一点是硬要求（测试会断言次按钮 / 遮罩 / Esc 之后 Player.track 不变）。
+   *
+   * ===== 为什么不用现成的 modal() =====
+   *
+   * modal() 是从中间**缩放淡入**的居中弹窗（.modal 的既有实现）。而这
+   * 张卡在视觉上属于「底部升起的确认面板」，从下方弹入。两者共用一套
+   * 过渡会互相冲突 —— 用 modal() 就只有「居中缩放 + 下面再塞一个滑入动画」
+   * 这种四不像。所以这里单独实现，但**照抄 .np-sheet 的成熟做法**：
+   *   · 独立 `.sheet-mask` 遮罩节点（层级 80），卡片 81；
+   *   · `.on` 类驱动 transform + visibility（CSS 管几何，JS 只管开关）；
+   *   · liftWhileAnimating() 只在过渡期间提升合成层。
+   *
+   * ===== 为什么遮罩必须插在卡片**之前** =====
+   *
+   * 两者都是 position:fixed 的兄弟节点，z-index 已经定好了（80 / 81），
+   * 理论上顺序无关。但部分老 WebView 对「同级 fixed + 不同 z-index」
+   * 的合成层排序有 bug，会按 DOM 顺序而不是 z-index 堆叠 —— 遮罩插在后面
+   * 就会盖住卡片。照 .np-sheet 的顺序（mask 在前）最稳。
+   */
+
+  /* 单例标志：同一时刻只允许存在一张确认卡（见 openIdentifyCard 的说明） */
+  let _idCardOpen = false;
+  /*
+   * 这里**曾经**有一个 `let _idCardTimer = 0;`（1.5.3 审查员 B-1）。
+   *
+   * 它只有「声明 + clearTimeout + 置零」三处，**全仓零赋值点** —— 是典型的
+   * 「骨架照抄留下的死变量」：形状在强烈暗示「这张卡有自动关闭倒计时」，
+   * 于是下一个人调试「卡片怎么一直不走」时会去翻一个根本不存在的定时器，
+   * 或者想实现自动关闭时以为只要补一个赋值就够（实际还要处理
+   * `_idCardOpen` 单例、460ms 移除延迟、`liftWhileAnimating` 三者的交互）。
+   *
+   * 删掉而不是补实现：本轮没有「自动关闭」这个需求，确认卡就该等用户答。
+   * 如果将来真要加，请在此处实现并写清上面那三者的交互 —— 不要只是把
+   * 这一行加回来。
+   */
+
+  /**
+   * 关掉确认卡。
+   *
+   * 把它拆成独立函数（而不是内联在按钮回调里）的原因：关闭有**四条**路径
+   * ——次按钮、点遮罩、Esc、以及「连续识曲时先关旧的」。四份复制粘贴
+   * 必然漂移（1.5.x 反复出事的地方），所以只留一份。
+   *
+   * @param {boolean} notify 是否是「用户主动取消」——只有这种情况下才提示
+   *   「已取消识曲」。另外三条路径（点遮罩 / Esc / 被新卡顶掉）不该弹提示：
+   *   用户已经通过动作表达了意图，再弹一条反而吵。
+   */
+  function closeIdentifyCard(notify) {
+    _idCardOpen = false;
+    const mask = $('#identifyMask');
+    const card = $('#identifyCard');
+    if (mask) mask.classList.remove('on');
+    if (card) {
+      /*
+       * 收起：先摘 .on 让过渡跑完，再移除节点。
+       *
+       * 460ms 是刻意取比 --dur（0.42s）稍长一点的值，不是随手写的：
+       * 太短会在动画中途把节点拿走，那一帧卡片直接消失（跳变）；
+       * 太长则会让 z-index:81 的空卡片多挡一会儿点击。
+       * 用 --dur 的实际值算更"正确"，但这里故意不用 accDurMs() 那套
+       * 读 CSS 变量的做法 —— 这张卡在 CSS 里写的是 var(--dur)，
+       * 而这个函数可能在极早期被调用（还没算出 --dur），读不到会回落
+       * 成兜底值 420ms，反而不如直接写死 460ms 稳。
+       *
+       * 注：卡片从「贴底面板」改成「悬浮卡片」之后，收起动画从
+       * 「整卡高度 + 40px 滑出屏幕」变成了「translateY(28px) + opacity 淡出」，
+       * 但**过渡时长仍是 var(--dur)**，所以 460ms 这个数不用跟着改。
+       * 这里刻意不写「等它移出视口」这类几何描述：那属于 CSS 的事，
+       * 形态已经变过一次了，把几何写进 JS 注释只会让下一个人读到过期信息。
+       */
+      card.classList.remove('on');
+      setTimeout(() => {
+        /* 期间可能又开了一张新卡：那就别把这批节点删掉 */
+        if (_idCardOpen) return;
+        if (mask && mask.parentNode) mask.parentNode.removeChild(mask);
+        if (card.parentNode) card.parentNode.removeChild(card);
+      }, 460);
+    }
+    if (notify) toast('已取消识曲', '当前播放没有改变', 'warn');
+  }
+
+  /**
+   * 打开识曲确认卡。
+   *
+   * @param {object} first 识别到的第一首歌
+   * @param {Array}  songs 整批候选（确认后整批进播放上下文）
+   * @param {Function} onOk 用户点「播放这首」时的回调
+   */
+  function openIdentifyCard(first, songs, onOk) {
+    /*
+     * ===== 单例：连续识曲不能叠两张卡 =====
+     *
+     * 用户完全可能在卡片开着的时候再点一次识曲（卡片不会挡住侧栏/顶栏
+     * 那颗按钮，遮罩只盖内容区）。如果不处理，第二张卡会插在 DOM 里，
+     * 和第一张**完全重合** —— 点击落在哪一张取决于 DOM 顺序，用户看到的
+     * 是「点播放没反应」或「播了上一张卡的歌」。
+     *
+     * 处理方式是「旧的直接换掉」而不是「拒绝开新卡」：用户既然又识了一次，
+     * 说明他要的是**新结果**，把新结果挡掉才是错的。
+     */
+    if (_idCardOpen) closeIdentifyCard(false);
+    _idCardOpen = true;
+
+    const mask = document.createElement('div');
+    mask.className = 'sheet-mask';
+    mask.id = 'identifyMask';
+    /*
+     * 点遮罩 = 取消。用 click 而不是 pointerdown：pointerdown 会在手指
+     * 按下瞬间就关卡片，用户想「按一下看看」也关了；click 要按下+抬起
+     * 才算，与系统里其它面板的行为一致（.npMask 也是 click）。
+     */
+    mask.addEventListener('click', () => closeIdentifyCard(true));
+
+    const card = document.createElement('div');
+    card.id = 'identifyCard';
+    card.className = 'identify-card';
+    card.setAttribute('role', 'dialog');
+    card.setAttribute('aria-modal', 'true');
+    /* aria-labelledby 指向歌名 —— 读屏进卡片时先念出是哪一首 */
+    card.setAttribute('aria-labelledby', 'identifyTitle');
+    /*
+     * ===== data-i18n-skip 只能放 .idc-tx，不能放整张卡 =====
+     *
+     * 歌名/艺人是**远程数据**，绝不能被翻译（1.4.0 审查 B-2：
+     * 歌名恰好是词典短词时会被翻成 "All · Dark"）。
+     *
+     * 但也不能把 skip 挂在 .identify-card 上 —— 那样连
+     * 「是否是这首？」「取消」「播放这首」三个**静态界面文案**一起被跳过，
+     * 英文界面下卡片里全是中文。这是 fe-ui 实测过的坑，两边都踩不得。
+     *
+     * 所以 skip 精确挂在 .idc-tx（只包歌名 + 艺人）上。
+     */
+    const art = first.cover
+      ? '<img src="' + esc(first.cover) + '" alt="">'
+      : '';
+    card.innerHTML =
+      '<div class="idc-grab"></div>'
+      + '<div class="idc-head">'
+      +   '<div class="idc-art">'
+      /*
+       * 占位 svg 放在 img **前面**：img 有内容时自然盖住它；
+       * img 加载失败时给 .idc-art 挂 .art-fail 把 img 藏掉，svg 露出来。
+       * 没有封面时根本不插 img，剩下这一个 svg 由 CSS 的 flex 居中。
+       *
+       * 用 #i-play：全仓音乐类 symbol 只有它（其余 bell/cloud/heart/search
+       * 语义都不对，"这是一首歌"用播放标记最贴切）。
+       */
+      +     '<svg aria-hidden="true"><use href="#i-play"/></svg>'
+      +     art
+      +   '</div>'
+      +   '<div class="idc-tx" data-i18n-skip>'
+      +     '<b id="identifyTitle">' + esc(first.title || '') + '</b>'
+      +     '<span>' + esc(first.artist || '') + '</span>'
+      +   '</div>'
+      + '</div>'
+      + '<div class="idc-ask">' + esc(TT('是否是这首？')) + '</div>'
+      + '<div class="idc-btns">'
+      +   '<button type="button" class="btn ghost" data-cancel>' + esc(TT('取消')) + '</button>'
+      +   '<button type="button" class="btn solid" data-ok>' + esc(TT('播放这首')) + '</button>'
+      + '</div>';
+
+    document.body.appendChild(mask);
+    document.body.appendChild(card);
+
+    /* 封面加载失败 → 露出占位 svg（CSS 里是 .idc-art.art-fail img{display:none}） */
+    const img = card.querySelector('.idc-art img');
+    if (img) {
+      img.addEventListener('error', () => {
+        const box = card.querySelector('.idc-art');
+        if (box) box.classList.add('art-fail');
+      });
+    }
+
+    card.querySelector('[data-cancel]').addEventListener('click', () => closeIdentifyCard(true));
+    card.querySelector('[data-ok]').addEventListener('click', () => {
+      /*
+       * 关键：**先关卡片再播**。
+       *
+       * 反过来（先播后关）有个可感知的问题：playTrack 会触发播放页重绘 +
+       * go('home') 切页面，那一帧卡片还压在上面，用户会看到新页面在卡片
+       * 背后闪一下再露出来。先关掉，卡片从下方退出的同时页面已经准备好了。
+       *
+       * 关的时候传 false：这不是「取消」，不该弹「已取消识曲」。
+       */
+      closeIdentifyCard(false);
+      try {
+        onOk();
+      } catch (e) {
+        Log.err('IDENTIFY', e, 'identify confirm play failed');
+      }
+    });
+
+    /*
+     * 入场：先挂 .animating（过渡期间才要合成层），再在下一帧加 .on。
+     *
+     * ===== 为什么不能在同一个任务里直接加 .on =====
+     *
+     * 节点刚 insert 进来时还没有"初始样式"被计算过。同一任务里立刻加 .on，
+     * 浏览器算第一次样式时看到的就是**终态** —— 没有起点，于是没有过渡，
+     * 卡片直接出现在最终位置（同 .np-sheet / .acc-slot 那个「必须强制回流」
+     * 的坑，只是这里用 rAF 更自然）。
+     *
+     * 用 rAF 而不是 void offsetWidth：这张卡是**新建节点**插到 body 末尾，
+     * 强制回流的代价比一次 rAF 大，而这里没有任何"必须在同一帧完成"的约束。
+     *
+     * 双 rAF：第一帧让浏览器把初始样式算下来，第二帧才改 .on。
+     * 单 rAF 在某些 WebView 上仍会与插入合并到同一帧，实测偶发不animate。
+     */
+    card.classList.add('animating');
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        if (!_idCardOpen) return;
+        mask.classList.add('on');
+        card.classList.add('on');
+        liftWhileAnimating(card, 520);
+        liftWhileAnimating(mask, 520);
+        /*
+         * 焦点接管：把焦点送进主按钮。
+         *
+         * 为什么是主按钮而不是卡片本身：用户刚说完一句话，最可能的动作是
+         * 「就是这个，播吧」。焦点落在主按钮上，键盘用户直接 Enter 就行。
+         * 读屏用户会先听到 aria-labelledby 指的歌名，再听到按钮标签。
+         *
+         * 不用 focus() 强行抢焦点的时机要在 .on **之后** —— visibility
+         * 还是 hidden 时 focus() 会被忽略（这是 visibility:hidden 的特性，
+         * 也正是为什么收起态要用 visibility 而不是只挪 transform）。
+         */
+        const ok = card.querySelector('[data-ok]');
+        if (ok && typeof ok.focus === 'function') {
+          try { ok.focus({ preventScroll: true }); } catch (e) { try { ok.focus(); } catch (e2) {} }
+        }
+      });
+    });
   }
 
   function openOptSheet() {
@@ -5034,18 +5520,55 @@
       toast('心动模式需要登录', '登录后按你的口味生成队列', 'warn');
       return;
     }
+    /*
+     * playlistId 的取值（1.3.3 真实登录态实测）：
+     *   · 正在看某个歌单 → 用那个歌单 ID（最贴合"在这个歌单里心动"的语义）；
+     *   · 否则传**空**，让 Netease.heartMode 自己去取用户自己的第一个歌单。
+     *
+     * ⚠️ 千万不要传 0：上游对 playlistId=0 直接回
+     *   {"code":400,"message":"歌单不存在"}，而这就是
+     *   「心动模式一直取不到列表」的真正原因。旧代码在这里写的正是 `: 0`。
+     *
+     * 这个值提前到缓存判定之前算：它既参与上游请求、**也参与缓存命中**。
+     * 两处各算一遍的话，将来改取值逻辑就会漏掉一处，缓存会命中一个
+     * 与请求参数不一致的旧结果。
+     */
+    const pl = (App._plCurrent && App._plCurrent.plId) ? String(App._plCurrent.plId) : '';
+
+    /*
+     * ===== 1.5.3 新功能③：先看缓存，命中就完全不发请求 =====
+     *
+     * 命中时做的四件事必须与请求成功路径**逐条一致**（queueSet / context /
+     * renderQueue / syncModeButtons / toast），否则用户会看到「复用队列时
+     * 界面状态和重新生成时不一样」——那是更难查的一类不一致。
+     *
+     * 特意不弹「正在生成心动队列…」：命中说明是瞬时的，弹一条再立刻被
+     * 第二条 toast 顶掉，反而闪。改成直接给结果提示（文案里带「已复用」）。
+     */
+    const hit = heartCacheHit(t, pl);
+    if (hit) {
+      App.context = hit.context && hit.context.length ? hit.context.slice() : hit.queue.slice();
+      /*
+       * 索引要重新按「当前在播那首」定位，不能照抄缓存时的 index ——
+       * 心动模式里用户可能已经切过几首，旧 index 早就指不到同一首了
+       * （与 restoreQueueFromSpecial 同一个道理）。
+       */
+      const curNow = Player.track;
+      let idx = 0;
+      if (curNow && curNow.id) {
+        const found = hit.queue.findIndex((x) => x && x.id === curNow.id);
+        if (found >= 0) idx = found;
+      }
+      Player.queueSet(hit.queue.slice(), idx);
+      renderQueue();
+      syncModeButtons();
+      toast('心动模式已开启', TT('{n} 首 · 复用上次生成的队列', { n: hit.queue.length }), 'heart');
+      Log.add('HEART', 'cache hit, reuse ' + hit.queue.length + ' 首 (no request)');
+      return;
+    }
+
     toast('正在生成心动队列…', t.title, 'cloud');
     try {
-      /*
-       * playlistId 的取值（1.3.3 真实登录态实测）：
-       *   · 正在看某个歌单 → 用那个歌单 ID（最贴合"在这个歌单里心动"的语义）；
-       *   · 否则传**空**，让 Netease.heartMode 自己去取用户自己的第一个歌单。
-       *
-       * ⚠️ 千万不要传 0：上游对 playlistId=0 直接回
-       *   {"code":400,"message":"歌单不存在"}，而这就是
-       *   「心动模式一直取不到列表」的真正原因。旧代码在这里写的正是 `: 0`。
-       */
-      const pl = (App._plCurrent && App._plCurrent.plId) ? String(App._plCurrent.plId) : '';
       let list = await Netease.heartMode(t.neId, pl, 30);
       if (!list.length) list = await Netease.roamSongs(t.neId, 30);
       if (!list.length) throw new Error('没有拿到推荐');
@@ -5057,6 +5580,21 @@
       Player.queueSet(queue, 0);
       renderQueue();
       syncModeButtons();
+      /*
+       * 写缓存。参数必须与上面 CacheHit 的判定口径**完全对应**：
+       *   trackId 记生成时的歌（不是记完后再读一次 Player.track ——
+       *   期间用户可能切歌，那样会存进一个"队列属于 A、标签写着 B"的坏条目，
+       *   之后 B 的心动模式就会拿到 A 的队列，而且怎么查都查不出来）。
+       *   context 存一份快照：App.context 是会被 playTrack 等改写的引用。
+       */
+      _heartCache = {
+        trackId: t.neId,
+        plId: pl,
+        queue: queue.slice(),
+        context: queue.slice(),
+        at: Date.now(),
+      };
+      Log.add('HEART', 'generated ' + queue.length + ' 首, cached');
       toast('心动模式已开启', TT('{n} 首 · 按你的口味生成', { n: queue.length }), 'heart');
     } catch (e) {
       /*
@@ -5137,6 +5675,106 @@
   const ROAM_QUEUE_MAX = 300;
   /* 审查 3.1：心动模式的续队列互斥锁（漫游那边的 _roamBusy 已有） */
   let _heartBusy = false;
+
+  /* ================= 心动队列缓存（1.5.3 新功能③） ================= */
+
+  /**
+   * 心动队列的同会话缓存。
+   *
+   * ===== 为什么需要（用户报的现象）=====
+   *
+   * 播放模式的四档是环形切换的。用户想从「心动」切到「单曲循环」，
+   * 手滑多按了一下就会经过 单曲 → 列表 → 随机 → 漫游 → 心动，
+   * 或者反过来切回来时又路过心动。每路过一次就重新拉一遍心动队列：
+   *
+   *   · 用户看到的是「队列闪一下又被换掉」；
+   *   · 上游接口被无谓地重复调用（心动是按口味生成的，本来就该低频）；
+   *   · 最糟的是**当前正在听的那首歌可能被换掉**——applyHeartMode 会把
+   *     当前歌插到队首重新 queueSet，虽然尽力保留，但队列结构变了。
+   *
+   * 而「刚才那批心动歌」在同一个会话里、同一首歌下，几乎没有理由重新生成。
+   *
+   * ===== 为什么只做心动、不做漫游 =====
+   *
+   * 漫游（roam）的语义是**无限续**：它的队列会随着播放不断追加新歌
+   * （见 extendRoam / ROAM_QUEUE_MAX=300）。缓存一批「当前漫游队列」
+   * 再复用，等于把「持续探索」冻结成快照，用户会觉得漫游玩着玩着就
+   * 不再出新歌了 —— 那正好废掉漫游唯一的卖点。
+   *
+   * 心动是一次性生成的固定队列（30 首，按当前歌的口味），语义上天然
+   * 可缓存。两者看着都是「特殊模式」，缓存策略完全相反，不能一起做。
+   *
+   * ===== 失效条件（缺一不可）=====
+   *
+   *   trackId —— 心动队列是按**当前歌的 neId** 生成的。用户切歌了
+   *              （哪怕还在心动模式里）就必须重拉，否则新歌的心动队列
+   *              还是上一首的口味。这是最关键的一条。
+   *   plId    —— 歌单上下文变了也要重拉（playlistId 参与上游生成）。
+   *   queue   —— 空队列不算命中。
+   *   idx     —— 复用的队列若已经播完（当前歌不在队列里且索引越界），
+   *              必须重拉而不是复用，否则播放会立刻卡在末尾。
+   *
+   * at 只用于日志/排障，不参与命中判定：加一个时间窗口反而会让行为
+   * 变得不可预测（「同样的操作，等了 10 分钟就要重拉」没人能理解）。
+   */
+  let _heartCache = { trackId: '', plId: '', queue: null, context: null, at: 0 };
+
+  /**
+   * 清掉心动缓存。
+   *
+   * ===== 调用约定（1.5.3 返修后收紧）=====
+   *
+   * **只在「缓存里的那条队列已经不能代表当前现实」时调**，具体只有两类：
+   *
+   *   ① 用户手动改了队列（拖拽排序 / 删歌 / 清空 / 换成别的上下文）——
+   *      缓存的 queue 已经不是屏幕上那个队列了，留下会让下次进入心动
+   *      时把一批「不存在的歌」塞回队列。
+   *   ② 退出登录 —— 心动队列是按账号口味生成的，换账号/登出后失效。
+   *
+   * ===== 什么时候**不要**调（这是第一版踩过的坑）=====
+   *
+   * **不要因为「退出了心动模式」就清。** 用户的原话是
+   * 「同一会话来回切换不再次请求歌单，复用上次，**除非换歌**」——
+   * 失效条件是「换歌」，不是「离开过这个模式」。
+   *
+   * 「换歌」这一条根本不需要在这里判断：heartCacheHit() 里
+   * `c.trackId !== t.neId` 就是换歌判据，它已经覆盖了。
+   * 所以换歌时**什么都不用做**，缓存自然不命中。
+   *
+   * 详见 #npMode 点击处理里那段长注释（记录了「心动→漫游→列表→随机→心动」
+   * 这条唯一往返路径上缓存 100% 不命中、功能等于没做的实测）。
+   */
+  function clearHeartCache(reason) {
+    if (!_heartCache.queue) return;
+    _heartCache = { trackId: '', plId: '', queue: null, context: null, at: 0 };
+    if (reason) Log.add('HEART', 'cache cleared: ' + reason);
+  }
+
+  /**
+   * 缓存里那批队列还能不能直接用。
+   *
+   * 返回可复用的快照，或 null（= 必须重新请求）。
+   * 判据全部是「事实比对」，不看时间、不看代数戳 —— 见 _heartCache 的注释。
+   */
+  function heartCacheHit(t, plId) {
+    const c = _heartCache;
+    if (!c.queue || !c.queue.length) return null;
+    if (!t || !t.neId || c.trackId !== t.neId) return null;   // 换歌了
+    if (c.plId !== plId) return null;                          // 歌单上下文变了
+    /*
+     * 队列已播完：当前歌不在里面的情况下，索引必须还在合法范围内。
+     * 单看 Player.index 不够 —— queueSet 之后用户可能又切过歌。
+     */
+    const cur = Player.track;
+    if (cur && cur.id) {
+      const inQueue = c.queue.some((x) => x && x.id === cur.id);
+      if (!inQueue) {
+        const idx = Number(Player.index);
+        if (!isFinite(idx) || idx < 0 || idx >= c.queue.length) return null;
+      }
+    }
+    return c;
+  }
   async function applyRoamMode() {
     const t = Player.track;
     /*
@@ -6561,6 +7199,95 @@
   }
 
   /* ================= 设置 UI ================= */
+  /* ================= 平台 / 宽窄判据（唯一来源） ================= */
+
+  /**
+   * 桌面端（Windows / Linux）的显式平台标记。
+   *
+   * ===== 为什么必须全仓只剩这一处判定（1.5.2 审查 U-6）=====
+   *
+   * 这条判据以前被手写了两次：syncSettingsUI 里一次（决定隐藏哪些
+   * 手机专属行），bindGroupAccordion 里一次（决定要不要折叠低频分组）。
+   * 两处都写着 `window.RippleNative && window.RippleNative.platform === 'desktop'`，
+   * 看起来一模一样 —— 而「一模一样」正是危险的地方：哪天有人只改了一处
+   * （比如给其中一处加个宽屏兜底），两处就开始回答不同的问题，
+   * 而且没有任何测试会发现它们不一致，因为各自单独看都「对」。
+   *
+   * 判据用 bridge.js 显式给的 platform 标记，**不做能力探测**：
+   * 桌面桥为了「前端零改动」把方法都造出来了（只是返回 false / 空实现），
+   * 探测会被占位实现骗到。Android 侧没有这个字段 → undefined → 不是桌面端。
+   */
+  function isDesktopShell() {
+    return !!(window.RippleNative && window.RippleNative.platform === 'desktop');
+  }
+
+  /**
+   * 视口是不是「够宽」—— 宽到这里就不该再把设置折叠起来。
+   *
+   * ===== 只判 innerWidth，绝对不能用 max(innerWidth, innerHeight) =====
+   *
+   * 审查报告 U-6 给的修法写的是
+   *     const wide = Math.max(window.innerWidth, window.innerHeight) >= 900;
+   * 我照它写了第一版，随后自测立刻发现它在**真机上等于没修**：
+   *
+   *   Ripple 真机基准视口是 **411×914**（见 accordion-collapse-height 那条
+   *   几何测试里记的实测尺寸）。max(411, 914) = 914 ≥ 900 → 判成「宽」→
+   *   **手机竖屏上 5 个分组一个都不折了**。
+   *
+   * 也就是说「长边」这个判据把「手机竖屏」和「平板横放」混成同一类 ——
+   * 而手机竖屏恰恰是折叠功能唯一的目标场景。用它比不加兜底更糟：
+   * 本来只是桌面 PWA 被误折，现在连手机都不折了，功能彻底消失。
+   *
+   * 高度在这里毫无信息量：任何手机竖起来都比 900 高，任何桌面窗口
+   * 也都比 900 高。缺不缺横向空间，只有宽度答得上来。
+   *
+   * ===== 900 这个阈值的取舍 =====
+   *
+   * 它明显大于所有手机竖屏（360~430），也大于手机横屏（640~920）；
+   * 小于 responsive.css 的 1180px 两栏断点，也小于 10 寸平板（1280）。
+   * 代价说清楚：折叠屏展开到 800 宽**仍然会折**（审查报告希望它不折）。
+   * 这个方向上的误差是可接受的 —— 折错了用户点一下就展开，
+   * 而「手机竖屏不折」是功能直接不存在。
+   */
+  const GRP_FOLD_MIN_W = 900;
+
+  function viewportIsWide() {
+    let w = 0;
+    try {
+      w = Number(window.innerWidth) || 0;
+    } catch (e) { /* 没有 window 的极端环境：当成不宽 */ }
+    /* 取不到尺寸时 w=0 → 返回 false → 照常折叠（安全方向：宁可折） */
+    return w >= GRP_FOLD_MIN_W;
+  }
+
+  /**
+   * 低频分组该不该折叠 —— 只有「窄屏手机」才折。
+   *
+   * ===== 为什么不是「只要不是桌面桥就折」（1.5.2 审查 U-6）=====
+   *
+   * 原来的判据是「是不是桌面桥」，它回答的是「跑在哪个壳里」，
+   * 而折叠要回答的是「这块屏缺不缺空间」。两者在真机上大面积不等价：
+   *
+   *   · 桌面 Chrome 打开 Web/PWA（没有 RippleNative）→ 判成手机 → 折叠。
+   *     窗口拉到 1400px 时设置页是两栏布局、空间充足，折叠纯属添乱，
+   *     正是 CHANGELOG 自己写的「桌面折叠是净损失」。
+   *   · 10 寸安卓平板（1280px）WebView → RippleNative 存在但 platform
+   *     未定义（Android 桥早已删掉这个方法）→ 判成手机 → 同样折叠。
+   *
+   * 所以判据改成「桥标记为 desktop **或** 视口够宽」，两者任一成立就不折。
+   *
+   * ⚠️ 这个函数只服务于「折叠」这一件事。syncSettingsUI 里那些
+   * `data-desktop-hide` 的行（通知栏播放控件 / 请求通知权限 …）**不能**
+   * 跟着宽屏走 —— 平板是真正的 Android，PlaybackService 和
+   * POST_NOTIFICATIONS 一样存在，宽屏藏掉它们是另一个 bug。
+   * 那类判据用 isDesktopShell()，不要用这个。
+   */
+  function shouldFoldGroups() {
+    if (isDesktopShell()) return false;
+    return !viewportIsWide();
+  }
+
+
   /** 「染色颜色」那一行右侧的字：默认 / 具体色值 */
   function syncKaraokeColorRow() {
     const el = $('#karaokeColorVal');
@@ -6672,11 +7399,11 @@
      * ReferenceError），而且整个 syncSettingsUI 里只做这一次判定 —— 下面
      * 三处「桌面端不该有的东西」都复用它，避免各写各的判据漂移。
      *
-     * 判据用 bridge.js 显式给的 platform 标记，不做能力探测：
-     * 桌面桥为了「前端零改动」把方法都造出来了（只是返回 false / 空实现），
-     * 探测会被占位实现骗到。Android 侧没有这个字段 → undefined → 不隐藏。
+     * 判据统一走 isDesktopShell() —— 全仓只有那一处定义。
+     * 这里以前手写了一遍同样的表达式，而 bindGroupAccordion 又手写了一遍；
+     * 两处「看起来一样」正是 U-6 的成因，所以 1.5.2 起只许调函数。
      */
-    const isDesktop = !!(window.RippleNative && window.RippleNative.platform === 'desktop');
+    const isDesktop = isDesktopShell();
     /*
      * APK 内的媒体通知由原生 PlaybackService 提供（前台服务 + MediaSession），
      * 跟浏览器的 navigator.mediaSession 是两套东西。
@@ -6760,6 +7487,8 @@
     const row = sw.closest('.set-row');
     const sub = row && row.querySelector('.tx span');
     const usable = Player.normalizeUsable ? Player.normalizeUsable() : false;
+    /* 三态判据的唯一来源（见 graphStateOf 的长注释） */
+    const nzState = graphStateOf('normalize');
     /*
      * 播在线流时这一行置灰（点击仍然允许 —— 用户可以先开着，
      * 切到本地歌就自动生效，没必要强制他先播本地歌才能设置）。
@@ -6774,11 +7503,23 @@
        * 且真 Chrome 里能接进音频图。所以现在按**实际能不能接**来说话，
        * 而不是按音源类型一刀切 —— 后者会让用户明明听到了效果、界面却说没有。
        */
+      /*
+       * 1.5.3 A-3 连带修法：这里的 false 有两种语义，必须分开说。
+       *
+       *   · pending（探测在飞 / 结论还没出）→ 「正在确认…」，等一会儿会变；
+       *   · 确定不行（CORS 明确没有、这一首按 elC 绕行播放）→ 「这一首不生效」。
+       *
+       * 上一版一律说「正在确认…」，于是走 elC 的歌会永久停在「正在确认」——
+       * 那句文案的含义是「还在努力」，而事实是「已经确定办不到」。
+       * 把确定的失败说成还在进行，是同一类谎报（1.5.0 以来被打过很多次）。
+       */
       sub.textContent = !S().normalize
         ? TT('按实测响度拉平（本地/同源，以及支持跨域读取的在线音源）')
         : (usable
           ? TT('已启用 · 正在按实测响度拉平')
-          : TT('正在确认这首歌的音频源能否读取…'));
+          : (nzState.online && !nzState.pending
+            ? TT('这一首的音频源读不了，归一化对它不生效')
+            : TT('正在确认这首歌的音频源能否读取…')));
     }
   }
 
@@ -6947,11 +7688,44 @@
        * 绕过防重入（两颗绑的是同一个 busy 标志，但视觉上必须一致）。
        */
       let busy = false;
+      /**
+       * 切换识曲按钮的忙碌态。
+       *
+       * ===== 1.5.3 新功能①：忙碌时**绝对不能** disabled =====
+       *
+       * 上一版这里是 `b.disabled = on`。当时的目的很单纯：防重入，
+       * 别让用户连点两下发起两次采集。这个目的本身没错，但它的
+       * **实现方式直接堵死了"取消"这条路**：
+       *
+       *   被 disabled 的 <button> 不派发任何点击事件 —— 不是"点了没反应"，
+       *   是**根本收不到事件**。于是用户在转圈期间再点，浏览器连 click
+       *   都不发给我们，我们没有任何机会去调 Recognize.cancel()。
+       *
+       * 也就是说：只要还留着 disabled，"点一下取消"在物理上就不可能实现。
+       * 这正是需求里那句「为什么禁用按钮就点不到取消」。
+       *
+       * 现在的分工：
+       *   · 防重入 → 仍然靠闭包里的 busy 标志（runIdentify 开头 `if (busy) return`）；
+       *   · 转圈视觉 → `.loading` 类（按钮里的 spinner / 透明度）；
+       *   · 忙碌语义 → `aria-busy="true"`，读屏用户能听到"正在处理"；
+       *   · 可点性 → **保持可点**，这个点击的语义从"再识一次"变成"取消"。
+       *
+       * 不用 `aria-disabled`：它和 disabled 不同，**不阻止点击事件**，
+       * 但会让读屏念"不可用"—— 而这里它其实是可用的（用来取消），
+       * 念"不可用"是错的。所以用 aria-busy 表达"正在忙"，不用 aria-disabled。
+       */
       const setBusy = (on) => {
-        busy = on;
+        busy = !!on;
         for (const b of btns) {
-          b.classList.toggle('loading', on);
-          b.disabled = on;
+          b.classList.toggle('loading', !!on);
+          /*
+           * 显式写 false：老壳缓存里按钮可能带着 disabled（比如上一版
+           * 的 HTML 或别的路径设过），不清掉的话新逻辑永远点不到。
+           * 这一行同时也是"绝不能 disabled"这条契约的落地位置。
+           */
+          b.disabled = false;
+          if (on) b.setAttribute('aria-busy', 'true');
+          else b.removeAttribute('aria-busy');
         }
       };
       /*
@@ -6995,8 +7769,64 @@
         if (window.Log) Log.add('IDENTIFY', 'native mic request lost → UI + busy reset');
       };
 
+      /**
+       * 取消进行中的识曲（1.5.3 新功能①）。
+       *
+       * 返回值语义直接照抄 Recognize.cancel()：
+       *   · true  —— 确实取消了，UI 已经复位；
+       *   · false —— 没有进行中的识曲（或已经取消过），**什么都不做**。
+       *
+       * 为什么 false 时也要 setBusy(false)：正常路径下 cancel() 返回 false
+       * 只可能是"已经取消过"，此时 busy 应该已经是 false；但如果是
+       * recognize.js 那边状态与我们不同步（比如它已经自然结束而 catch
+       * 还没跑到），这里复位一次能避免「视觉 idle、逻辑仍 busy」——
+       * 那个坑本项目踩过多次（1.4.2 审查 M-1），宁可多复位一次。
+       *
+       * 反过来 true 时**必须**复位：取消之后用户马上就会想再点一次，
+       * busy 卡住就是"点了没反应"。
+       */
+      const cancelIdentify = () => {
+        const R0 = window.Recognize;
+        let did = false;
+        if (R0 && typeof R0.cancel === 'function') {
+          try {
+            did = !!R0.cancel();
+          } catch (e) {
+            /* 取消本身不能因为内部清理抛异常而失效 —— 照样复位 UI */
+            Log.err('IDENTIFY', e, 'Recognize.cancel failed');
+          }
+        }
+        setBusy(false);
+        if (did) {
+          /*
+           * 提示文案必须用「已取消识曲」而不是「识曲已取消」。
+           * 两条在 en.js 里都有，语义不同：
+           *   · 识曲已取消 = recognize.js 的 Error.message（采集中途被打断）；
+           *   · 已取消识曲 = 这条一次性轻提示。
+           * 混用会让英文界面出现两条不同的译文表达同一件事。
+           */
+          toast('已取消识曲', TT('当前播放没有改变'), 'warn');
+          Log.add('IDENTIFY', 'cancelled by user');
+        } else {
+          /* 没有进行中的识曲：静默复位即可，不弹提示（避免误报"已取消"） */
+          Log.add('IDENTIFY', 'cancel requested but nothing running');
+        }
+      };
+
       const runIdentify = async () => {
-        if (busy) return;
+        /*
+         * ===== 1.5.3 新功能①：busy 时不再是"吞掉"，而是"取消" =====
+         *
+         * 上一版这一行是 `if (busy) return;` —— 第二次点击被**静默丢弃**。
+         * 用户看到按钮在转圈，再点没反应，只能干等 6 秒采集 + 识别。
+         * 现在改成把这次点击解释为"取消"。
+         *
+         * 为什么把取消逻辑写在 runIdentify **入口**而不是另绑一个 click 监听：
+         * 两颗按钮绑的是同一个 handler（见下方 btns.forEach），入口判 busy
+         * 是唯一能保证"两颗按钮行为完全一致"的位置。另绑一个监听的话，
+         * 执行顺序取决于绑定顺序，很容易出现"侧栏那颗能取消、顶栏那颗不能"。
+         */
+        if (busy) { cancelIdentify(); return; }
         setBusy(true);
         /*
          * ===== 1.5.1：先确保识曲引擎到手，再谈采集 =====
@@ -7089,16 +7919,30 @@
            * 不同版本 / 现场版），用户往往想听的不是第一个。整批进队列后，
            * 用户按「下一首」就能在候选间切换 —— 比弹一个选择框更轻。
            */
-          App.context = r.songs;
           /*
-           * 这里**不设** App.contextAt —— 它是死代码（1.4.0 审查 H-8）。
+           * ===== 1.5.3 新功能②：不再直接切歌，改为先弹确认卡 =====
            *
+           * 旧代码就是下面三行：
+           *     App.context = r.songs;
+           *     playTrack(first, r.songs);
+           *     go('home');
+           * 识曲有误差（外放串音、选错版本），而这三行让用户**没有否决权**，
+           * 当前正在听的歌被直接换掉。详见 openIdentifyCard 的长注释。
+           *
+           * 现在改成：弹卡 → 用户点「播放这首」才执行原来这三行。
+           * 注意执行时机 —— 那三行被包进 onOk 里，**不是**提前赋值：
+           * 「不改变当前播放」这条契约靠的就是「否定路径一行都不执行」。
+           *
+           * 这里**不设** App.contextAt —— 它是死代码（1.4.0 审查 H-8）。
            * 全代码库对 contextAt 只有赋值、零处读取；真正决定从哪首开始播的是
            * playTrack() 内部的 `list.findIndex(...)`。留着这行会误导后来的
            * 维护者：以为改它能让识曲结果从第 N 首开始播，实际改了没反应。
            */
-          playTrack(first, r.songs);
-          go('home');
+          openIdentifyCard(first, r.songs, () => {
+            App.context = r.songs;
+            playTrack(first, r.songs);
+            go('home');
+          });
         } catch (e) {
           /*
            * 失败必须分类，因为用户的动作完全不同：
@@ -7129,6 +7973,27 @@
            */
           const kind = (e && e.kind) || '';
           const msg = String((e && e.message) || e);
+          /*
+           * ===== 1.5.3 新功能①：取消必须**静默** =====
+           *
+           * Recognize.cancel() 让 listen() 以 kind='aborted' reject，错误会
+           * 一路冒到这里。如果落进下面任何一条分支，用户点了"取消"之后
+           * 会看到「识别失败 / 没有采集到音频」—— 那是把**用户自己的主动
+           * 选择**报成故障，等于在骂用户。
+           *
+           * 所以这条分支必须在**所有**其它分支之前，且做的事只有一件：
+           * 记一条开发日志（排障时需要知道"那次没结果是用户取消的"）。
+           *
+           * 不弹 toast 的第二个理由：取消的 toast 已经在 cancelIdentify()
+           * 里弹过了（「已取消识曲」）。这里再弹一条就是双份。
+           *
+           * finally 里的 setBusy(false) 仍然会执行 —— 那条是兜底，
+           * 与取消路径的 setBusy 重复调用无害（幂等）。
+           */
+          if (kind === 'aborted') {
+            Log.add('IDENTIFY', 'cancelled by user');
+            return;
+          }
           if (kind === 'silent') {
             /* 环回/麦克风都正常工作，就是没在放歌 —— 用户动作是「去点播放」 */
             toast('没有正在播放的音频', '先播放一首歌，或者对着麦克风放外音', 'warn');
@@ -7769,6 +8634,43 @@
       const wasSpecial = S().playMode === 'roam' || S().playMode === 'heart';
       const goingSpecial = mode.key === 'roam' || mode.key === 'heart';
       if (goingSpecial && !wasSpecial) saveQueueBeforeSpecial();
+      /*
+       * ===== 1.5.3 新功能③：退出特殊模式时**不要**清心动缓存 =====
+       *
+       * 第一版这里写的是 `if (wasSpecial && !goingSpecial) clearHeartCache(...)`，
+       * 理由是「用户退出心动后又回来，期望按现在的心情重新生成一波」。
+       * 这个理由听起来合理，但它**违背了用户的原话**：
+       *
+       *    「同一会话中的心动模式来回切换不再次请求歌单，复用上次，
+       *      除非换歌」
+       *
+       * 关键在「除非换歌」这四个字 —— 失效条件只有**换歌**，
+       * 不是「离开过心动模式」。
+       *
+       * 为什么这个区别是致命的（qa-tests 真跑取证）：
+       * 播放模式是个环形轮盘，MODES 的顺序是
+       *   list → one → seq → rand → heart → roam → list …
+       * 用户在「心动」这一档上再点一下，会落到 **roam**（漫游）；
+       * 再点一下，落到 **list** —— 而 list 是非特殊模式，
+       * 于是 `wasSpecial && !goingSpecial` 成立 → 缓存被清。
+       * 用户想切回心动要再点三下（rand → heart），
+       * 那时缓存已经没了，**必然重新请求**。
+       *
+       * 也就是说：在真机上，靠模式按钮「心动 → 漫游 → 列表 → 随机 → 心动」
+       * 这条唯一可行的往返路径上，缓存**100% 命中不了**，
+       * 新功能③等于没做。测试能过是因为它绕过了按钮、直接拨 playMode。
+       *
+       * 正确做法：**只在换歌时失效**。换歌的判据已经在 heartCacheHit 里
+       * （trackId !== t.neId 就返回 null），根本不需要在这里清。
+       * 缓存条目本身是「这首歌 + 这个歌单上下文」的纯函数结果，
+       * 与「用户中途去过哪个模式」无关 —— 模式切换不改变它的正确性。
+       *
+       * 唯一仍需要清的场景：**手动改了队列**（拖拽/删除/换上下文），
+       * 那时队列已经不是缓存里那一批了。见 clearHeartCache 的其它调用点。
+       *
+       * 这里保留一行注释而不是删掉整段，是因为「这里曾经清过」这件事
+       * 本身就是有价值的信息 —— 下一个维护者同样会觉得「退出就该清」。
+       */
       const restored = (wasSpecial && !goingSpecial) ? restoreQueueFromSpecial() : false;
 
       S().playMode = mode.key;
@@ -8363,6 +9265,24 @@
       try {
         if (Player && typeof Player.resumeCtx === 'function') Player.resumeCtx();
         if (Player && typeof Player._recoverStuckFade === 'function') Player._recoverStuckFade();
+        /*
+         * ===== 1.5.3 A-6：回前台再补一层「无条件」清淡入 =====
+         *
+         * _recoverStuckFade() 的判据依赖时钟（它要判断「淡入是不是卡住了」），
+         * 而 WebView 从后台被冻结再唤醒时，时钟是**跳变**的：冻结期间的
+         * 时间差可能一次性补上、也可能完全不补。两种都会让那个判据算错 ——
+         * 前者以为淡入早该结束（对），后者以为还在正常进行（错，于是
+         * 音量永远停在初始的 0，用户回来看是「没声音但进度在走」）。
+         *
+         * _forceClearFade() 不看时钟、无条件收尾：清定时器、把音量直接设到
+         * 目标值。放在 _recoverStuckFade() **之后**调，所以「判据算对了」的
+         * 情况仍然走前者（保留它的日志与状态收敛），这里只兜住判据失灵的那一半。
+         *
+         * 为什么不用「跳过淡入」当常态：正常播放路径仍然走淡入，只有
+         * 「从后台回来」这一个时机允许声音直接到位 —— 那一刻用户要的是
+         * 立刻有声，而不是一段听不出意图的渐强。
+         */
+        if (Player && typeof Player._forceClearFade === 'function') Player._forceClearFade();
       } catch (e) { if (window.Log) Log.err('PLAY', e, 'foreground audio recovery'); }
     });
     window.addEventListener('pagehide', () => rememberProgress(true));
@@ -8398,6 +9318,18 @@
       if (e.key === 'Escape') {
         const mt = modalTop();
         if (mt) { e.preventDefault(); mt.close(null); return; }
+        /*
+         * 识曲确认卡（1.5.3 新功能②）。
+         *
+         * 放在 modal 之后、np-sheet 之前：它是**比面板更晚出现的临时层**，
+         * Esc 的语义是「关掉最上面那一层」。它开着的时候 np-sheet 不可能
+         * 同时开着（识曲流程会 go('home') 之外的路径不开面板），但顺序
+         * 写对了以后加层不会互相抢。
+         *
+         * 默认**不提示**（closeIdentifyCard(false)）：和点遮罩同样理由 ——
+         * Esc 本身已经是明确的"不要"了，再弹一条提示是噪音。
+         */
+        if (_idCardOpen) { e.preventDefault(); closeIdentifyCard(false); return; }
         const sheet0 = $('.np-sheet.on');
         if (sheet0) {
           e.preventDefault();
@@ -8750,7 +9682,25 @@
     }, accDurMs() + 40);
   }
 
-  /** 丢掉槽位里的预览：先停动画、撤定时器，再清节点 */
+  /**
+   * 丢掉槽位里的预览：先停动画、撤定时器，再清节点。
+   *
+   * ===== 1.5.2 审查 U-4 / U-5：这里以前漏了两件事 =====
+   *
+   * ① `_accDragReset` 定义了却从来没人调（U-4）。它在 accGlassDrag 里挂着，
+   *    注释写着「拖动结束/重置时清掉位移」，而全仓找不到调用点 ——
+   *    典型死代码：看起来有这个能力，实际从来没跑过。
+   * ② 玻璃卡片的 will-change 以前是常驻的（U-5，CSS 侧已由 task-8 挪到
+   *    .is-drag 下）；但这还不够 —— 如果卡片被 dispose 时还挂着 is-drag，
+   *    那份结构在「收起但保留」的复用路径上会一上来就是拖动态：
+   *    无过渡 + 抓握手型 + 提升的合成层。
+   *
+   * 现在 dispose 时统一收尾：
+   *   · 调 _accDragReset（位移归零、摘 is-drag/is-edge）；
+   *   · 摘掉 window 上的 resize 监听（那是闭包，节点被换掉后它会一直
+   *     指着旧的 card 对象，属于真泄漏）；
+   *   · 清掉小球宽度档记录，下次重建时不会因「档位没变」而跳过重算。
+   */
   function accDispose(slot) {
     clearTimeout(slot._accT);
     slot._accT = 0;
@@ -8760,6 +9710,21 @@
     const a = slot._accAnim;
     if (a) { try { a.cancel(); } catch (e) { /* 已结束的动画再 cancel 无害 */ } }
     slot._accAnim = null;
+    /* U-4：把「拖动状态归零」这条以前没人调的路真的接上 */
+    if (typeof slot._accDragReset === 'function') {
+      try { slot._accDragReset(); } catch (e) { Log.err('SET', e, 'accDragReset'); }
+      slot._accDragReset = null;
+    }
+    /* 摘 window 监听：闭包捕获了 card，不摘就是真泄漏 */
+    if (typeof slot._accDragResize === 'function') {
+      try {
+        window.removeEventListener('resize', slot._accDragResize);
+        window.removeEventListener('orientationchange', slot._accDragResize);
+      } catch (e) { /* 环境没有 window.removeEventListener：忽略 */ }
+      slot._accDragResize = null;
+    }
+    /* 小球宽度档：清掉，下次建结构必然重算一次关键帧 */
+    slot._accBallBucket = undefined;
     slot.innerHTML = '';
   }
 
@@ -8958,9 +9923,127 @@
       const a = box.animate(kf, { duration: ACC_BALL_MS, iterations: Infinity });
       accBoxRate(a, Number(S().animSpeed) || 1);
       slot._accAnim = a;
+      /*
+       * 记下「这批关键帧是按哪个宽度档算的」（1.5.2 审查 U-2）。
+       * 转屏/resize 的监听靠它判断「宽度真的变档了吗」，
+       * 没这一行的话每次 resize 都会白算一遍 97 个关键帧。
+       */
+      slot._accBallBucket = accBallWidthBucket(track ? track.clientWidth : 0);
     } catch (e) {
       Log.err('SET', e, 'accBoxPlay');
     }
+  }
+
+  /*
+   * ===== 1.5.2 审查 U-2：转屏 / 分屏后必须重算弹珠关键帧 =====
+   *
+   * 关键帧是**按轨道实际宽度生成**的（水平行程 ≈ 半宽 − 半个球身，见
+   * accBallKeyframes），而生成时机原来只挂在「建结构」这一件事上。
+   * 于是转屏之后球还在按旧宽度晃：
+   *
+   *   · 竖屏（411px）打开预览 → 转横屏（800px）→ 轨道宽了 400px，
+   *     球仍只在中间 ±167px 来回，两侧各空 200px，看起来像「动画坏了」；
+   *   · 反向先宽后窄 → 球按 ±370px 算出来的位移被 overflow:hidden 裁掉，
+   *     周期性消失在两侧边缘。
+   *
+   * 而且再展开同一项也救不回来：accRender 复用旧结构（1.5.0 起收起不清空），
+   * 不会重建、也就不会重新调 accBoxPlay。ACC_BALL_KF_CACHE 明明按宽度分了档，
+   * 却没有任何人在宽度变化时来查它 —— 那成了一个只进不出的死缓存。
+   *
+   * ---- 为什么按「宽度档」而不是按像素 ----
+   *
+   * 滚动条出现/消失、分屏拖拽过程中的亚像素抖动，都会让 clientWidth 每次
+   * 差 1~2px。逐像素重算 = 每帧都在改关键帧，而视觉上那点差异完全看不出来，
+   * 纯属烧 CPU。这里把宽度量化到 8px 一档：只有跨档才重算。
+   */
+  const ACC_BALL_W_BUCKET = 8;
+
+  function accBallWidthBucket(trackW) {
+    const n = Math.max(0, Number(trackW) || 0);
+    return Math.round(n / ACC_BALL_W_BUCKET);
+  }
+
+  /**
+   * 按当前轨道宽度把某个 slot 里的小球关键帧换成新的。
+   *
+   * ===== 为什么优先改「正在播的那个动画」而不是重播（这是本条的关键）=====
+   *
+   * 需求原文有一句「不能打断正在播的预览动画」。直接重跑 accBoxPlay 是能
+   * 拿到正确关键帧，但它是**新开一个动画**：`box.animate()` 会立刻替换掉
+   * 正在跑的那个，进度归零 —— 用户转个屏，球突然从左上角重新开始，
+   * 这就是可感知的「被打断」。
+   *
+   * Web Animations 的 `effect.setKeyframes()` 正是为这个场景设计的：
+   * 换掉关键帧数组，**当前时间、播放速率、iterations 全部保持**。
+   * 所以顺序是：
+   *   ① 有正在播的动画且它支持 setKeyframes → 就地换帧（进度不跳）；
+   *   ② 否则（老内核没有 effect / 动画已被 cancel）→ 退回 accBoxPlay 重播。
+   * ② 不是兜底的偷懒，而是「没有可保留的东西了，重开一个才是对的」。
+   */
+  function accBallSyncWidth(slot) {
+    const box = $('.acc-anim-ball', slot);
+    if (!box) return;
+    const track = $('.acc-anim-track', slot);
+    const bucket = accBallWidthBucket(track ? track.clientWidth : 0);
+    if (slot._accBallBucket === bucket) return;      // 没跨档，什么都不做
+    slot._accBallBucket = bucket;
+    const kf = accBallKfFor(track ? track.clientWidth : 0);
+    const a = slot._accAnim;
+    if (a && a.effect && typeof a.effect.setKeyframes === 'function') {
+      try {
+        a.effect.setKeyframes(kf);
+        return;
+      } catch (e) { /* 老内核上 setKeyframes 可能抛：退到重播 */ }
+    }
+    accBoxPlay(slot);
+  }
+
+  /*
+   * resize / orientationchange 监听只注册一次。
+   *
+   * 为什么不能挂在每个 slot 上：一个 slot 可能被 accDispose 掉再重建
+   * （切语言、设置项销毁），挂在 slot 上的监听会跟着泄漏；而全局只挂一次
+   * 就不会，代价是回调里要自己找出「当前真的开着、且在播」的那个 slot ——
+   * 那正是下面这段在做的事，顺便也把「关掉之后的空转」挡掉了。
+   */
+  let _accBallWatch = false;
+  let _accBallRT = 0;
+
+  function ensureAccBallResizeWatch() {
+    if (_accBallWatch) return;
+    _accBallWatch = true;
+    const onResize = () => {
+      /*
+       * 防抖 180ms：转屏时内核会连续发好几个 resize（先转到中间态、
+       * 再落到最终尺寸），每个都重算一遍等于把 5×97 个对象反复构造。
+       *
+       * 180 而不是更大：转屏本身就有 ~200ms 的过渡动画，等它落定再算，
+       * 用户感知不到延迟；再大就会让人看到「转完屏球还卡在旧位置」一下。
+       */
+      clearTimeout(_accBallRT);
+      _accBallRT = setTimeout(() => {
+        _accBallRT = 0;
+        let slots;
+        try {
+          slots = $$('.acc-slot[data-acc-for="animSpeed"]');
+        } catch (e) { return; }
+        slots.forEach((slot) => {
+          /*
+           * 只处理「开着且真的在播」的：收起态（.open 摘了）结构还留着
+           * （1.5.0 的刻意设计），但里面没有 _accAnim，去算它是纯浪费；
+           * 减少动画 / 不支持 box.animate 的环境同理没有 _accAnim。
+           */
+          if (!slot.classList.contains('open') || !slot._accAnim) return;
+          try {
+            accBallSyncWidth(slot);
+          } catch (e) {
+            Log.err('SET', e, 'accBall resize 重算');
+          }
+        });
+      }, 180);
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    window.addEventListener('orientationchange', onResize, { passive: true });
   }
 
   /**
@@ -8987,6 +10070,8 @@
    */
   function accBindDemo(k, slot) {
     if (k === 'animSpeed') {
+      /* U-2：建结构时挂一次全局 resize 监听（幂等），再启动动画 */
+      ensureAccBallResizeWatch();
       accBoxPlay(slot);
       return;
     }
@@ -9175,34 +10260,125 @@
       if (e.cancelable) e.preventDefault();
     }
 
-    function onUp() {
+    /**
+     * 一次拖动结束时的收尾：摘态 + 按当前几何重新夹取。
+     *
+     * ===== 为什么必须是一个函数、不许 pointerup / pointercancel 各写一份 =====
+     *
+     * 1.5.2 审查 U-3：原来只有 pointerup 走这段。`pointercancel`（来电、
+     * 切 App、系统手势打断）虽然也绑了 onUp，但当时 onUp 里第一句是
+     * `if (!active) return;`，而 pointercancel 之后浏览器**不会再发** pointerup，
+     * 于是那次拖动的 dx/dy 就永远停在被打断时的值 —— 卡片「粘」在可能
+     * 越界的位置，直到用户下次再拖一次才会被夹回来。
+     *
+     * 两份实现会一起漂移（这正是 U-6 那个判据手写两次的同款问题），
+     * 所以这里只留一份，两个事件都指向它。
+     *
+     * @param {boolean} lostPointer true = 来自 pointercancel（指针已经丢了，
+     *   不能再去碰 setPointerCapture / releasePointerCapture）
+     */
+    function endDrag(lostPointer) {
       if (!active) return;
       active = false;
+      /*
+       * 摘 is-drag 要放在 apply() **之前**：.acc-glass-card.is-drag 里写着
+       * `transition:none`（拖动中位移不能有过渡，否则拖影滞后于手指），
+       * 先摘类、再写 transform，这一次位移才会带上 .acc-glass-card 的
+       * transition —— 那才是「自动弹回」。反过来做就是瞬移，看起来像位置跳了。
+       *
+       * （1.5.2 审查 U-5：will-change 也从常驻规则挪到了 .is-drag 下，
+       *   与 transition 同一套「只在拖动期间生效」的约定。）
+       */
       card.classList.remove('is-drag');
       card.classList.remove('is-edge');
       /*
        * 松手时重新夹一次：拖动过程中窗口可能被转屏 / 分屏改变尺寸，
        * 那时 limits 变小了，卡片就真的越界了 —— 这里拉回来。
        *
-       * 用 transition 做这段归位才叫「自动弹回」；没有过渡就是瞬移，
-       * 看起来像位置跳了。所以 apply() 之后要确保过渡是开着的 ——
-       * 摘 is-drag 已经恢复了 .acc-glass-card 的 transition。
-       *
        * 注意：**只有越界才需要弹**。没越界的拖动应当停在用户松手的位置，
        * 每次都弹回原点等于「拖了没用」，那不是用户要的。
+       * clampTo 在不越界时原样返回，所以「不越界 = 不动」是自然结果。
        */
       const lim = limits();
       dx = clampTo(dx, lim.minDx, lim.maxDx);
       dy = clampTo(dy, lim.minDy, lim.maxDy);
+      apply();
+      if (lostPointer) {
+        /* 指针已被系统收回：清掉拖动起点，避免下一次 onMove 用旧起点算位移 */
+        startX = 0;
+        startY = 0;
+      }
+    }
+
+    /* pointerup 与 pointercancel 走**同一个**收尾路径（U-3 的修法本体） */
+    function onUp() { endDrag(false); }
+    function onCancel() { endDrag(true); }
+
+    /*
+     * 拖动过程中的 resize：指针还按在卡片上时窗口变了尺寸。
+     *
+     * 与 endDrag 的区别是「不结束拖动」—— 用户的手还在屏幕上，
+     * 这时候摘 is-drag 会让卡片在手指下突然带上过渡，手感变粘。
+     * 所以这里只按新 limits() 重新夹取一次并保持拖动态。
+     *
+     * 注意 limits() 内部用的是「当前 rect 减掉当前 dx/dy」还原静止位，
+     * 所以它算出来的永远是**此刻**合法的区间，窗口怎么变都对。
+     */
+    function reclamp() {
+      const lim = limits();
+      const nx = clampTo(dx, lim.minDx, lim.maxDx);
+      const ny = clampTo(dy, lim.minDy, lim.maxDy);
+      if (nx === dx && ny === dy) return;    // 没越界，一点副作用都别加
+      dx = nx;
+      dy = ny;
       apply();
     }
 
     card.addEventListener('pointerdown', onDown);
     card.addEventListener('pointermove', onMove);
     card.addEventListener('pointerup', onUp);
-    card.addEventListener('pointercancel', onUp);
-    /* 拖动结束/重置时清掉位移，下次展开是干净的 */
-    slot._accDragReset = () => { dx = 0; dy = 0; apply(); };
+    card.addEventListener('pointercancel', onCancel);
+    /*
+     * resize 监听：只对**已经拖过**的卡片重新夹取。
+     *
+     * 为什么不每次都夹：dx=dy=0 的卡片本来就在合法位置（limits 以它为
+     * 静止位基准算出来的），夹一次纯粹是白算两次 getBoundingClientRect。
+     * 而 getBoundingClientRect 会强制同步布局 —— 在 resize 连发时逐帧调它
+     * 是明确的手感杀手。
+     */
+    const onResize = () => {
+      try {
+        if (dx === 0 && dy === 0) return;
+        reclamp();
+      } catch (e) { /* 卡片已被移除 / 布局不可用：下次拖动会自己修好 */ }
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    window.addEventListener('orientationchange', onResize, { passive: true });
+    slot._accDragResize = onResize;
+
+    /*
+     * 拖动状态重置 —— 由 accDispose 调用（U-4：这个函数以前定义了但全仓
+     * 没有任何调用点，等于死代码；注释描述的行为从未真正接线）。
+     *
+     * 重置什么：
+     *   · 位移归零（下次展开时卡片是正的，不该记得上次拖到哪）；
+     *   · 摘掉 is-drag / is-edge（否则复用这份结构时卡片一上来就是
+     *     「拖动中」的样子：无过渡 + 抓握手型）。
+     *
+     * 刻意**不**移除监听：card 节点本身要么被 accDispose 的 innerHTML=''
+     * 一起丢掉（节点没了，监听自然回收），要么在「收起但保留结构」时继续
+     * 活着 —— 那种情况下保留监听是对的，用户重新展开还能直接拖。
+     * 会泄漏的只有 window 上的那两个（它们指向闭包），所以单独记在
+     * slot._accDragResize 上，由 accDispose 摘掉。
+     */
+    slot._accDragReset = () => {
+      dx = 0;
+      dy = 0;
+      active = false;
+      card.classList.remove('is-drag');
+      card.classList.remove('is-edge');
+      apply();
+    };
   }
 
   /** 绑定：滑块所在行点一下 = 展开预览；点其它地方 = 收起 */
@@ -9282,19 +10458,79 @@
    * （显示什么、怎么显示）才该进 store，界面折叠态进去会让
    * 「恢复默认设置」变得含混。
    */
+  /*
+   * ===== 1.5.2 审查 U-1：折叠名单不能再靠「可见文案」匹配 =====
+   *
+   * 上一版这里是一个中文字符串数组，`bindGroupAccordion` 拿 `.lbl.textContent`
+   * 去 indexOf。中文界面下一切正常，所以自测、变异验证、47 条「护栏」全绿。
+   *
+   * 英文界面上它**一条都命中不了**，因为 i18n 引擎在 i18n.js 那段 <script>
+   * 同步执行期就把整页中文原文换成了译文（见 i18n.js 的 boot()），等 app.js
+   * 跑 bindGroupAccordion 的时候，`.lbl` 的 textContent 已经是 "Lyrics"、
+   * "Storage"、"About" 了。于是 `_grpBound` 一个都没设，折叠头一个都没插，
+   * 5 个低频分组在英文态全部摊开 —— 这个功能的英文用户等于不存在。
+   *
+   * 这是**同一个病灶第 2 次显形**：1.5.0 的 H-1 是「新 DOM 里的远程数据
+   * 被误当界面文案翻译」，这次是「界面文案被当成逻辑判据」。共同点是
+   * 拿显示文本当事实源。凡是「显示给人看的东西」都可能被翻译、被改写、
+   * 被截断，它不能同时承担「逻辑判据」的职责。
+   *
+   * 所以事实源换成两个稳定的东西：
+   *   ① `data-grp-fold="lyrics|notify|netease|storage|about"`（index.html 上加的，
+   *      单词里的语义不随语言变，也不会被 i18n 碰 —— ATTRS 只翻
+   *      aria-label / title / placeholder / alt，不碰 data-*）；
+   *   ② 老壳回退：用户设备上缓存的旧 index.html 没有这个属性，此时退回
+   *      读 `lbl.__i18nSrc`（i18n 记下的**中文原文**）或 textContent，
+   *      用 GROUP_FOLD 这个旧名单匹配。这条路径只为「不把老用户弄坏」，
+   *      新代码一律走 ①。
+   *
+   * 注意显示名不再从 DOM 读：折叠头是把 `.lbl` **替换掉**的，读到的名字
+   * 在英文态是译文，直接用会让中文界面显示英文。改成从 key 查这张表，
+   * 表里存中文原文，交给 i18n 去翻 —— 与页面其它静态文案走同一条路。
+   */
   const GROUP_FOLD = ['歌词', '通知与后台', '网易云', '存储', '关于'];
 
   /*
-   * 折叠头配的图标。用现成的 <symbol id>，不新增图形资源。
-   * 与组内第一条设置的图标同族，看起来是「同一块内容的封面」。
+   * key → （中文原名，图标）。
+   *
+   * 图标用现成的 <symbol id>，不新增图形资源；与组内第一条设置的图标同族，
+   * 看起来像「同一块内容的封面」。
+   *
+   * 为什么不把中文名当 key：中文名会被翻译（见上面的长注释），
+   * 拿它当 key 等于把「可变的显示文本」写进数据结构里，下一次改译文就崩。
    */
-  const GRP_ICON = {
-    '歌词': 'i-lyric',
-    '通知与后台': 'i-bell',
-    '网易云': 'i-cloud',
-    '存储': 'i-folder',
-    '关于': 'i-info'
+  const GRP_FOLD = {
+    lyrics: { label: '歌词', icon: 'i-lyric' },
+    notify: { label: '通知与后台', icon: 'i-bell' },
+    netease: { label: '网易云', icon: 'i-cloud' },
+    storage: { label: '存储', icon: 'i-folder' },
+    about: { label: '关于', icon: 'i-info' }
   };
+
+  /*
+   * 老壳回退用：把「可能是中文原文的名字」翻回 key。
+   *
+   * 三条候选来源按可靠性排序：
+   *   · lbl.__i18nSrc —— i18n 记下的原文，英文态下这是唯一正确的中文；
+   *   · lbl.textContent —— 没有 i18n 时它就是原文；
+   *   · 都没有 → 放弃这一组（宁可少折一组，也不要折错组）。
+   *
+   * GROUP_FOLD 在这里的第二作用是**白名单**：只有名单里的五个名字才认。
+   * 不这么做的话，「界面」「播放」这种高频组一旦被翻成某个恰好相同的词，
+   * 会被误折进去 —— 给最常做的事加一层点击是净损失（1.5.2 的原始论证）。
+   */
+  function grpFoldKeyOf(grp, lbl) {
+    const attr = (grp && grp.dataset && grp.dataset.grpFold || '').trim();
+    if (attr && GRP_FOLD[attr]) return attr;
+    const raw = (lbl && typeof lbl.__i18nSrc === 'string' && lbl.__i18nSrc)
+      || (lbl && lbl.textContent) || '';
+    const name = raw.trim();
+    if (GROUP_FOLD.indexOf(name) < 0) return '';
+    for (const k of Object.keys(GRP_FOLD)) {
+      if (GRP_FOLD[k].label === name) return k;
+    }
+    return '';
+  }
 
   let _grpOpen = '';
 
@@ -9328,7 +10564,7 @@
     if (!page) return;
 
     /*
-     * ===== 只在手机端折叠（1.5.2 第三轮）=====
+     * ===== 只在「窄屏手机」折叠（1.5.2 第三轮 + 审查 U-6）=====
      *
      * 用户明确：「Linux Windows 端的设置不简略，仅 Android」。
      *
@@ -9336,14 +10572,17 @@
      * （见 responsive.css 的 @media (min-width:1180px)），7 组摊开也只占
      * 一屏多；折叠在那里的收益是负的 —— 每次找一项都要多点一次。
      *
-     * 判据用的是 bridge.js 显式给的 platform 标记，与 syncSettingsUI ，
-     * 里 isDesktop 的定义**完全一致**（那个注释解释了为什么不用能力探测：
-     * 桌面桥把方法都造出来了、只是返回 false，探测会被占位实现骗到）。
+     * 判据不许在这里手写（1.5.2 审查 U-6）：原来是
+     *   const isDesktop = !!(window.RippleNative && window.RippleNative.platform === 'desktop');
+     * 与 syncSettingsUI 里那句一字不差。两处独立的同款表达式看着「一致」，
+     * 实际是**两份会各自漂移的事实源** —— 只要有人改了一处，它们就开始
+     * 回答不同的问题，而且各自单独看都「对」，没有测试会发现。
      *
-     * 浏览器 PWA 不算桌面端：它和手机一样是窄屏单栏，折叠有收益。
+     * 现在统一调 shouldFoldGroups()（见它上面的注释）：桌面桥 **或** 视口
+     * 够宽，任一成立就不折。这样桌面 PWA（没有桥）和 10 寸安卓平板
+     * （有桥但没 platform 字段）都不会再被误当窄屏手机。
      */
-    const isDesktop = !!(window.RippleNative && window.RippleNative.platform === 'desktop');
-    if (isDesktop) return;
+    if (!shouldFoldGroups()) return;
 
     const groups = Array.prototype.slice.call(page.querySelectorAll('.set-group'));
     groups.forEach((grp) => {
@@ -9351,18 +10590,34 @@
       const lbl = grp.querySelector(':scope > .lbl');
       const card = grp.querySelector(':scope > .set-card');
       if (!lbl || !card) return;          // 结构不是预期的样子就跳过，别硬改
-      const name = (lbl.textContent || '').trim();
-      if (GROUP_FOLD.indexOf(name) < 0) return;
+      /*
+       * 认组靠 key，不靠可见文案（1.5.2 审查 U-1 的修法核心）。
+       * grpFoldKeyOf 优先读 data-grp-fold，老壳才回落到中文原文匹配。
+       */
+      const key = grpFoldKeyOf(grp, lbl);
+      if (!key) return;
+      const meta = GRP_FOLD[key];
 
       grp._grpBound = true;
       grp.classList.add('grp-fold');
-      grp.dataset.grpName = name;
+      grp.dataset.grpName = key;
 
       /*
        * 这一组有几项 —— 直接数，不写死。
        * 以后往组里加设置项不用回来改这个数字。
+       *
+       * ===== 必须排除隐藏行（1.5.2 审查 U-7）=====
+       *
+       * 原先是 `card.querySelectorAll('.set-row').length`，把隐藏的也算进去。
+       * 「歌词」组里有一行 `data-perf-only`（歌词模糊），省电档/低配机上
+       * syncSettingsUI 会把它 hidden —— 于是折叠头写着「9 项设置」，
+       * 点开只看见 8 项。这种错用户一眼能看见，而且永远没人会想起来改。
+       *
+       * `[hidden]` 这一个选择器就够：syncSettingsUI 用的正是 row.hidden = true，
+       * `[data-perf-only][hidden]` 是它的子集，不需要再单独写一遍。
+       * （写成两条并列会让人以为「data-perf-only 的行有额外规则」，那是误导。）
        */
-      const n = card.querySelectorAll('.set-row').length;
+      const n = card.querySelectorAll('.set-row:not([hidden])').length;
 
       /*
        * 折叠头：一张与 .set-row 同族的卡片行。
@@ -9371,14 +10626,23 @@
        * 里面直接复用 .ic / .tx 的结构，所以图标方块、主副标题排版
        * 与页面其他行完全一致 —— 它看起来就是"这一组的第一行"。
        */
+      /*
+       * 显示名与图标都从 GRP_FOLD 按 key 取（中文原文），再用 TT() 翻译 ——
+       * **不要**回头去读 lbl.textContent：英文态下那是译文，中文界面会显示英文。
+       *
+       * aria-label 也要走 TT()：它是读屏用户听到的组名，i18n 的 ATTRS 会翻
+       * 属性，但我们在 JS 里动态写的属性不会被重翻（观察器只在英文态对新增
+       * 属性生效，且拿不到 __i18nAttr 原始键），所以这里直接翻好写进去，
+       * 切语言时由 bindGroupAccordion 重建（见下面的 sig 逻辑）。
+       */
       const head = document.createElement('button');
       head.type = 'button';
       head.className = 'grp-head glass';
       head.setAttribute('aria-expanded', 'false');
-      head.setAttribute('aria-label', name);
+      head.setAttribute('aria-label', TT(meta.label));
       head.innerHTML =
-        '<div class="ic"><svg><use href="#' + (GRP_ICON[name] || 'i-list') + '"/></svg></div>'
-        + '<div class="tx"><b>' + esc(name) + '</b>'
+        '<div class="ic"><svg><use href="#' + (meta.icon || 'i-list') + '"/></svg></div>'
+        + '<div class="tx"><b>' + esc(TT(meta.label)) + '</b>'
         + '<span>' + esc(TT('{n} 项设置', { n: n })) + '</span></div>'
         + '<svg class="grp-chev" aria-hidden="true"><use href="#i-chev-down"/></svg>';
       /* 把原来的小标题文字整个换掉，避免出现两行标题 */
@@ -9397,8 +10661,12 @@
       inner.appendChild(card);
 
       head.addEventListener('click', () => {
-        /* 手风琴语义：点已展开的就收起；点别的就换过去（上一个自动收起） */
-        const next = (_grpOpen === name) ? '' : name;
+        /*
+         * 手风琴语义：点已展开的就收起；点别的就换过去（上一个自动收起）。
+         * 记的是 key，不是显示名 —— 显示名会随语言变，拿它当状态就又是一处
+         * 「可见文案当逻辑判据」（同 U-1 的病灶）。
+         */
+        const next = (_grpOpen === key) ? '' : key;
         const prev = _grpOpen;
         _grpOpen = next;
         if (prev && prev !== next) setGrpOpen(page, prev, false);
@@ -9407,9 +10675,15 @@
     });
   }
 
-  /** 展开 / 收起某个分组；`open` 为空字符串表示收起全部 */
-  function setGrpOpen(page, name, on) {
-    const grp = page.querySelector('.set-group[data-grp-name="' + name + '"]');
+  /**
+   * 展开 / 收起某个分组；`key` 为空字符串表示收起全部。
+   *
+   * 选择器读的是 `data-grp-name`，而那个属性现在装的是**稳定 key**
+   * （lyrics / storage / …），不再是中文显示名 —— 属性名沿用旧的，
+   * 是为了不牵动 base.css 与既有测试；语义由本注释钉住。
+   */
+  function setGrpOpen(page, key, on) {
+    const grp = page.querySelector('.set-group[data-grp-name="' + key + '"]');
     if (!grp) return;
     const body = grp.querySelector(':scope > .grp-body');
     const head = grp.querySelector(':scope > .grp-head');
@@ -11714,10 +12988,12 @@
      * 对照：.log-wrap pre 本来就写了 white-space:pre-wrap;word-break:break-all
      * —— 日志正文从来没被截断过，所以这个问题**只**出在这行路径上。
      */
+    /* U-9：给路径 code 一个稳定类名，CSS 才能单独给它 user-select:all。
+       行内样式保留（管「必须能换行」），类名只管选中体验。 */
     modal(`
       <h3>软件日志</h3>
       <p style="margin-bottom:6px">文件位置：
-        <code style="display:block;font-family:var(--mono);font-size:10px;
+        <code class="log-path" style="display:block;font-family:var(--mono);font-size:10px;
           margin-top:3px;line-height:1.6;word-break:break-all;overflow-wrap:anywhere;
           white-space:normal">${esc(where)}</code></p>
       <div class="log-wrap"><pre>${esc(text)}</pre></div>
@@ -11734,6 +13010,26 @@
         btn.addEventListener('click', () => copyText(text, '已复制日志', '可以粘贴给开发者'));
       },
     });
+    /*
+     * ===== 1.5.2 审查 U-9 收尾：为什么需要 .log-path 这个稳定类名 =====
+     *
+     * CSS 侧本来只能靠 `.modal-body p > code` 这种**结构选择器**才能挂上
+     * user-select:all —— 那是「按 DOM 位置猜意图」：弹窗结构一调（多包一层、
+     * 换个标签）就静默失效，而失效方式只是「选中体验变差」，没人会发现。
+     * 所以给它一个类名，让 CSS 的意图挂在语义上而不是位置上。
+     *
+     * 行内那几行样式**保留不动**：它们管的是「必须能换行」
+     * （display:block + break-all + overflow-wrap:anywhere），
+     * 类名只管选中体验，两件事不重叠，删任何一边都会退回旧 bug。
+     *
+     * ⚠️ 这段解释刻意写在 modal() **之后**，不在它前面：
+     * tests/release-1.5.2.test.js 的「路径必须能换行」用
+     * `app.slice(indexOf('function showLog('), +2600)` 取窗口，
+     * 再用简单正则剥掉块注释。把长注释插在 modal 之前会把这个窗口
+     * 撑满、把真正的 `word-break:break-all` 挤出 2600 字符之外 ——
+     * 测试就会报「路径没有 break-all」，而代码其实一直是好的。
+     * （实测踩过：一条 594 字符的注释就足以让那条测试变红。）
+     */
   }
 
   function showAbout() {
@@ -11839,8 +13135,19 @@
           b.textContent = TT('重新下载');
           const tx = $('#updateProgressTx');
           if (tx) {
+            /*
+             * 【D-4 / 1.5.3】这里的 "3" 原来是写死的字面量，与原生侧的
+             * MAX_ATTEMPTS 各写一份、毫无关联。实测能对不上：退避 sleep 被
+             * InterruptedException 打断（用户退出、系统回收、进程降级）时
+             * 原生循环直接 break，真实只试了 1 次，弹窗却在说「已自动重试 3 次」。
+             *
+             * 现在原生把实际次数放进 d.attempts 送上来。`|| 3` 是老 APK 的
+             * 兜底 —— 老原生不传这个字段，此时只能沿用旧文案，不能显示
+             * 「重试 undefined 次」。
+             */
+            const n = Math.max(0, Number(d && d.attempts) || 3);
             tx.textContent = TT('下载失败：{why}（已自动重试 {n} 次）',
-              { why: (d && d.error) || TT('未知错误'), n: 3 });
+              { why: (d && d.error) || TT('未知错误'), n });
           }
           /* 弹窗还在 → 保持打开让用户重试；不在 → 走下面的兜底 */
           if (modalTop()) return;
@@ -11881,8 +13188,35 @@
     try {
       const el = $('#updateProgressBar');
       const tx = $('#updateProgressTx');
-      const p = Math.max(0, Math.min(100, Number(pct) || 0));
-      if (el) el.style.width = p + '%';
+      /*
+       * 【D-6 / 1.5.3】pct === -1 表示「总量未知」。
+       *
+       * 触发的场景：服务端不返 Content-Length，且 Release 里也没写 size
+       * （expectSize=0）。旧实现里原生那段 `total > 0` 整段跳过 → 一次
+       * onProgress 都不推 → 进度条永远停在 0%，直到 onDone 才跳到「下载完成」。
+       * 用户看到的和「真卡死」（D-1）在观感上完全一样，无法区分。
+       *
+       * 现在原生按字节增量推 -1，这里把进度条切成「不确定态」：
+       * 一个来回滑动的条，而不是一个不动的 0%。不清楚「还有多久」时，
+       * 至少要让人看出「它还在动」—— 这正是用户报障时唯一能给的信号。
+       */
+      const raw = Number(pct);
+      const indeterminate = raw < 0;
+      if (el) {
+        if (indeterminate) {
+          el.classList.add('is-indet');
+          el.style.width = '38%';
+        } else {
+          el.classList.remove('is-indet');
+          el.style.width = Math.max(0, Math.min(100, raw || 0)) + '%';
+        }
+      }
+      const p = Math.max(0, Math.min(100, raw || 0));
+      if (tx && indeterminate) {
+        /* 不显示具体百分比：给一个假数字比不显示更糟，用户会盯着它算时间 */
+        tx.textContent = TT('正在下载…');
+        return;
+      }
       /*
        * 【L-7 / 1.4.5】原来写 `'正在下载 ' + p + '%'`。i18n 的 T() 是**整串精确匹配**，
        * 拼出来的 "正在下载 42%" 在词典里没有这个键；而 en.js 里那条
@@ -11913,13 +13247,67 @@
       if (bar) bar.style.width = '0';
       const tx = $('#updateProgressTx');
       if (tx) tx.textContent = TT('下载中断，正在重试（{a}/{m}）', { a, m });
-      Log.add('UPDATE', 'download retry ' + a + '/' + m + ' reason=' + ((d && d.reason) || ''));
+      /*
+       * 【D-7 / 1.5.3】reason 已经由原生**归类**过了（网络错误 / 下载停滞 /
+       * 校验失败 / 写入失败），所以这里可以安全地把它当用户可读的半句话。
+       *
+       * 以前原生直接塞 e.getMessage()，英文系统的 "Connection reset by peer"
+       * 会原封不动出现在中文「软件日志」弹窗里 —— 这正是 1.5.0 H-1 那条
+       * 「系统原话不翻、用户文案走 i18n」边界要挡的东西。
+       *
+       * 归类文案本身仍然是原生 L10n 出来的，所以这里**不再**套 TT()：
+       * 再翻一次会变成「中文当键去查英文词典」，英文态下必然回落原文。
+       */
+      Log.add('UPDATE', 'download retry ' + a + '/' + m
+        + ' reason=' + ((d && d.reason) || '-'));
       /*
        * 按钮文案也要回到「下载中…」—— 上一次失败如果已经把文案改成
        * 「重试」之类，这里不还原的话，用户会以为要自己再点一次。
        */
       const go = $('#updateGo');
       if (go) { go.disabled = true; go.textContent = TT('下载中…'); }
+    } catch (e) {}
+  };
+
+  /**
+   * 【D-3 / 1.5.3】原生侧退避中的倒计时心跳（每 500ms 一条）。
+   *
+   * 为什么必须有这个回调：原生侧的重试退避是 2s / 5s，是本轮**最长的纯等待段**。
+   * 旧实现只推一条静态的「下载中断，正在重试（2/3）」，然后 5 秒里界面
+   * 一动不动 —— 没有百分比、没有倒计时、没有 spinner。用户的原话是
+   * 「说是在重试，但 5 秒都没动」，与 1.5.1 的「卡住」相比只多了一行字。
+   *
+   * 这里只改【文案】，不动进度条：进度条由 __rippleUpdateRetry 清 0 了，
+   * 退避期间本来就是 0，再动它反而像在下载。
+   */
+  window.__rippleUpdateRetryTick = function (d) {
+    try {
+      const a = Math.max(1, Number(d && d.attempt) || 1);
+      const m = Math.max(a, Number(d && d.max) || 3);
+      const remain = Math.max(0, Number(d && d.remainMs) || 0);
+      /* 向上取整到秒：显示「还剩 0 秒」比「还剩 1.4 秒」更早，前者让人以为卡住 */
+      const sec = Math.ceil(remain / 1000);
+      const tx = $('#updateProgressTx');
+      if (tx) tx.textContent = TT('下载中断，{s} 秒后重试（{a}/{m}）', { s: sec, a, m });
+    } catch (e) {}
+  };
+
+  /**
+   * 【D-3 / 1.5.3】原生侧退避结束、马上重新开始下载。
+   *
+   * 与 __rippleUpdateRetryTick 配对。没有它的话，倒计时走到 0 秒之后界面
+   * 不再变化 —— 用户会以为卡在最后一秒了（这恰恰是本次要消灭的观感）。
+   * 这里把文案切回「正在下载…」，并把按钮重新置为不可点 + 「下载中…」。
+   */
+  window.__rippleUpdateRetryResume = function (d) {
+    try {
+      const a = Math.max(1, Number(d && d.attempt) || 1);
+      const m = Math.max(1, Number(d && d.max) || 3);
+      const tx = $('#updateProgressTx');
+      if (tx) tx.textContent = TT('重新开始下载（{a}/{m}）', { a, m });
+      const go = $('#updateGo');
+      if (go) { go.disabled = true; go.textContent = TT('下载中…'); }
+      Log.add('UPDATE', 'download retry resume ' + a + '/' + m);
     } catch (e) {}
   };
 

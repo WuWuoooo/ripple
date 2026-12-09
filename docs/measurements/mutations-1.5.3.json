@@ -1,0 +1,232 @@
+{
+  "_comment": [
+    "1.5.3 变异表的**唯一来源**（1.5.2 审查 T-3 建立的规矩，本轮第一次真正用上）。",
+    "中英两张表都由本文件生成：node scripts/test-count.js --mutations 1.5.3 --lang zh|en",
+    "数据由 qa-tests 的变异验证结果提供（他是负责人）；审查员做的独立变异属审计性质，不进本表。",
+    "31 条全部实测变红，0 假绿。每条都记「变异做法」与「必须变红的是哪条护栏」。",
+    "source 字段：qa-tests = qa-tests 原始变异报告里的条目；docs-writer 补/拆分 = 本轮报告作者按更细粒度补充或拆分的条目（qa-tests 最终报 19 条；本表 31 条 = qa-tests 19 + docs-writer 拆分 4 + lead 本轮补充 8，差别只是分组粒度）。",
+    "2026-12-09 真机两轮反馈后追加 8 条：心动补详情 3 条、识曲卡液态玻璃 4 条、i18n 跨行日志取样 1 条。全部实测变红。"
+  ],
+  "version": "1.5.3",
+  "measuredAt": "2026-12-09",
+  "countedBy": "node scripts/test-count.js --mutations 1.5.3 --count",
+  "rows": [
+    {
+      "zh": "把 `cancel()` 退化成立刻 `return false`",
+      "zhExpect": "识曲取消：`listen()` 必须以 `kind='aborted'` reject",
+      "en": "Degrade `cancel()` to an immediate `return false`",
+      "enExpect": "Identify-cancel: `listen()` must reject with `kind='aborted'`",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "用 `if (false)` 让 `_activeStop` 不注册",
+      "zhExpect": "识曲取消：取消后麦克风必须真释放",
+      "en": "Guard with `if (false)` so `_activeStop` is never registered",
+      "enExpect": "Identify-cancel: the microphone must really be released after cancel",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "把 `_abortRetried = false` 写回 `setTimeout`（1.5.2 原写法）",
+      "zhExpect": "A-1：重试恰好 1 次、give up 恰好 1 次",
+      "en": "Put `_abortRetried = false` back inside `setTimeout` (the 1.5.2 code)",
+      "enExpect": "A-1: retries exactly once, gives up exactly once",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "把 `_probeCors` 换成 `Promise.resolve({ok:false})`",
+      "zhExpect": "A-2：早退时仍要后台探测",
+      "en": "Replace `_probeCors` with `Promise.resolve({ok:false})`",
+      "enExpect": "A-2: must still probe in the background on the early return",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "删掉 `if (this._corsProbing.has(host)) return;`",
+      "zhExpect": "A-2：同一 host 只探一次",
+      "en": "Delete `if (this._corsProbing.has(host)) return;`",
+      "enExpect": "A-2: one probe per host",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "去掉 `this.track !== intended` 守卫",
+      "zhExpect": "A-5：旧定时器不得跨曲目",
+      "en": "Remove the `this.track !== intended` guard",
+      "enExpect": "A-5: an old timer must not cross tracks",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "无条件清 `_abortRetried` / `_abortRetryFor`",
+      "zhExpect": "A-5：作废旧定时器不能抹掉新歌额度",
+      "en": "Clear `_abortRetried` / `_abortRetryFor` unconditionally",
+      "enExpect": "A-5: invalidating the old timer must not wipe the new track's allowance",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "把 `_fadeTicks` 阈值改成会误伤正常淡入",
+      "zhExpect": "A-6：tick 正常跑时不许误判冻死",
+      "en": "Set the `_fadeTicks` threshold so a healthy fade-in trips it",
+      "enExpect": "A-6: must not misjudge a healthy fade as frozen while ticks are running",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "让 `_forceClearFade` 只清标志、不落音量",
+      "zhExpect": "A-6：`_forceClearFade` 必须停定时器且落定音量",
+      "en": "Make `_forceClearFade` clear the flag only and skip settling the volume",
+      "enExpect": "A-6: `_forceClearFade` must stop the timer and settle the volume",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "判据退回 `c.state === 'suspended'`",
+      "zhExpect": "A-7：`interrupted` 必须 resume",
+      "en": "Revert the criterion to `c.state === 'suspended'`",
+      "enExpect": "A-7: `interrupted` must resume",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "判据放宽成 `c.state !== 'running'`",
+      "zhExpect": "A-7：`closed` 不许 resume",
+      "en": "Relax the criterion to `c.state !== 'running'`",
+      "enExpect": "A-7: `closed` must not resume",
+      "source": "docs-writer 补/拆分"
+    },
+    {
+      "zh": "`grpFoldKeyOf` 退回只读 `lbl.textContent`",
+      "zhExpect": "U-1：英文态必须折起 5 个低频分组",
+      "en": "Revert `grpFoldKeyOf` to reading only `lbl.textContent`",
+      "enExpect": "U-1: all five low-frequency groups must fold in English",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "把 `shouldFoldGroups` 的宽屏兜底去掉",
+      "zhExpect": "U-6：平台判据必须是宽屏阈值",
+      "en": "Drop the wide-screen fallback from `shouldFoldGroups`",
+      "enExpect": "U-6: the platform criterion must use the wide-screen threshold",
+      "source": "docs-writer 补/拆分"
+    },
+    {
+      "zh": "把整族 `nowrap` 追加回 `base.css`",
+      "zhExpect": "U-8：普通副标题必须能换行",
+      "en": "Append the whole-family `nowrap` rule back into `base.css`",
+      "enExpect": "U-8: ordinary subtitles must wrap",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "删掉 `c.trackId !== t.neId` 比对",
+      "zhExpect": "心动缓存：换歌必重新请求",
+      "en": "Delete the `c.trackId !== t.neId` comparison",
+      "enExpect": "Heart cache: a track change must re-request",
+      "source": "docs-writer 补/拆分"
+    },
+    {
+      "zh": "把「退出心动模式就清缓存」那行加回去",
+      "zhExpect": "心动缓存：反复进出不重复请求",
+      "en": "Put the 'clear the cache when leaving heart mode' line back",
+      "enExpect": "Heart cache: repeated entry/exit must not re-request",
+      "source": "docs-writer 补/拆分"
+    },
+    {
+      "zh": "复用队列时沿用旧 `Player.index`",
+      "zhExpect": "心动缓存：复用后索引必须重定位",
+      "en": "Reuse the old `Player.index` when reusing the queue",
+      "enExpect": "Heart cache: the index must be re-located after reuse",
+      "source": "docs-writer 补/拆分"
+    },
+    {
+      "zh": "取消分支也调 `onOk()`",
+      "zhExpect": "识曲确认卡：取消不改当前播放",
+      "en": "Call `onOk()` from the cancel branch too",
+      "enExpect": "Confirm card: cancelling must not change current playback",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "删掉对象化收敛那一行",
+      "zhExpect": "S-1：坏存档不许抛",
+      "en": "Delete the object-normalisation line",
+      "enExpect": "S-1: a corrupt save must not throw",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "去掉 `finally` 里的 `queueMicrotask` 自校准",
+      "zhExpect": "S-2：锁释放后必须自我补一次",
+      "en": "Remove the `queueMicrotask` self-calibration from `finally`",
+      "enExpect": "S-2: must self-retry once after the lock is released",
+      "source": "docs-writer 补/拆分"
+    },
+    {
+      "zh": "把文案改回写死的 3",
+      "zhExpect": "D-4：失败文案读 `d.attempts`",
+      "en": "Hard-code the text back to 3",
+      "enExpect": "D-4: failure text reads `d.attempts`",
+      "source": "docs-writer 补/拆分"
+    },
+    {
+      "zh": "挖掉 `codePointLength(rtxt) > 140`",
+      "zhExpect": "T-2：141 码点必须拒",
+      "en": "Carve out `codePointLength(rtxt) > 140`",
+      "enExpect": "T-2: 141 code points must be rejected",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "元测试直接喂旧/新样本做结构性自证",
+      "zhExpect": "T-9：正则对旧写法敏感",
+      "en": "Meta-test feeds old/new samples directly as a structural self-proof",
+      "enExpect": "T-9: the regex must be sensitive to the old spelling",
+      "source": "qa-tests"
+    },
+    {
+      "zh": "把 `need` 判据改成 `return false`（等于修复前不补详情）",
+      "zhExpect": "心动补详情：缺 name/ar/dt 的歌必须被 song_detail 补回来",
+      "en": "Make the `need` predicate `return false` (i.e. no backfill, the pre-fix behaviour)",
+      "enExpect": "Heart-mode detail backfill: tracks missing name/ar/dt must be filled from song_detail",
+      "source": "lead 本轮补充"
+    },
+    {
+      "zh": "去掉补详情外层 `catch`（让失败直接抛出）",
+      "zhExpect": "心动补详情：song_detail 失败时必须降级返回原列表",
+      "en": "Remove the outer `catch` around the backfill so failures propagate",
+      "enExpect": "Heart-mode detail backfill: must still return the list when song_detail fails",
+      "source": "lead 本轮补充"
+    },
+    {
+      "zh": "把回填判据改成 `d.title !== t.title` 就覆盖（不比对兜底常量）",
+      "zhExpect": "心动补详情：只补真正缺的字段，不覆盖已有的正确值",
+      "en": "Overwrite whenever `d.title !== t.title` instead of comparing against the fallback constant",
+      "enExpect": "Heart-mode detail backfill: only fill genuinely missing fields, never overwrite a good value",
+      "source": "lead 本轮补充"
+    },
+    {
+      "zh": "从 `js/glass-lens.js` 的 `SURFACES` 删掉 `.identify-card` 那一档",
+      "zhExpect": "识曲卡液态玻璃：必须拿到专属折射滤镜 `--lg-lens`",
+      "en": "Delete the `.identify-card` entry from `SURFACES` in `js/glass-lens.js`",
+      "enExpect": "Identify card glass: must receive its own refraction filter `--lg-lens`",
+      "source": "lead 本轮补充"
+    },
+    {
+      "zh": "把展开态 `.identify-card.on` 的 box-shadow 改回只写两条外投影",
+      "zhExpect": "识曲卡液态玻璃：box-shadow 必须含 inset 高光",
+      "en": "Reduce the expanded `.identify-card.on` box-shadow back to the two outer shadows only",
+      "enExpect": "Identify card glass: box-shadow must contain the inset highlights",
+      "source": "lead 本轮补充"
+    },
+    {
+      "zh": "把 `html .identify-card:not(.on)` 降回 `.identify-card:not(.on)`（输给 base.css 主链）",
+      "zhExpect": "识曲卡液态玻璃：收起态必须完全没有投影",
+      "en": "Downgrade `html .identify-card:not(.on)` to `.identify-card:not(.on)` (loses to the base.css chain)",
+      "enExpect": "Identify card glass: the collapsed state must have no shadow at all",
+      "source": "lead 本轮补充"
+    },
+    {
+      "zh": "删掉 `components.css` 里 perf-low 的 `transition:none`",
+      "zhExpect": "识曲卡液态玻璃：perf-low 下过渡必须为 0s",
+      "en": "Delete the perf-low `transition:none` from `components.css`",
+      "enExpect": "Identify card glass: the transition must be 0s under perf-low",
+      "source": "lead 本轮补充"
+    },
+    {
+      "zh": "把 i18n 取样器的日志跳过判据退回「只看当前行前缀」",
+      "zhExpect": "i18n：跨行日志串不得被误判成界面文案",
+      "en": "Revert the i18n sampler's log skip back to \"prefix of the current line only\"",
+      "enExpect": "i18n: a multi-line log string must not be mistaken for UI copy",
+      "source": "lead 本轮补充"
+    }
+  ]
+}

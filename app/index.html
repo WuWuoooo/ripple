@@ -478,7 +478,34 @@
           -->
         </div>
       </div>
-      <div class="set-group">
+      <!--
+        ===== data-grp-fold：分组折叠的**稳定锚点**（1.5.3 审查 U-1）=====
+
+        app.js 的 bindGroupAccordion() 要判断「这一组要不要折成卡片」，
+        以前用的是 `.lbl` 的 textContent 去比对硬编码中文数组
+        GROUP_FOLD = ['歌词','通知与后台','网易云','存储','关于']。
+
+        那条路在英文界面下**100% 失效**，原因是时序：
+          i18n.js 的 boot() 在 app.js 解析**之前**就把整页中文换成了译文，
+          于是 bindGroupAccordion() 读到的是 "Lyrics"/"Storage"/"About"，
+          indexOf 一条都命中不了 —— 5 个低频分组一个都折不起来。
+        1.5.2 的真机路径就是：切 English → 完全退出 → 重进 → 设置页全部摊开。
+
+        为什么 data-* 属性是可靠的：i18n.js 的 ATTRS 只翻
+        aria-label / title / placeholder / alt，**不碰 data-***。
+        所以这个属性永远不会被译文改写，是「这一组是谁」的事实源。
+
+        ⚠️ 1.5.3 起的硬规矩：任何「拿可见文案做逻辑判据」的写法都不许再出现。
+        这是同一病灶的第 2 次显形 —— 1.5.0 H-1 那次伤的是**显示**
+        （新 DOM 写远程数据漏了 SKIP_SEL，英文界面歌名被翻译），
+        这次伤的是**功能**（折叠完全失效）。两次都是「中文可见文案
+        被当成稳定的机器可读标识」，而它从来就不是。
+
+        只给**低频**分组加（歌词 / 通知与后台 / 网易云 / 存储 / 关于）：
+        「界面」「播放」是高频分组，常开才对，加了反而每次多点一次。
+        以后新增低频分组时，这里补一个 key，app.js 的 GRP_FOLD 表补一行即可。
+      -->
+      <div class="set-group" data-grp-fold="lyrics">
         <div class="lbl">歌词</div>
         <div class="set-card glass">
           <div class="set-row">
@@ -562,7 +589,8 @@
           </div>
         </div>
       </div>
-      <div class="set-group">
+      <!-- data-grp-fold="netease"：低频分组折叠锚点，理由见上面「歌词」组那段长注释 -->
+      <div class="set-group" data-grp-fold="netease">
         <div class="lbl">网易云</div>
         <div class="set-card glass">
           <div class="set-row" role="button" tabindex="0" aria-label="接口通道">
@@ -652,7 +680,8 @@
           </div>
         </div>
       </div>
-      <div class="set-group" id="grpNotify">
+      <!-- data-grp-fold="notify"：低频分组折叠锚点，理由见「歌词」组那段长注释 -->
+      <div class="set-group" id="grpNotify" data-grp-fold="notify">
         <div class="lbl">通知与后台</div>
         <div class="set-card glass">
           <div class="set-row">
@@ -687,7 +716,8 @@
           </div>
         </div>
       </div>
-      <div class="set-group">
+      <!-- data-grp-fold="storage"：低频分组折叠锚点，理由见「歌词」组那段长注释 -->
+      <div class="set-group" data-grp-fold="storage">
         <div class="lbl">存储</div>
         <div class="set-card glass">
           <div class="set-row" role="button" tabindex="0" aria-label="已导入音乐">
@@ -710,7 +740,8 @@
         </div>
       </div>
 
-      <div class="set-group">
+      <!-- data-grp-fold="about"：低频分组折叠锚点，理由见「歌词」组那段长注释 -->
+      <div class="set-group" data-grp-fold="about">
         <div class="lbl">关于</div>
         <div class="set-card glass">
           <div class="set-row" role="button" tabindex="0" id="rowLog" aria-label="软件日志">

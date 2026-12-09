@@ -738,7 +738,7 @@ test('1.5.2 设置页：折叠头必须是一张「设置卡片行」，不能�
     '展开后箭头要翻转 180°');
 });
 
-test('1.5.2 设置页：分组折叠只在手机端做，桌面端不折', () => {
+test('1.5.2 设置页：分组折叠只在手机端做，桌面端/宽屏不折', () => {
   const js = read('app', 'js', 'app.js');
   /*
    * 用户第三轮追加：「Linux Windows 端的设置不简略，仅 Android」。
@@ -747,28 +747,90 @@ test('1.5.2 设置页：分组折叠只在手机端做，桌面端不折', () =>
    * responsive.css 的 @media (min-width:1180px)），7 组摊开只占一屏多；
    * 折叠在桌面上的收益是负的 —— 每次找一项都要多点一次。
    *
-   * 判据用 bridge.js 显式给的 platform 标记，与 syncSettingsUI 里
-   * isDesktop 的定义**完全一致**（那里解释了为什么不做能力探测：
-   * 桌面桥把方法都造出来了、只是返回 false，探测会被占位实现骗到）。
+   * ===== 1.5.3 审查 U-6：本用例的锚点在 1.5.3 被有意换掉了 =====
+   *
+   * 原来这里断言 `bindGroupAccordion` 函数体里出现 `RippleNative` /
+   * `platform === 'desktop'` / `if (isDesktop) return;` 三样。
+   * 那三条在 1.5.2 是对的（判据确实就写在那里），但它们把一个**错误的
+   * 结构**固化成了契约：判据被手写在折叠函数里，而 syncSettingsUI
+   * 里又手写了一遍同款表达式。两处「看起来一样」正是 U-6 的成因 ——
+   * 只要有人改一处，它们就开始回答不同的问题，且各自单看都「对」。
+   *
+   * U-6 的修法就是抽出 `shouldFoldGroups()` / `isDesktopShell()` /
+   * `viewportIsWide()`，全仓只保留一处判据定义。所以断言必须跟着搬到
+   * **判据的定义处**，而折叠函数里只剩一次调用 —— 否则「禁止两处手写」
+   * 这条规矩一天就会被这条测试顶回去。
+   *
+   * 要守的语义没变，一条不少：
+   *   ① 桌面包（platform === 'desktop'）不折；
+   *   ② 宽屏（平板 / 桌面 PWA 拉到 1400px）不折；
+   *   ③ 判定必须在**创建折叠头之前** return（顺序反了，头已经建好，return 白搭）。
    */
-  const i = js.indexOf('function bindGroupAccordion(');
-  assert.ok(i > 0, '缺少 bindGroupAccordion');
-  const end = js.indexOf('\n  /**', i);
-  const body = stripComments(js.slice(i, end > i ? end : i + 4000));
+  const foldAt = js.indexOf('function bindGroupAccordion(');
+  assert.ok(foldAt > 0, '缺少 bindGroupAccordion');
+  const foldEnd = js.indexOf('\n  /**', foldAt);
+  const foldBody = stripComments(js.slice(foldAt, foldEnd > foldAt ? foldEnd : foldAt + 6000));
 
-  assert.match(body, /RippleNative/,
-    '折叠要按显式平台标记判断，不能用窗口宽度猜 —— 桌面端窗口可以缩得很窄');
-  assert.match(body, /platform === 'desktop'/,
-    '判据要与 syncSettingsUI 里 isDesktop 的定义一致（platform === "desktop"）');
+  /* ① 折叠函数只许调统一判据，不许再就地手写平台表达式 */
+  assert.match(foldBody, /shouldFoldGroups\(\)/,
+    '折叠函数必须调 shouldFoldGroups() —— 判据只能有一处定义（U-6）');
+  assert.doesNotMatch(foldBody, /platform\s*===?\s*'desktop'/,
+    'bindGroupAccordion 里不许再手写 platform === "desktop" —— '
+    + '那正是 U-6 要消灭的「两处各自手写同一判据」');
+
+  /* ② 判据定义处：桌面桥 + 宽屏兜底，两条语义都必须在 */
+  const shellAt = js.indexOf('function isDesktopShell(');
+  assert.ok(shellAt > 0, '缺少 isDesktopShell() —— U-6 要求判据集中定义');
+  const shellBody = stripComments(js.slice(shellAt, shellAt + 400));
+  assert.match(shellBody, /RippleNative/, '桌面判据要按显式平台标记，不能用窗口宽度猜');
+  assert.match(shellBody, /platform\s*===?\s*'desktop'/,
+    '桌面判据要与 syncSettingsUI 里 isDesktop 的口径一致（platform === "desktop"）');
+
+  const shouldAt = js.indexOf('function shouldFoldGroups(');
+  assert.ok(shouldAt > 0, '缺少 shouldFoldGroups() —— U-6 要求单一判据');
+  const shouldBody = stripComments(js.slice(shouldAt, shouldAt + 400));
+  assert.match(shouldBody, /isDesktopShell\(\)/,
+    'shouldFoldGroups 必须复用 isDesktopShell()，不能自己再判断一次平台');
+  assert.match(shouldBody, /viewportIsWide\(\)/,
+    'shouldFoldGroups 必须带宽屏兜底 —— 否则桌面 PWA / 平板会被误当手机（U-6）');
+
   /*
-   * 反向：必须在**建折叠头之前**就 return。
-   * 只在标记上加 class 而不跳过，折叠头照样会被插进 DOM。
+   * ③ 宽屏阈值：GRP_FOLD_MIN_W 必须存在且用在 viewportIsWide 里。
+   *
+   * ⚠️ 这里只钉「阈值是个常量 + 被用在判据里」，**不钉具体数值 900**
+   * 本身是不是最优 —— 那是设计取舍，会随设备分布调整。
+   * 但下面的行为用例（release-1.5.3.test.js 的 U-6 段）会真跑四种视口宽度，
+   * 数值改了要被那一组拦住。
    */
-  const guardIdx = body.search(/if \(isDesktop\) return;/);
-  assert.ok(guardIdx > 0, '桌面端要整段跳过（if (isDesktop) return），不能只是不挂类');
-  const headIdx = body.indexOf('createElement');
+  const minwIdx = js.indexOf('GRP_FOLD_MIN_W');
+  assert.ok(minwIdx > 0, '缺少 GRP_FOLD_MIN_W 宽屏阈值常量');
+  assert.match(js, /const GRP_FOLD_MIN_W\s*=\s*\d+/, 'GRP_FOLD_MIN_W 要是可读的数字常量');
+  const vpAt = js.indexOf('function viewportIsWide(');
+  assert.ok(vpAt > 0, '缺少 viewportIsWide()');
+  assert.match(stripComments(js.slice(vpAt, vpAt + 500)), /GRP_FOLD_MIN_W/,
+    'viewportIsWide 必须用 GRP_FOLD_MIN_W 判定，不能写死另一个数字');
+
+  /* ④ 顺序：判定必须在建折叠头之前 return */
+  const guardIdx = foldBody.search(/if \(!shouldFoldGroups\(\)\) return;/);
+  assert.ok(guardIdx > 0,
+    '窄屏守卫要整段跳过（if (!shouldFoldGroups()) return）—— 不能只是不挂类');
+  const headIdx = foldBody.indexOf('createElement');
   assert.ok(headIdx > guardIdx,
-    '平台判断必须在创建折叠头之前 —— 顺序反了的话头已经建好了，return 也白搭');
+    '判据必须在创建折叠头之前 —— 顺序反了的话头已经建好了，return 也白搭');
+
+  /* ⑤ syncSettingsUI 侧同样只能调函数，不许手写表达式（U-6 的另一半） */
+  const syncAt = js.indexOf('function syncSettingsUI(');
+  assert.ok(syncAt > 0, '缺少 syncSettingsUI');
+  /*
+   * 窗口按「下一个同缩进的函数定义」切，不按固定字符数 ——
+   * 这个函数有 4000+ 字符（含大量解释性注释），固定窗口会被注释撑破，
+   * 于是判据读不到真代码、以「找不到」误报（本条第一版就踩了）。
+   */
+  const syncNext = js.indexOf('\n  function ', syncAt);
+  const syncBody = stripComments(js.slice(syncAt, syncNext > syncAt ? syncNext : syncAt + 12000));
+  assert.match(syncBody, /isDesktop\s*=\s*isDesktopShell\(\)/,
+    'syncSettingsUI 里必须是 `const isDesktop = isDesktopShell();` —— '
+    + '手写一遍同款表达式就是 U-6 的成因');
 });
 
 test('1.5.2 设置页：折叠是手风琴语义（开一个就收起上一个）', () => {
@@ -1390,7 +1452,7 @@ test('1.5.2 第五轮⑧：折叠头的 transition 不能再留着 transform', (
  * ⑬ 第五轮：srcNodeA 早退必须同步 _onlineGraphOK
  * ============================================================ */
 
-test('1.5.2 第五轮⑨：srcNodeA 早退分支必须把 _onlineGraphOK 补成 true', () => {
+test('1.5.2 第五轮⑨ / 1.5.3 A-3：srcNodeA 早退必须有条件地同步 _onlineGraphOK', () => {
   const js = read('app', 'js', 'player.js');
   const body = stripComments(extractMethod(js, 'tryOnlineGraph') || '');
   assert.ok(body.length > 400, '提取 tryOnlineGraph() 失败，本条断言失去依据');
@@ -1402,12 +1464,25 @@ test('1.5.2 第五轮⑨：srcNodeA 早退分支必须把 _onlineGraphOK 补成 
    * 根因是两个标记的**粒度不同**：
    *   · srcNodeA       元素级 —— elA 接进图之后就永远为真（切歌不变）
    *   · _onlineGraphOK 曲目级 —— load() 每次换歌都会清成 false
-   * 而 tryOnlineGraph() 开头有 `if (this.srcNodeA) return true;` 的早退，
-   * 它返回 true 却不写回 _onlineGraphOK，于是从第二首歌起：
-   * 音频图真的接好了（用户听得到效果），面板却说没生效。
+   * 而 tryOnlineGraph() 开头有 `if (this.srcNodeA)` 的早退，它返回 true
+   * 却不写回 _onlineGraphOK，于是从第二首歌起：音频图真的接好了
+   * （用户听得到效果），面板却说没生效。
    *
-   * 「有时」的规律也完全对得上：第一首走完整建图路径会把标记写 true，
-   * 从第二首起全部命中早退。
+   * ===== 1.5.3 A-3：本用例的断言被有意收窄（原来是 `= true` 无条件写）=====
+   *
+   * 1.5.2 的修法是「早退时把 _onlineGraphOK 补成 true」。那治好了
+   * 「面板谎报不支持」，但同时制造了**反方向的谎报**：
+   *
+   *   A-2 让 _pickEl() 在「elA 已被接管 + 新主机 CORS 未确认」时把当前曲目
+   *   路由到 elC（绕开被接管的 elA，避免静音）。走 elC 的歌**根本没经过
+   *   滤波链**，而早退无条件写 true → 面板说「已生效」，用户把 EQ 拉满
+   *   却听不到任何变化。用户拉 EQ 没反应，比面板说不支持更难查。
+   *
+   * 所以现在写 true 是**有条件**的：
+   *   当前元素确实就是 elA + 真的接了图（srcNodeA 非空）+ 不是「保命直连」
+   *   的半成功状态（_graphDirectOnly）+ 该 host 的 CORS 已确认。
+   * 这四条缺一不可 —— 它们回答的是「这一首**这一次**到底有没有走滤波链」，
+   * 而不是「elA 这个元素曾经接过图」。
    */
   const earlyAt = body.indexOf('if (this.srcNodeA)');
   assert.ok(earlyAt > 0, '找不到 srcNodeA 早退分支');
@@ -1421,11 +1496,104 @@ test('1.5.2 第五轮⑨：srcNodeA 早退分支必须把 _onlineGraphOK 补成 
   }
   assert.ok(end > braceStart, '解析 srcNodeA 早退块失败');
   const seg = body.slice(braceStart, end + 1);
-  assert.match(seg, /this\._onlineGraphOK\s*=\s*true/,
-    'srcNodeA 早退时必须把 _onlineGraphOK 补成 true —— 否则从第二首起'
+
+  /* ① 必须写回（否则第五轮那个 bug 复发：从第二首起面板一直谎报） */
+  assert.match(seg, /this\._onlineGraphOK\s*=\s*(true|ok)/,
+    'srcNodeA 早退时必须同步 _onlineGraphOK —— 否则从第二首起'
     + '均衡器面板会一直谎报「这首歌的音频源不支持」，而实际听得到效果');
+  /* ② 必须有通知界面重画 */
   assert.match(seg, /_afterGraphChange\(\)/,
     '补完状态必须通知界面重画，否则那一行文案还是上一首渲染时的旧值');
+
+  /*
+   * ③ A-3 的反向：写 true 不能是无条件的。
+   *
+   * 判据是「这个 if 块里出现了 ok/eligible 这类**前置条件变量**，且它的
+   * 定义里含 elA 身份判定与 host CORS 确认」。不直接钉 `const ok = !!(...)`
+   * 这个写法 —— 那会逼着实现只能长成一个样子（1.5.2 的 resumeCtx 元测试
+   * 已经因为钉字面量吃过一次这种亏，见下方 A-7 那条）。
+   */
+  assert.match(seg, /(?:const|let)\s+(\w+)\s*=\s*!!?\(?[\s\S]{0,400}?this\.el\s*===\s*this\.elA/,
+    'A-3 要求「写 true」必须带前置条件：当前元素**就是 elA** 才可能接进过图。'
+    + '无条件写 true 会在「走 elC 的歌」上反向谎报已生效（1.5.3 新引入的坑）');
+  assert.match(seg, /_hostCorsConfirmed\s*\(/,
+    'A-3 的前置条件里必须含「该 host 的 CORS 已确认」—— 没确认的 host 上'
+    + '图是接不进去的（或接了必静音），不能只凭元素身份就报已生效');
+  assert.match(seg, /_graphDirectOnly/,
+    'A-3 的前置条件里必须排除 _graphDirectOnly（建图半成功、节点直连 destination '
+    + '的保命状态）—— 那种状态下滤波链根本没串上，报「已生效」同样是谎报');
+});
+
+test('1.5.3 A-3 反向用例：evaluate(ok) 在 elC 上必须写 false', () => {
+  /*
+   * 上一条断言证明「条件存在」，这一条证明**条件真的会翻脸**。
+   *
+   * 只断言「代码里有个 && 条件」是 T-8 点名批评的那类假绿 ——
+   * 把 `this.el === this.elA` 改成 `this.el !== this.elB`（等价写法）
+   * 或者整个条件恒真，字符串断言照样绿。
+   *
+   * 所以这里把早退块里那段 **ok 判定表达式真的抠出来执行**，
+   * 喂四种状态组合，要求它给出正确结论：
+   *
+   *   ① 在 elA 上、接了图、host 已确认、非直连 → true（真的生效了）
+   *   ② 在 elC 上（elA 被接管、这首绕行）        → false（没走滤波链）
+   *   ③ 在 elA 上但 _graphDirectOnly 半成功      → false（滤波链没串上）
+   *   ④ 在 elA 上但 host 未确认 CORS             → false（图接不进去）
+   */
+  const js = read('app', 'js', 'player.js');
+  const body = stripComments(extractMethod(js, 'tryOnlineGraph') || '');
+  const earlyAt = body.indexOf('if (this.srcNodeA)');
+  assert.ok(earlyAt > 0, '找不到 srcNodeA 早退分支');
+  const braceStart = body.indexOf('{', earlyAt);
+  let depth = 0;
+  let end = -1;
+  for (let k = braceStart; k < body.length; k++) {
+    if (body[k] === '{') depth++;
+    else if (body[k] === '}') { depth--; if (depth === 0) { end = k; break; } }
+  }
+  const seg = body.slice(braceStart, end + 1);
+
+  /* 抠出 ok 的判定表达式 */
+  const m = /(?:const|let)\s+\w+\s*=\s*!!\(([\s\S]*?)\)\s*;/.exec(seg);
+  assert.ok(m, '找不到 `const ok = !!(...)` 形式的判定表达式 —— '
+    + 'A-3 的修法要求把「这一首到底有没有走滤波链」收敛成一个布尔值；'
+    + '若实现换了变量名/写法，请同步本条正则（但**不要**改成只看字符串有没有出现）');
+
+  const cond = m[1];
+  /* 用假 this 求值：把表达式里出现的字段全部显式提供，避免 undefined 蒙对 */
+  const evalWith = (fake) => {
+    // eslint-disable-next-line no-new-func
+    return new Function('self', 't', 'return !!(' + cond.replace(/this\./g, 'self.') + ');')(fake, fake._track);
+  };
+
+  const hostOk = { _hostCorsConfirmed: () => true };
+  const hostNo = { _hostCorsConfirmed: () => false };
+
+  const cases = [
+    ['在 elA、接了图、host 已确认、非直连', {
+      el: 'EL_A', elA: 'EL_A', srcNodeA: {}, _graphDirectOnly: false,
+    }, hostOk, true],
+    ['当前在 elC（这首绕行了 elA）', {
+      el: 'EL_C', elA: 'EL_A', srcNodeA: {}, _graphDirectOnly: false,
+    }, hostOk, false],
+    ['在 elA 但建图半成功（_graphDirectOnly）', {
+      el: 'EL_A', elA: 'EL_A', srcNodeA: {}, _graphDirectOnly: true,
+    }, hostOk, false],
+    ['在 elA 但 host CORS 未确认', {
+      el: 'EL_A', elA: 'EL_A', srcNodeA: {}, _graphDirectOnly: false,
+    }, hostNo, false],
+  ];
+
+  const wrong = [];
+  for (const [why, fake, hostPatch, want] of cases) {
+    const self = Object.assign({ _track: {} }, fake, hostPatch);
+    let got;
+    try { got = evalWith(self); } catch (e) { got = 'THREW: ' + e.message; }
+    if (got !== want) wrong.push(why + '：期望 ' + want + '，实得 ' + got);
+  }
+  assert.deepEqual(wrong, [],
+    'A-3 的「已生效」判定与实际路由不一致 —— 下面这些组合给出了错误结论，'
+    + '面板会对根本没走滤波链的歌谎报已生效：\n  ' + wrong.join('\n  '));
 });
 
 /* ============================================================
@@ -1519,7 +1687,7 @@ test('1.5.2 第六轮③：走 elC 时必须真的绕开音频图（不能被误
  * ⑮ 第六轮：软件日志的路径在两个地方都不能溢出
  * ============================================================ */
 
-test('1.5.2 第六轮④：设置行副标题必须能单行省略（长路径不能压住右侧「查看」）', () => {
+test('1.5.2 第六轮④：长路径不能压住右侧「查看」（1.5.3 U-8 已把 nowrap 收窄到日志行）', () => {
   const base = read('app', 'css', 'base.css');
   const css = stripComments(base);
 
@@ -1528,23 +1696,76 @@ test('1.5.2 第六轮④：设置行副标题必须能单行省略（长路径�
    * 根因是这条规则只给了字号/颜色/间距，**没有任何溢出处理**。
    * `.tx` 上的 min-width:0 只让 flex 子项「肯收缩」，
    * 子元素里的文本仍要显式截断，否则按内容自然宽度撑出去。
+   *
+   * ===== 1.5.3 审查 U-8（high）：本用例的断言被有意收窄了 =====
+   *
+   * 1.5.2 第六轮的修法是给 `.set-row .tx span,.grp-head .tx span` **整族**
+   * 加 `overflow:hidden + text-overflow:ellipsis + white-space:nowrap`。
+   * 那个改动隐含了一个没人验证过的假设：「副标题都是短句」。
+   * 中文确实短，英文译文平均长 2~3 倍 —— 411px 屏上 `.tx` 可用宽约 240px、
+   * 字号 10px，一行根本放不下，末尾被省略号吃掉。而普通副标题**没有任何
+   * 其他查看入口**，被截掉的那截信息永久丢失。
+   *
+   * 本用例原来在 `.set-row .tx span` 那条规则上断言 «三个声明必须都在»。
+   * 那正是 U-8 要推翻的写法 —— 保留它等于把 bug 固化成契约。
+   *
+   * 现在拆成两段，各管一件事：
+   *   · 日志路径（`.path` / `#logHint`）：**必须**单行省略（rtl 开头省略
+   *     的效果依赖单行，允许折行 text-overflow 直接失效，路径又会顶到右边）；
+   *   · 普通副标题：**不许** nowrap（要自然换行），但仍要 min-width:0
+   *     与 overflow-wrap 兜底，防止长单词/URL 溢出。
    */
-  const at = css.indexOf('.set-row .tx span,.grp-head .tx span{');
-  assert.ok(at > 0, '找不到副标题样式规则');
-  const seg = css.slice(at, css.indexOf('}', at));
-  assert.match(seg, /overflow\s*:\s*hidden/,
-    '副标题必须 overflow:hidden —— 否则长文本会溢出到右侧 .val 上');
-  assert.match(seg, /text-overflow\s*:\s*ellipsis/,
-    '副标题必须 text-overflow:ellipsis，让"还有更多"看得出来');
-  assert.match(seg, /white-space\s*:\s*nowrap/,
-    '单行省略必须配 white-space:nowrap，否则会先换行、省略号永不出现');
+  const spanAt = css.indexOf('.set-row .tx span,.grp-head .tx span{');
+  assert.ok(spanAt > 0, '找不到副标题样式规则');
+  const spanSeg = css.slice(spanAt, css.indexOf('}', spanAt));
+
+  assert.doesNotMatch(spanSeg, /white-space\s*:\s*nowrap/,
+    '普通副标题**不能**再全局 nowrap —— 英文译文比中文长 2~3 倍，'
+    + '单行省略会把后半截永久吃掉，而普通副标题没有别的查看入口（U-8）');
+  assert.doesNotMatch(spanSeg, /text-overflow\s*:\s*ellipsis/,
+    '普通副标题不该有 ellipsis（同上）—— 它必须能换行显示完整内容');
+  assert.match(spanSeg, /min-width\s*:\s*0/,
+    '仍要保留 min-width:0，让 flex 子项肯收缩，否则 .val 会被挤出卡片');
+  assert.match(spanSeg, /overflow-wrap\s*:\s*anywhere/,
+    '要保留 overflow-wrap:anywhere 兜底 —— 英文里没空格的长串（URL、'
+    + 'Notifications 这种长单词）默认不折行，会直接溢出容器');
+
+  /* 路径那一段：三个声明必须都在，且只在这条规则里 */
+  const pathAt = css.indexOf('.set-row .tx span.path,#logHint{');
+  assert.ok(pathAt > 0,
+    '找不到日志路径规则 `.set-row .tx span.path,#logHint{` —— U-8 的修法是把'
+    + 'nowrap/ellipsis 都收到这条规则里，这条规则本身不能消失');
+  const pathSeg = css.slice(pathAt, css.indexOf('}', pathAt));
+  assert.match(pathSeg, /overflow\s*:\s*hidden/,
+    '路径必须 overflow:hidden —— 否则长路径会溢出到右侧 .val 上');
+  assert.match(pathSeg, /text-overflow\s*:\s*ellipsis/,
+    '路径必须 text-overflow:ellipsis，让「还有更多」看得出来');
+  assert.match(pathSeg, /white-space\s*:\s*nowrap/,
+    '路径必须 nowrap —— rtl 开头省略的效果依赖单行，允许折行则 text-overflow 失效');
+  assert.match(pathSeg, /direction\s*:\s*rtl/,
+    '路径要保留 direction:rtl，让省略发生在**开头**（文件名在末尾，必须保住）');
 });
 
 test('1.5.2 第六轮⑤：软件日志弹窗里的完整路径必须能换行（不能被截断）', () => {
   const app = read('app', 'js', 'app.js');
   const at = app.indexOf('function showLog(');
   assert.ok(at > 0, '找不到 showLog');
-  const body = stripComments(app.slice(at, at + 2600));
+  /*
+   * 窗口按「下一个同缩进的函数定义」切，不按固定字符数。
+   *
+   * 上一版是 `slice(at, at + 2600)` —— 而 showLog 在这轮里加了大段解释
+   * 「为什么必须能换行」的注释（注释是好事），`<code class="log-path"
+   * style="...word-break:break-all...">` 那行因此被推到了 2600 字符之外。
+   * 于是 stripComments 之后窗口里只剩注释前的那半段，断言以「没换行」
+   * 报红 —— **产品是对的，是量尺短了**。这正是固定窗口的经典失效模式：
+   * 注释越写越详细（本项目一貫如此），窗口就越量不到真代码。
+   *
+   * 改成按函数边界切之后，注释再长也不会把代码挤出窗口。
+   * 真正的行为断言见 tests/release-1.5.3.test.js 的 U-9 那条（jsdom 真跑
+   * showLog 再读 computedStyle），本条只做源码级的快速失败。
+   */
+  const next = app.indexOf('\n  function ', at);
+  const body = stripComments(app.slice(at, next > at ? next : at + 12000));
 
   /*
    * 用户报：「软件日志弹窗的路径会被截断 没有正确换行」。
@@ -1553,13 +1774,17 @@ test('1.5.2 第六轮⑤：软件日志弹窗里的完整路径必须能换行�
    * 斜杠也不构成断行机会）→ inline 遇到无断点长串不换行 → 撑出弹窗被裁。
    *
    * 注意这条和上面④是**两个不同位置**、两种相反的诉求：
-   *   · 设置行副标题：要**省略**（那是入口，不是路径展示区）
-   *   · 弹窗：要**完整换行**（用户就是来查完整路径的）
-   * 只修一处会让另一边出错，所以分两条测。
+   *   · 设置行副标题：要**换行**（U-8 起普通副标题不再截断）
+   *   · 路径行（设置页那行）：要**单行省略**（rtl 开头省略，有弹窗兜底）
+   *   · 弹窗里的完整路径：要**完整换行**（用户就是来查完整路径的）
+   * 三处诉求各不相同，所以分开测。
    */
   assert.match(body, /word-break\s*:\s*break-all/,
     '弹窗里的路径必须 word-break:break-all —— inline + 无断点长串不会自动换行，'
     + '整串会被裁掉');
   assert.match(body, /display\s*:\s*block/,
     '路径 code 应改成块级 —— 否则「文件位置：」标签会跟着一起折成半句话');
+  assert.match(body, /log-path/,
+    '路径那块要有稳定类名 .log-path —— 否则 CSS 侧只能靠 .modal-body p > code '
+    + '这种结构选择器挂 user-select:all，弹窗结构一调就静默失效（审查 U-9）');
 });

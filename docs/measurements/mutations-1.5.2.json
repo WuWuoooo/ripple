@@ -1,0 +1,368 @@
+{
+  "_comment": [
+    "1.5.2 变异验证表的**唯一来源**（1.5.3 起，修审查 T-3）。",
+    "CHANGELOG.md 与 docs/en/CHANGELOG_en.md 的这张表都由本文件生成，不要再手改两份表。",
+    "生成：node scripts/test-count.js --mutations 1.5.2 --lang zh|en",
+    "字段：zh/en = 变异（改回旧写法）的做法；zhExpect/enExpect = 必须变红的是哪条用例。",
+    "\"same\" 是相对上一行的「同上」——表示这条是同一个用例的第二判据，不是重复项。"
+  ],
+  "version": "1.5.2",
+  "measuredAt": "2026-12-09",
+  "countedBy": "node scripts/test-count.js --mutations 1.5.2 --count",
+  "rows": [
+    {
+      "zh": "`setNormalize` 去掉 `_ensureGraphForCurrent()`",
+      "en": "Remove `_ensureGraphForCurrent()` from `setNormalize`",
+      "zhExpect": "归一化那条红",
+      "enExpect": "the normalisation case goes red"
+    },
+    {
+      "zh": "探测临时失败也写 host 缓存",
+      "en": "Write the host cache even when the probe failed temporarily",
+      "zhExpect": "缓存那条红",
+      "enExpect": "the host-cache case goes red"
+    },
+    {
+      "zh": "`_onlineGraphTried` 无条件记录",
+      "en": "Record `_onlineGraphTried` unconditionally",
+      "zhExpect": "同上（第二条判据）",
+      "enExpect": "same (second criterion)"
+    },
+    {
+      "zh": "`onUp` 松手无条件 `dx=dy=0`",
+      "en": "`onUp` zeroes `dx=dy=0` unconditionally on release",
+      "zhExpect": "拖动那条红",
+      "enExpect": "the drag case goes red"
+    },
+    {
+      "zh": "动画预览加回 `.acc-hint`",
+      "en": "Put `.acc-hint` back into the animation preview",
+      "zhExpect": "去文字那条红",
+      "enExpect": "the no-caption case goes red"
+    },
+    {
+      "zh": "背景文字去掉 `rotate(-45deg)`",
+      "en": "Drop `rotate(-45deg)` from the backdrop text",
+      "zhExpect": "斜 45° 那条红",
+      "enExpect": "the 45° case goes red"
+    },
+    {
+      "zh": "`min-height` 改回裸 `.acc-glass`",
+      "en": "Revert `min-height` to a bare `.acc-glass`",
+      "zhExpect": "同上（权重那条）",
+      "enExpect": "same (the specificity case)"
+    },
+    {
+      "zh": "下载重试循环改成只跑 1 次",
+      "en": "Make the download retry loop run only once",
+      "zhExpect": "重试那条红",
+      "enExpect": "the retry case goes red"
+    },
+    {
+      "zh": "去掉看门狗 `seen.set(got)`",
+      "en": "Delete the watchdog's `seen.set(got)`",
+      "zhExpect": "看门狗那条红",
+      "enExpect": "the watchdog case goes red"
+    },
+    {
+      "zh": "失败后按钮不恢复 `disabled=false`",
+      "en": "Leave the button at `disabled=true` after a failure",
+      "zhExpect": "恢复那条红",
+      "enExpect": "the re-enable case goes red"
+    },
+    {
+      "zh": "把「界面」「播放」也加进 `GROUP_FOLD`",
+      "en": "Add the high-frequency groups (interface / playback) to `GROUP_FOLD`",
+      "zhExpect": "高频组那条红",
+      "enExpect": "the high-frequency-group case goes red"
+    },
+    {
+      "zh": "折叠体改回裸 `0fr`",
+      "en": "Revert the fold body to a bare `0fr`",
+      "zhExpect": "minmax 那条红",
+      "enExpect": "the `minmax` case goes red"
+    },
+    {
+      "zh": "去掉 `Player.on('graph')` 监听",
+      "en": "Drop the `Player.on('graph')` listener",
+      "zhExpect": "重画那条红",
+      "enExpect": "the repaint case goes red"
+    },
+    {
+      "zh": "`store.js` 的 `glassBlur` 改成 3",
+      "en": "Change `store.js`'s `glassBlur` to 3",
+      "zhExpect": "默认值那条红",
+      "enExpect": "the default-value case goes red"
+    },
+    {
+      "zh": "`saveProgress` 不写快照",
+      "en": "Make `saveProgress` stop writing the snapshot",
+      "zhExpect": "队列恢复那条红",
+      "enExpect": "the queue-restore case goes red"
+    },
+    {
+      "zh": "`restoreLast` 只传 id、不传快照",
+      "en": "Make `restoreLast` pass ids only, no snapshot",
+      "zhExpect": "同上",
+      "enExpect": "same"
+    },
+    {
+      "zh": "快照里塞 `src`",
+      "en": "Stuff `src` into the snapshot",
+      "zhExpect": "快照字段那条红",
+      "enExpect": "the snapshot-field case goes red"
+    },
+    {
+      "zh": "快照优先于实时对象（顺序反了）",
+      "en": "Let the snapshot win over the live object (reversed order)",
+      "zhExpect": "顺序那条红",
+      "enExpect": "the ordering case goes red"
+    },
+    {
+      "zh": "`rememberProgress` 不生成快照",
+      "en": "Make `rememberProgress` stop generating the snapshot",
+      "zhExpect": "队列恢复那条红",
+      "enExpect": "the queue-restore case goes red"
+    },
+    {
+      "zh": "删掉 `_recoverStuckFade` 的定义",
+      "en": "Delete the definition of `_recoverStuckFade`",
+      "zhExpect": "淡入自愈那条红",
+      "enExpect": "the fade-in self-heal case goes red"
+    },
+    {
+      "zh": "`setVolume` 里不再自愈",
+      "en": "Drop the self-heal from `setVolume`",
+      "zhExpect": "同上",
+      "enExpect": "same"
+    },
+    {
+      "zh": "回前台不调 `resumeCtx`",
+      "en": "Do not call `resumeCtx` when returning to the foreground",
+      "zhExpect": "音频图恢复那条红",
+      "enExpect": "the audio-graph-resume case goes red"
+    },
+    {
+      "zh": "`wasPlaying` 退回只看 `el.paused`",
+      "en": "Revert `wasPlaying` to reading `el.paused` only",
+      "zhExpect": "重载恢复那条红",
+      "enExpect": "the reload-resume case goes red"
+    },
+    {
+      "zh": "恢复播放退回只挂 `wasPlaying`",
+      "en": "Revert resume-on-play to hanging off `wasPlaying` only",
+      "zhExpect": "同上（第二条判据）",
+      "enExpect": "same (second criterion)"
+    },
+    {
+      "zh": "`playing` 事件里不 resume",
+      "en": "Do not resume inside the `playing` event",
+      "zhExpect": "音频图恢复那条红",
+      "enExpect": "the audio-graph-resume case goes red"
+    },
+    {
+      "zh": "`accBallP` 的 `u*u` 改成 `u`（抛物线变匀速）",
+      "en": "Change `accBallP`'s `u*u` to `u` (parabola becomes constant speed)",
+      "zhExpect": "抛物线数值那条红",
+      "enExpect": "the parabola numeric case goes red"
+    },
+    {
+      "zh": "`accBallP` 上升段 `(2-2ph)` 改成 `(2ph)`（不镜像）",
+      "en": "Change the rising segment's `(2-2ph)` to `(2ph)` (no mirroring)",
+      "zhExpect": "同上",
+      "enExpect": "same"
+    },
+    {
+      "zh": "`accBallX` 三角波改成正弦",
+      "en": "Turn `accBallX`'s triangle wave into a sine",
+      "zhExpect": "撞墙反弹那条红",
+      "enExpect": "the wall-bounce case goes red"
+    },
+    {
+      "zh": "关键帧里塞 `easing:'linear'`",
+      "en": "Put `easing:'linear'` into the keyframes",
+      "zhExpect": "「不能有 easing」那条红",
+      "enExpect": "the \"no easing\" case goes red"
+    },
+    {
+      "zh": "末帧 t 写成 `i/N`（到不了 1，闭环失效）",
+      "en": "Write the last frame's t as `i/N` (never reaches 1, loop breaks)",
+      "zhExpect": "闭环那条红",
+      "enExpect": "the closed-loop case goes red"
+    },
+    {
+      "zh": "折叠头去掉副标题（变回一行字）",
+      "en": "Drop the header subtitle (back to a single line of text)",
+      "zhExpect": "卡片行那条红",
+      "enExpect": "the card-row case goes red"
+    },
+    {
+      "zh": "折叠头去掉图标方块",
+      "en": "Drop the header's icon square",
+      "zhExpect": "同上",
+      "enExpect": "same"
+    },
+    {
+      "zh": "项数写死成 5",
+      "en": "Hard-code the item count to 5",
+      "zhExpect": "同上（数出来那条）",
+      "enExpect": "same (the count-it-up case)"
+    },
+    {
+      "zh": "桌面端不跳过折叠",
+      "en": "Do not skip folding on desktop",
+      "zhExpect": "仅手机那条红",
+      "enExpect": "the phone-only case goes red"
+    },
+    {
+      "zh": "平台判断改成 `innerWidth>=1180`（用宽度猜）",
+      "en": "Judge the platform by `innerWidth>=1180` (guessing from width)",
+      "zhExpect": "同上",
+      "enExpect": "same"
+    },
+    {
+      "zh": "折叠头箭头换成 chev-right",
+      "en": "Switch the header arrow to chev-right",
+      "zhExpect": "箭头语义那条红",
+      "enExpect": "the arrow-semantics case goes red"
+    },
+    {
+      "zh": "`.grp-head` 不清 button 的 UA 边框",
+      "en": "Let `.grp-head` keep the UA button border",
+      "zhExpect": "外观那条红",
+      "enExpect": "the appearance case goes red"
+    },
+    {
+      "zh": "`.grp-head` 高度不用 52px",
+      "en": "Give `.grp-head` a height other than 52 px",
+      "zhExpect": "对齐那条红",
+      "enExpect": "the alignment case goes red"
+    },
+    {
+      "zh": "`.grp-head` 不共用 `.set-row` 规则",
+      "en": "Make `.grp-head` stop sharing the `.set-row` rules",
+      "zhExpect": "共用规则那条红",
+      "enExpect": "the shared-rule case goes red"
+    },
+    {
+      "zh": "轨道高度退回 60px（行程只有 19px）",
+      "en": "Revert the track height to 60 px (only 19 px of travel)",
+      "zhExpect": "行程那条红",
+      "enExpect": "the travel case goes red"
+    },
+    {
+      "zh": "球体的 `transform-origin` 退回 center",
+      "en": "Revert the ball's `transform-origin` to center",
+      "zhExpect": "贴地压扁那条红",
+      "enExpect": "the ground-squash case goes red"
+    },
+    {
+      "zh": "小球改回 radial-gradient（渐变/反光）",
+      "en": "Revert the ball to a radial-gradient (shading/highlight)",
+      "zhExpect": "纯色那条红",
+      "enExpect": "the flat-colour case goes red"
+    },
+    {
+      "zh": "小球加回 `inset` 内阴影",
+      "en": "Put the ball's `inset` inner shadow back",
+      "zhExpect": "无反光那条红",
+      "enExpect": "the no-highlight case goes red"
+    },
+    {
+      "zh": "小球拼 `--accent2` 双色",
+      "en": "Blend the ball from two colours (`--accent2`)",
+      "zhExpect": "纯色那条红",
+      "enExpect": "the flat-colour case goes red"
+    },
+    {
+      "zh": "小球时长退回 1600ms / 6 次（单次 267ms）",
+      "en": "Revert the ball timing to 1600 ms / 6 bounces (267 ms each)",
+      "zhExpect": "单次弹跳时长那条红",
+      "enExpect": "the per-bounce-duration case goes red"
+    },
+    {
+      "zh": "说明文字 z-index 从 1 改成 3（压回卡片上面）",
+      "en": "Raise the caption's z-index 1 → 3 (back on top of the card)",
+      "zhExpect": "层叠顺序那条红",
+      "enExpect": "the stacking-order case goes red"
+    },
+    {
+      "zh": "拖动范围退回对称半幅 `(高−卡高)/2`",
+      "en": "Revert the drag range to the symmetric half `(height−cardHeight)/2`",
+      "zhExpect": "真实几何那条红",
+      "enExpect": "the real-geometry case goes red"
+    },
+    {
+      "zh": "`clampTo` 退回两参数（值+对称幅值）",
+      "en": "Revert `clampTo` to two params (value + symmetric amplitude)",
+      "zhExpect": "同上",
+      "enExpect": "same"
+    },
+    {
+      "zh": "`load()` 去掉 `el.muted = false`",
+      "en": "Drop `el.muted = false` from `load()`",
+      "zhExpect": "第五轮①静音泄漏那条红",
+      "enExpect": "fifth-round ① (the muted leak) goes red"
+    },
+    {
+      "zh": "`_playMuted` 的复位从 finally 挪回 catch",
+      "en": "Move `_playMuted`'s reset from `finally` back into `catch`",
+      "zhExpect": "第五轮②那条红",
+      "enExpect": "fifth-round ② goes red"
+    },
+    {
+      "zh": "不再识别 `AbortError`",
+      "en": "Stop recognising `AbortError`",
+      "zhExpect": "第五轮③那条红",
+      "enExpect": "fifth-round ③ goes red"
+    },
+    {
+      "zh": "`coerceSettings` 的数组分支退回字符串过滤",
+      "en": "Revert `coerceSettings`' array branch to string filtering",
+      "zhExpect": "第五轮⑤快照那条红",
+      "enExpect": "fifth-round ⑤ (snapshot emptied) goes red"
+    },
+    {
+      "zh": "加回 `.grp-head:active{transform:scale(.985)}`",
+      "en": "Restore `.grp-head:active{transform:scale(.985)}`",
+      "zhExpect": "第五轮⑦按压那条红",
+      "enExpect": "fifth-round ⑦ (press scale) goes red"
+    },
+    {
+      "zh": "`.grp-head` 的 transition 加回 transform",
+      "en": "Add `transform` back to `.grp-head`'s `transition`",
+      "zhExpect": "第五轮⑧那条红",
+      "enExpect": "fifth-round ⑧ goes red"
+    },
+    {
+      "zh": "删掉 `srcNodeA` 早退里的状态同步",
+      "en": "Delete the state sync in the `srcNodeA` early return",
+      "zhExpect": "第五轮⑨谎报那条红",
+      "enExpect": "fifth-round ⑨ (the equalizer lying) goes red"
+    },
+    {
+      "zh": "`_pickEl` 去掉「已接管 + CORS 未确认 → elC」的绕行",
+      "en": "Remove the \"taken over + CORS unconfirmed → elC\" route from `_pickEl`",
+      "zhExpect": "第六轮①那条红",
+      "enExpect": "sixth-round ① (silent track) goes red"
+    },
+    {
+      "zh": "守卫只看 `srcNodeA`、不看 CORS 确认状态",
+      "en": "Make the guard read `srcNodeA` only, ignoring CORS confirmation",
+      "zhExpect": "同上（条件不全那条）",
+      "enExpect": "same (incomplete condition)"
+    },
+    {
+      "zh": "副标题去掉 overflow/ellipsis/nowrap",
+      "en": "Remove overflow/ellipsis/nowrap from the subtitle",
+      "zhExpect": "第六轮④那条红",
+      "enExpect": "sixth-round ④ goes red"
+    },
+    {
+      "zh": "弹窗路径去掉 `word-break:break-all`",
+      "en": "Remove `word-break:break-all` from the popup path",
+      "zhExpect": "第六轮⑤那条红",
+      "enExpect": "sixth-round ⑤ goes red"
+    }
+  ]
+}

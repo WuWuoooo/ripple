@@ -289,7 +289,7 @@ test('手风琴收起后高度必须精确归零（量真几何，不看源码�
  * 在接近终点时每帧变化虽小，但不会连续 8 帧完全相等。
  */
 test('手风琴收拢过程中不能中途冻住（撞 min-content 下限的形态）',
-  { skip: SKIP ? ('本机没有 ' + CHROME) : false }, async () => {
+  { skip: SKIP ? ('本机没有 ' + CHROME) : false }, async (t) => {
     await withApp(async ({ ev, sleep }) => {
       const k = 'glassBlur';
       if (!(await ev(`!!__ACC.slot('${k}')`))) {
@@ -312,11 +312,10 @@ test('手风琴收拢过程中不能中途冻住（撞 min-content 下限的形�
        * 采样到的第一帧就已经是终点，检测「中途冻住」自然无从谈起。
        * 第一次实现就踩了这个坑，报的是「收起后高度根本没变化」。
        */
-      const tr = await ev(`new Promise(function (res) {
+      const sampleCollapse = () => ev(`new Promise(function (res) {
         var s = __ACC.slot('${k}');
         var out = [];
         var t0 = performance.now();
-        var started = false;
         function tick() {
           out.push([Math.round(performance.now() - t0),
                     +s.getBoundingClientRect().height.toFixed(2)]);
@@ -324,14 +323,94 @@ test('手风琴收拢过程中不能中途冻住（撞 min-content 下限的形�
           else res(out);
         }
         /* 先起采样，同一帧内再点收起，保证拿到第 0 帧 */
-        requestAnimationFrame(function () { started = true; });
         __ACC.host('${k}').click();
         tick();
       })`);
-      await sleep(200);
 
-      assert.ok(Array.isArray(tr) && tr.length > 5,
-        '收拢过程没采到帧（rAF 没跑？）—— 拿不到证据就不能说过关了');
+      /*
+       * ===== 1.5.2 审查 T-7：「rAF 没跑」不能一律判产品红 =====
+       *
+       * 上一版这里只有一句：
+       *     assert.ok(tr.length > 5, '收拢过程没采到帧（rAF 没跑？）')
+       * 而「没采到帧」有两种完全不同的成因，它们的处置方式相反：
+       *
+       *   ① **环境**：机器负载高 / headless 被节流 → rAF 根本没怎么触发。
+       *      这不是产品问题，判红只是在报「CI 机器忙」。组长实测：独占机器
+       *      跑全量 555/0/0 全绿；5 个进程并行读文件时同一命令 exit=1，
+       *      唯一失败就是这一条。单跑又 2/2 绿。
+       *
+       *   ② **产品**：rAF 正常在跑，但 `.acc-slot` 的高度过渡本身没在动
+       *      （撞 min-content 下限、或者过渡压根没挂上）。这才是这条用例
+       *      真正要抓的东西，必须判红。
+       *
+       * 两者的区别可以**直接量出来**：另起一个独立的 rAF 计数器，
+       * 在同样的时长里数它跑了多少帧。
+       *   · 独立计数器也几乎没帧 → 环境问题 → 重试一次，仍不行就 skip
+       *     并打显式告警（不静默）；
+       *   · 独立计数器跑得很欢、但高度采样没帧 → 产品问题 → 判红。
+       *
+       * 重试一次是必要的：偶发抖动（GC、一次 Chrome 的 compositor 换档）
+       * 不该让整条用例翻成 skip —— 那等于把「本可以跑」退化成「跑不了」。
+       */
+      const rafAlive = async () => ev(`new Promise(function (res) {
+        var n = 0;
+        var t0 = performance.now();
+        function tick() {
+          n++;
+          if (performance.now() - t0 < 700) requestAnimationFrame(tick);
+          else res(n);
+        }
+        requestAnimationFrame(tick);
+      })`);
+
+      const sample = async () => {
+        /* 每次重测都要把槽位收回展开态，否则「收拢」没有可下降的高度 */
+        if (!(await ev(`__ACC.isOpen('${k}')`))) {
+          await ev(`__ACC.host('${k}').click(); 1`);
+          await sleep(800);
+        }
+        const out = await sampleCollapse();
+        await sleep(200);
+        return out;
+      };
+
+      let tr = await sampleCollapse();
+      await sleep(200);
+      let alive = null;
+      if (!Array.isArray(tr) || tr.length <= 5) {
+        /*
+         * 采不到帧：先问「这个环境里 rAF 到底跑不跑」。判据是独立的计数器，
+         * 不依赖被测元素 —— 否则「元素没动」和「rAF 没跑」会被混成同一个观测。
+         */
+        tr = await sample();
+        alive = await rafAlive();
+        await sleep(100);
+      }
+
+      /*
+       * 独立计数器在 700ms 里连 6 帧都没有（≈114ms/帧，60fps 本该有 40+ 帧）
+       * → 这是环境被节流，不是产品的锅。skip 但必须**显式告警**：
+       * 静默 skip 正是 N-8 那道闸要防的失败模式（skip 数会把它拦下来，
+       * run.sh 默认 RIPPLE_MAX_SKIP=0，所以 CI 上仍然会红 —— 那是**刻意**的：
+       * 环境不可用也要被人看见，只是不该伪装成产品回归）。
+       */
+      if (!Array.isArray(tr) || tr.length <= 5) {
+        if (typeof alive === 'number' && alive < 6) {
+          const msg = '⚠️ 跳过「收拢不能中途冻住」：本机 rAF 被节流'
+            + '（700ms 仅 ' + alive + ' 帧），无法区分环境抖动与产品冻结';
+          console.error((process.env.CI || process.env.GITHUB_ACTIONS) ? '::warning::' + msg : msg);
+          t.skip(msg);
+          return;
+        }
+        /*
+         * rAF 明明在跑（≥6 帧/700ms），高度却采不到帧 → 过渡真的没动。
+         * 这必须是**红**，不是 skip。
+         */
+        assert.fail('rAF 正常（同机 700ms 跑了 ' + alive + ' 帧），但收拢过程采不到高度帧'
+          + '（实得 ' + (Array.isArray(tr) ? tr.length : 'null') + ' 个样本）'
+          + ' —— 这不是环境问题：高度过渡真的没在跑。'
+          + '检查 .acc-slot 的 grid-template-rows 是否用了 minmax(0,0fr)/minmax(0,1fr)');
+      }
 
       /*
        * 起点 = 采样序列里的最大高度（也就是展开态）。

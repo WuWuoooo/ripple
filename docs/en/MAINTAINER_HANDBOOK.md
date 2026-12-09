@@ -483,7 +483,7 @@ versions try to `import` a directory.
 | `lrc.test.js` | 38 | LRC parsing / bilingual merge |
 | `lyricfill.test.js` | 31 | Karaoke fill maths (pure functions) |
 | `review-1.3.1.test.js` | 35 | Item-by-item regressions from the 1.3.0 review → 1.3.1, numbered |
-| `heartmode.test.js` | 10 | Heart-mode response shape (it nests one extra `data` layer; get it wrong and the list is always empty) |
+| `heartmode.test.js` | 15 | Heart-mode response shape (it nests one extra `data` layer; get it wrong and the list is always empty) |
 | `lyric-collapse.test.js` | 10 | Collapsed lyric animation is strictly reversible with the expanded state (1.3.8) |
 | `lyric-karaoke-align.test.js` | 3 | Karaoke alignment + cover-size jitter (1.3.8, needs Chrome) |
 | `manifest-consistency.test.js` | 9 | Regressions of the manifest checker itself (including meta-tests) |
@@ -497,17 +497,23 @@ versions try to `import` a directory.
 | `css-bg-idle.test.js` | 7 | bg-idle coverage vs. what the CSS actually does (1.4.5, guards the list) |
 | `i18n-skip-sel.test.js` | 8 | i18n pruning list, both the missing and the over-pruned direction (1.4.5) |
 | `release-1.4.6.test.js` | 14 | Rail following / hero yielding / cover fallback / probe threshold / deb metadata (1.4.6) |
-| `release-1.5.0.test.js` | 58 | Comment threads/replies, detail skeleton, clear-on-scroll lyrics, settings preview, online equalizer, lexer nested templates (1.5.0) |
+| `release-1.5.0.test.js` | 61 | Comment threads/replies, detail skeleton, clear-on-scroll lyrics, settings preview, online equalizer, lexer nested templates (1.5.0) |
+| `release-1.5.2.test.js` | 40 | The 1.5.2 five/six-round repairs (silent-playback causes, accordion headers, glass drag, AudioContext resume, download retry shell) + the 1.5.2 review guards (1.5.2) |
+| `release-1.5.3.test.js` | 31 | Identification cancel (runs the real `recognize.js`), A-1 retries exactly once + its own mutation self-proof, A-5 track-switch window, A-7 `interrupted` resume (1.5.3) |
 | **`accordion-collapse-height.test.js`** | **2** | **Real browser checks that accordions collapse to exactly 0 and never freeze mid-way** (1.5.0, needs Chrome) |
 | `lazy-identify-engine.test.js` | 11 | Lazy identify engine: the three scripts stay but become type=text/plain, loader sits after the tags, async=false, 12 s fallback, and startup must not depend on window.Recognize (1.5.1) |
 | **`desktop-ui-700.test.js`** | **3** | **Real browser measures the hero heading vs. cover geometry** (1.4.6, needs Chrome) |
 | `real-browser-token.test.js` | 3 | Whether a **real browser** can obtain a token (1.4.5) |
 | `undeclared-calls.test.js` | 3 | `app.js` must not call an undeclared function (1.4.5) |
 
-> This table is maintained **by hand** and has no machine guard (the CHANGELOG one does,
-> see `release-1.4.2.test.js`). The 1.4.4 review's M-11 measured it drifting for three
-> releases: 3 files missing, 2 wrong counts, version still saying 1.4.1. Fixed in this
-> version. **Remember to add a row when you add a test file.**
+> The **counts** in this table are now machine-checked: `node scripts/test-count.js --check`
+> compares every row against `^test(` in `tests/*.test.js` and fails on drift. The **order**
+> and the "What it guards" text are still maintained by hand — the script only owns numbers.
+> That happened because 1.5.2's review caught the same table drifting twice over: it still
+> said 58 for `release-1.5.0.test.js` (actually 60) and had no row at all for
+> `release-1.5.2.test.js`, while a second copy of the total further down already said
+> 555 + 38. The 1.4.4 review's M-11 had measured the same drift for three releases.
+> **Remember to add a row when you add a test file** (`--check` will tell you it is missing).
 
 **Cultural conventions (important)**:
 
@@ -843,7 +849,7 @@ It now fails explicitly with `kind='no-data'`.
     during the 1.4.0 retro: mechanically moving one 104-line section into its own file dropped
     `RippleApp`'s members from 24 to **0** and left the page half-dead, while all 256 tests of that
     time stayed **green** — removing the guardrails is far more dangerous than removing the code.)
-11. **No coverage measurement**: 480 + 38 tests (439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1), but no line-coverage metric; it is held up by the culture
+11. **No coverage measurement**: 593 + 38 tests (the **live** count during 1.5.3 development; `node scripts/test-count.js --fix` recomputes it. Historical: 555 + 38 at 1.5.2 release, 514 + 38 at 1.5.1, 503 + 38 at 1.5.0, 439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1), but no line-coverage metric; it is held up by the culture
     of "every fix ships with a case that would go red".
 12. **Windows desktop loopback is unverified on hardware** (1.4.0): `audio_capture.rs` explicitly returns
     `Unsupported` on Windows and the frontend's `listen()` falls back to the web-layer microphone by kind

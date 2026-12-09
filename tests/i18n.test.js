@@ -244,9 +244,83 @@ function extractUiStrings() {
       .split('\n')
       .map((l) => l.replace(/(^|[^:'"\\])\/\/.*$/, '$1'));
     const lines = cleaned;
-    for (const line of lines) {
+    /*
+     * ===== 跨行日志调用（1.5.3 实测补上）=====
+     *
+     * 原来的判据是「当前行的前缀里有没有 Log.xxx(」，只看**当前行** ——
+     * 日志串一旦被拆成多行拼接，尾巴那一行前缀里就没有 Log，
+     * 于是被判成"界面文案缺译文"。实测触发（本轮修心动模式时踩到）：
+     *
+     *   Log.add('NCM', 'heartMode 补详情: 上游缺字段 ' + need.length
+     *     + ' 首, 补回 ' + filled + ' 首');
+     *
+     * 第二行的 `' 首, 补回 '` 被报缺译文。全仓实测有 15 处跨行 Log 调用
+     * （player.js 的 EQ/PLAY、app.js 的 ONLINE/MEDIA/UPDATE…），
+     * 也就是说这个盲区一直都在，只是那些串恰好还没被报出来。
+     *
+     * ## 修法：按**语句**判断，不按行
+     *
+     * 逐行数括号来推"还在不在参数里"很容易错（我第一版就错了两次：
+     * 同一行既有 '(' 又有 ')' 时提前复位）。改用更稳的判据：
+     * 把去注释后的源码按换行拼回去，以 `;` 切成语句，
+     * **凡是语句里出现 Log.xxx( / console.xxx( 的，整条语句跳过头**。
+     *
+     * 为什么这样可靠：日志串无论怎么拆行，都还在同一个语句里 ——
+     * 这是 JS 的语法事实，不依赖我数括号。而界面文案一定在
+     * 别的语句（或 TT('…') 那条通路里），不会被误跳过。
+     * 代价：一个语句里同时含日志和界面文案时（极罕见，而且是坏代码），
+     * 界面文案会被漏掉一次 —— 这个方向是保守的（少报），
+     * 不像原来那样误报，也不会让真缺的界面文案长期溜过去
+     * （真溜过去的表现是英文界面蹦中文，肉眼可见）。
+     *
+     * ## 关于"干脆把日志串写成一行"
+     *
+     * 那只是把这一个实例躲过去，下一个人再拆行又会红。
+     * 而且全仓已有 15 处跨行调用，改一行不解决任何结构问题。
+     */
+    /*
+     * 逐行扫描仍在，但每行先查它**属于哪个语句**，
+     * 语句内含日志调用就整行跳过。语句边界用「上一行末尾是否以 ; 结束」近似 ——
+     * 本项目格式化风格统一（分号结尾），这个近似足够可靠，
+     * 而且判错的方向只会是"多跳几行"（保守）。
+     */
+    const lineIsLogStmt = (function () {
+      /* 先把整份源码拼回来，按 ; 切语句，记录每个语句覆盖的字符区间 */
+      const joinedAll = cleaned.join('\n');
+      const stmts = [];
+      {
+        let start = 0;
+        for (let k = 0; k < joinedAll.length; k++) {
+          if (joinedAll[k] !== ';') continue;
+          stmts.push([start, k]);
+          start = k + 1;
+        }
+        if (start < joinedAll.length) stmts.push([start, joinedAll.length]);
+      }
+      const logRe = /(?:(?:\bg\.|\bwindow\.)?(?:Log|LogBridge)\.\w+|console\.\w+)\s*\(/;
+      /* 每个字符偏移落在哪个语句里 → 该语句是否是日志语句 */
+      const flag = new Uint8Array(joinedAll.length + 1);
+      for (const [a, b] of stmts) {
+        if (!logRe.test(joinedAll.slice(a, b))) continue;
+        for (let k = a; k <= b && k < flag.length; k++) flag[k] = 1;
+      }
+      return flag;
+    })();
+    /* 每一行在 joinedAll 里的起始偏移 */
+    const lineStarts = [];
+    {
+      let off = 0;
+      for (const l of cleaned) { lineStarts.push(off); off += l.length + 1; }
+    }
+    for (let li = 0; li < lines.length; li++) {
+      const line = lines[li];
       const t = line.trim();
       if (t.startsWith('*') || t.startsWith('//')) continue;
+      /*
+       * 这一行属于「含日志调用的语句」→ 整行跳过。
+       * 跨行日志串就是这么被盖住的（见上面那段说明）。
+       */
+      if (lineIsLogStmt[lineStarts[li]]) continue;
       TT_RE.lastIndex = 0;
       let tm;
       while ((tm = TT_RE.exec(line)) !== null) {

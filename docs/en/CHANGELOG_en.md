@@ -8,6 +8,289 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.5.3 — Twenty-seventh Version
+
+- **Track changes no longer retry in a loop when playback stalls**: in some situations the player used to retry every 120 ms and never give up; now it retries at most once and then moves on, so it no longer drains battery or makes the state jump around
+- **A stalled update download now really disconnects and reconnects**: previously "retry when stuck" only set a flag and the connection was never actually dropped; now a stall is detected and the connection is genuinely torn down and reopened, and the half-written package is cleaned up between attempts instead of being left behind
+- **Song identification can be cancelled halfway**: used to mean waiting out the full 6 seconds; now tapping the button again during identification stops it immediately and releases the microphone
+- **Identification asks "is this the one?" before switching**: the result now slides up from the bottom as a card with the cover and title; tapping "Play this" switches the track, while cancel, tapping the scrim or pressing back leaves what you are listening to untouched
+- **Heart mode no longer re-requests when you toggle back and forth**: within the same session, switching back to the same track reuses the previous queue and opens instantly; it only fetches again when the track actually changes
+- **Group folding in the settings page works again in English**, and long English subtitles are no longer squeezed onto one truncated line
+- **Corrupted local data no longer leaves you with a blank screen on launch**: a broken save is detected and falls back to defaults instead of making the whole interface fail to open
+- **The heart-mode list no longer shows "Unknown track / Unknown artist / 0:00"**: for a handful of tracks upstream supplies only the id with no title or duration, which used to surface as "unknown"; a detail lookup now fills them in, and tracks that are already complete trigger no extra request
+- **The identify confirm card now has a real liquid-glass finish**: at high quality it used to be a translucent white card that visibly was not the same material as the playback sheet beside it; refraction, highlights and thickness now match
+
+---
+
+## 1.5.3 details (technical record)
+
+### ① Track changes: the AbortError "retry only once" now really retries only once (review A-1, blocker)
+
+**Symptom**: in some situations changing tracks made `play()` retry every 120 ms and never give up, until the user manually moved on. The software log filled with dozens or hundreds of consecutive `play() aborted (element not playing), retry once` lines.
+
+**Root cause**: the AbortError branch of `play()` used a single boolean `_abortRetried` to mean "this track has already been retried once". But the retry's `setTimeout` callback reset that boolean to `false` **before calling `play()` again** — so the flag was wiped at the very moment the retry was launched, and the give-up branch (`if (this._abortRetried)`) was effectively unreachable. It only fired when two AbortErrors arrived back-to-back without going through `setTimeout`, and the normal retry path always goes through the timer — so that branch did nothing.
+
+**Fix** (`app/js/player.js`):
+
+- The timer no longer resets the boolean; the "already retried" state survives until give-up or the next `load()`.
+- A boolean alone is not enough: the allowance must be bound to **track identity** — a new `_abortRetryFor` records which track this retry belongs to (`this.track && this.track.id`). `play()` only honours the allowance when it still exists *and* belongs to the same track, and give-up clears it.
+  Without this layer you hit review A-5: the user changes tracks within those 120 ms and the old retry lands on the **new** track, consuming someone else's "one attempt", with `_pendingPlay` left dirty.
+
+**Measured comparison** (the lead independently reproduced the state machine):
+
+| Version | playCount | giveUp | sourcefail | pending timers |
+|---|---|---|---|---|
+| 1.5.2 old code | 30 (hit the artificial cap) | 0 | 0 | — |
+| 1.5.3 new code | 2 | 1 | 1 | 0 |
+
+"Pending timers = 0" is an assertion added deliberately: if a timer is still queued after give-up, the next track receives a `play()` that does not belong to it 120 ms later.
+
+---
+
+### ② Update download: the stall watchdog now really disconnects (review D-1, high)
+
+**Symptom**: tapping "check for updates" stalls the APK download at some percentage, and it never moves no matter how long you wait.
+
+**Root cause (two of them; fixing only one leaves it broken)**:
+
+1. **Detecting ≠ interrupting.** The 1.5.2 watchdog only did `stalled.set(true); break` when it judged the download stalled — it never disconnected the connection. A `grep -n abort` over the whole file found 3 comment lines and 0 calls. And "stuck" is *defined* by `read()` never finishing normally, so the code that checks `stalled` after the read loop completes is unreachable by construction.
+2. **The criterion cannot catch a trickle.** "Byte count exactly unchanged" does not catch a connection delivering 1 byte every 29 seconds, which is effectively dead; the user just sees the same progress bar not moving.
+
+**Fix** (`android/.../UpdateChecker.java`):
+
+- An `AtomicReference<HttpURLConnection>` lets the watchdog hold the connection and call a **real** `disconnect()` when it judges the download stalled. `disconnect()` was chosen over the older `abort()` because minSdk is 24 and `abort()` is unreliable in some implementations.
+- The criterion moves from "byte count unchanged" to a **rate sliding window**: a delta below 512 bytes over a 45-second window means stalled (`MIN_PROGRESS_BYTES = 512`), with the overall timeout kept as a backstop.
+- `stalled` gains a **second reader**: it is checked inside the `read` loop and raises an `IOException` so the retry shell can catch it. Without that reader the flag remains decoration.
+
+**Measured on the JVM**: a pure hang was interrupted at 42.6 s; a trickle (1 byte every 29 s) was judged stalled at 46 s; the 1.5.2 behaviour reproduced the hang in both shapes.
+
+**D-2 / D-3 / D-4 / D-5 / D-6 / D-7 fixed along the way**:
+
+- **D-2**: the retry shell's `catch (Throwable)` flattened any exception into `String.valueOf(e.getMessage())`, so an NPE produced the literal string `"null"` and the stack trace was lost. It now classifies by the **type** of three private exception subclasses (`VanishedWriteError` / `StalledDownload` / `VerifyFailed`), so translating the messages cannot change the decision. Reflection test: 9/9, including a key reverse assertion — **an ordinary `IOException` with the same message still classifies as a network error**.
+- **D-3**: the back-off window used to sit silent for 2 s / 5 s. Added `onRetryTick` (a 500 ms heartbeat) and `onRetryResume`.
+- **D-4**: the failure text hard-coded "retried automatically 3 times", decoupled from `MAX_ATTEMPTS`. The callback now carries the real count (`d.attempts`), with `|| 3` as a fallback for old APKs.
+- **D-5**: half-written packages were never cleaned between the three retries, so a final failure left a truncated APK behind. A `boolean success` is now set **before** `MAIN.post(onDone)`, and `finally` deletes only when `!success`. The ordering matters: deleting unconditionally on success would remove the valid package just handed to FileProvider. Verified with 3 JVM cases, including "delete unconditionally" reproducing the historical bug.
+- **D-6**: the `pct % 2 == 0` throttle had a boundary hole — with 0.6 MB chunks each chunk is 1.3%, so it skipped; and with an unknown content length it never pushed a progress update at all. Now throttled by byte delta, and `total <= 0` reports indeterminate progress (`pct = -1`).
+- **D-7**: `onRetry`'s reason spliced the exception `getMessage()` straight into user-visible text, mixing languages. It is now a classified message (network error / verification failed / write failed), with the raw reason going only to the native LogBridge.
+
+---
+
+### ③ Song identification can be cancelled (new feature ①)
+
+**Old behaviour**: once you tapped identify you had to wait it out. The fixed cost is "authorisation + 6 seconds of capture", and on desktop an extra Rust capture step comes first; the whole path had **no interruption point**. `app.js`'s `runIdentify` began with `if (busy) return;`, so the second tap was **swallowed** — the user's experience was "the button is stuck", followed by repeated taps, leaving the page, or killing the process.
+
+**New API** (`app/js/recognize.js`):
+
+- A new `cancel()` returns a boolean: `true` means an identification really was running and cancellation was initiated; `false` means nothing was running (idle mis-tap / repeated cancel) and it **does not throw**. Making it throw would pop a red toast on the second tap of a double-click.
+- Three handles with distinct jobs:
+  - `_cancelReject` — the reject of the cancellable wrapper promise in `listen()`. It makes the **outer** call return immediately so the UI does not wait for capture to finish;
+  - `_activeStop` — the forced-stop function for the current capture. `webListen()` registers a real one (`stop()` all tracks → `disconnect()` → `close()` the AudioContext); `desktopListen()` registers `null` (the Rust IPC cannot be interrupted);
+  - `_activeToken` — this run's cancellation token `{ aborted, reject }`, checked after every `await`.
+- `listen()` wraps the whole thing in `Promise.race([realListen(), cancelPromise])`.
+- **Cancellation is a structured error, not a silent success**: a cancelled `listen()` always rejects with `kind === 'aborted'`. The caller uses that to **skip** the "identification failed" toast and simply reset the button.
+
+**Three hard constraints (all earned the hard way)**:
+
+1. **Cancelling must not leave the microphone occupied** — the only side effect the user can see directly (the mic indicator in the status bar, battery drain, and the "is it secretly recording" impression). The forced stop really calls `track.stop()`, `disconnect()` and `close()`, and must be **idempotent**: the normal path's `finally` and the cancel path's `_activeStop` reach the same objects one after the other. Calling `disconnect()` after `close()` throws on some WebViews, so each step is wrapped in try/catch and a stop-once flag blocks re-entry.
+2. **Cancellation only affects "this one run"** — the previous run's `finally` may arrive **late** (it has to wait for its own `await`). Hence a token object rather than scattered booleans, and every cleanup compares token identity first (`_endOp`). Without that identity check: cancel → immediately tap again → the old run's `finally` fires 6 seconds later and sets `_activeStop` to `null` → the new run's microphone can never be stopped, with no error reported anywhere.
+3. **`desktopListen`'s known cost must be stated**: the Rust `captureAudio` IPC promise cannot be interrupted, so cancelling only makes the UI return immediately; the native capture runs its full 6 seconds and the result is discarded.
+
+---
+
+### ④ Identification asks "is this the one?" first (new feature ②)
+
+**Why this confirmation is necessary (not an unnecessary extra step)**: the old behaviour ran `App.context = r.songs; playTrack(first, r.songs); go('home')` **immediately** on a successful match — tapping identify once **replaced the track you were listening to**. Identification is inherently error-prone: ambient noise, bleed from speakers, and picking the wrong version of a candidate (studio / live / remix) can all land on a song that merely "looks like" it. Under the old behaviour the user had no veto, and what they lost was "the track I was halfway through" — possibly without even remembering what it was. A textbook case of **the feature succeeding and the experience failing**.
+
+So it became two-stage: identify → confirm → play. The **negative path produces no side effects at all**, and that is a hard requirement — the tests assert that after the secondary button, the scrim, or Esc, `Player.track` is unchanged.
+
+**Why not reuse `modal()`**: `modal()` is a centred dialog that **scales and fades in**. This card belongs visually to "a confirmation panel rising from the bottom", sliding in from below. Sharing one transition would conflict — using `modal()` gives the hybrid of "centred scale plus a slide-in bolted on underneath".
+
+**Implementation** (`app/js/app.js` + `app/css/components.css`): standalone, but **copying the mature approach from `.np-sheet`**:
+
+- a separate `.sheet-mask` scrim node (layer 80), card at 81;
+- the `.on` class drives `transform` + `visibility` (CSS owns geometry, JS only toggles);
+- collapsed `translateY(calc(100% + 40px))` ↔ `none`, with a delayed `visibility` switch;
+- **Bottom edge position: three attempts, two rejected by real-device screenshots** (the full
+  trade-off lives in the `.identify-card` comment in `components.css`; only the conclusion is recorded
+  here):
+  - ① `bottom: calc(var(--safe-b) + 96px)` — 96 was a guess for "far from the bottom looks more
+    floating"; on a real device it hung in mid-air, unrelated to the interface;
+  - ② trying to "yield to the bottom navigation", computed from `.tabbar`'s geometry to
+    `safe-b + 82px` (tabbar 62 px, bottom edge at `safe-b+8`, nav top edge `safe-b+70`, plus 12 px) —
+    **numerically exactly 12 px above the nav, yet visually worse**;
+  - ③ now `bottom: calc(var(--safe-b) + 12px)`, **flush with the screen bottom**.
+  **② was wrong in its criterion**: the confirm card is a modal layer (scrim 80 / card 81) and it
+  covers the whole interface **including the bottom navigation**. Since it owns the whole screen, its
+  bottom edge must be positioned relative to the **screen**; "yielding" to something that is already a
+  layer below means stacking three strips of empty space — "12 px + 62 px of nav + safe area" — between
+  the card's bottom and the screen's bottom. The user put it exactly:
+  "it floats on a different layer, so floating above the nav bar still looks like a big gap in the
+  middle". 12 px is the only hand-tuned number: 0 makes the card blur into the system gesture bar (on
+  some ROMs swipe gestures get eaten by the card).
+- `padding-bottom: calc(var(--safe-b) + …)` respects the safe area;
+- `liftWhileAnimating()` only promotes the compositing layer during the transition;
+- both dark and light themes use CSS variables (`--glass` / `--glass-border` / `--glass-blur` / `--glass-sat`) rather than hard-coded white card colours;
+- under `prefers-reduced-motion` it appears directly with no animation.
+
+**The scrim must be inserted before the card**: both are `position:fixed` siblings and the z-index is already fixed (80 / 81), so order should not matter in theory. But some older WebViews have a compositing-layer ordering bug with "same-level fixed + different z-index" and stack by DOM order instead — a scrim placed after the card covers it. Following `.np-sheet`'s order (mask first) is the safest.
+
+**Singleton**: at most one confirmation card may exist at a time (the `_idCardOpen` flag), so consecutive identifications do not stack two cards.
+
+---
+
+### ⑤ Heart mode: no repeated requests when toggling within a session (new feature ③)
+
+**Symptom**: heart mode → switch to another mode → back to heart mode re-requested `Netease.heartMode()` every time, costing hundreds of milliseconds or more, even though the queue had not changed.
+
+**Fix** (`app/js/app.js`): a module-level `_heartCache = { trackId, plId, queue, context, at }`.
+
+- On entering heart mode a cache hit reuses `_heartCache.queue` directly (`Player.queueSet` + renderQueue + syncModeButtons + toast) with **no request**.
+- **The hit criterion is "same track + same playlist context + non-empty queue"**, and after reuse the index is re-located from the current track (the old index is not copied — the user may have changed tracks in between, and the old index would no longer point at the same song).
+- **A track change always re-requests**: the heart queue is generated from the current track's neId, so if the user changed tracks (even while staying in heart mode) it must fetch again, otherwise the new track would inherit the previous track's taste. Every criterion is a **fact comparison** (trackId / plId / queue non-empty); no time-based or generation-stamp heuristics — a time window would produce the unexplainable behaviour of "the same action re-fetches only if you waited 10 minutes".
+- **The code also keeps a "queue already finished" criterion as a redundant defence** (when the current track is not in the cached queue and the index is out of range, it must re-request). But to be honest: **it is currently fully shadowed by the trackId criterion and cannot fire on its own** — a cached queue for the same track necessarily contains that track, so the precondition "current track not in the queue" never holds. qa-tests confirmed this by measurement: same track + cleared current queue + index set to 9999 still hits the cache. So on the real heart-mode path that defence is effectively absent; the real protection is the trackId criterion plus re-clamping the index after reuse.
+- **Why heart mode only, not roam**: roam is infinitely continued (`extendRoam` + `ROAM_QUEUE_MAX=300`); caching a batch of the current roam queue and reusing it would freeze "continuous exploration" into a snapshot, and users would find that roam stops producing new songs — which destroys roam's only selling point. Heart mode is a one-shot fixed queue (30 tracks generated from the current track's taste), so it is naturally cacheable. The two look like the same kind of "special mode" but need opposite caching policies.
+
+**Rework 1: the first version treated "left heart mode" as the invalidation trigger, so the feature missed 100% of the time on the only reachable round-trip path.** The first cut cleared the cache when leaving heart mode, reasoning "you are no longer in that mode". That sounds sensible but does not survive measurement: the four play modes switch **in a ring**, so switching from heart to repeat-one and back necessarily passes through repeat-one → list → shuffle → roam → heart (or the reverse), and every pass wipes the cache. On that **only reachable round-trip path via the mode button**, the cache therefore never hits and the feature does nothing.
+The fix is to invalidate **only on a track change** (the criterion lives in `heartCacheHit`: `c.trackId !== t.neId` means the track changed, so nothing needs clearing — it simply misses). `clearHeartCache` was narrowed to exactly two callers: "the user manually edited the queue" and "signed out" — see the long comment in app.js.
+This is a textbook "sounds reasonable, fails in practice" case: the criterion described a **mode state**, while what the user actually cares about is "did the song change".
+
+---
+
+### ⑥ English UI: settings group folding + subtitle truncation (review U-1 / U-8, high)
+
+**U-1: on first launch in English, none of the five low-frequency settings groups folds.**
+
+Root cause: `i18n`'s `boot()` replaces the page's Chinese source text with translations during synchronous execution of the `i18n.js` `<script>`, so by the time `bindGroupAccordion()` runs, `.lbl.textContent` is already English while the folding criterion is a hard-coded Chinese array `GROUP_FOLD`; `indexOf` misses everything, so no header and no `.grp-body` is ever inserted.
+
+Fix: read `grp.dataset.grpFold` first (a stable key added in `index.html`), falling back in three steps (`__i18nSrc` → textContent), all of which must pass a whitelist. **Visible copy must never be used as a logic criterion** — this is the second appearance of the same lesion (1.5.0 H-1 was the first).
+
+Real-DOM measurement: in English the key is obtained 5/5; reverting the criterion to Chinese matching yields 0/5 → the test goes red.
+
+**U-8: a global `nowrap` squeezed long English subtitles onto one truncated line.**
+
+Root cause: `base.css` had `.set-row .tx span, .grp-head .tx span { white-space:nowrap; text-overflow:ellipsis }` to fix a log-row overflow, but it matched **every** subtitle; English translations run 2–3× longer, so they were truncated with no way to view them (information lost permanently).
+
+Fix: `nowrap + ellipsis` is kept only for the log row (`#logHint` / `.set-row .tx span.path` / `#logPath`), and ordinary subtitles return to natural wrapping (keeping `min-width:0`). The paired rtl rules are adjusted together so the log row's leading ellipsis is not broken.
+
+**U-series fixed along the way**: U-2 (marble keyframes generated from track width and not recomputed on rotation → `resize`/`orientationchange` listeners + 8 px bucket + 180 ms debounce, preferring in-place keyframe replacement so a running animation is not interrupted), U-3 (glass card had no fallback for `pointercancel` / `resize` → `pointercancel` goes through the same clamp path as `pointerup`, and `resize` re-clamps using the new limits), U-4 (`_accDragReset` was defined but never called → wired up), U-5 (`will-change` permanently on → moved under `.is-drag`), U-6 (`isDesktop` treated desktop PWA / wide tablets as phones → a single `shouldFoldGroups()` helper with a wide-screen fallback at >= 900 px), U-7 (header item count included hidden rows → excludes `[hidden]`), U-9 (copy / selection experience for the path in the log popup).
+
+---
+
+### ⑦ Local save data: bad data no longer blanks the screen (review S-1) + snapshot keys (S-6 / S-7)
+
+**S-1**: `Store.load()` read `saved.settings` straight off the `JSON.parse` result, and `JSON.parse('null') === null` → TypeError; `app.js`'s `Store.load()` has no try/catch inside `boot()` → **the screen goes blank**. Only the literal `"null"` triggers it; other JSON primitives are safe — but one is enough.
+
+Fix: normalise after parsing —
+`if (!saved || typeof saved !== 'object' || Array.isArray(saved)) saved = {};` — the same discipline as the progress key's guard. The `typeof null === 'object'` trap is the other, parallel case (the progress key's criterion gained `&& !Array.isArray(...)`).
+
+**S-6 / S-7**: `lastQueueTracks`' convergence rules were hand-copied in two places (the whole-save KEY and the progress key KEY_PROGRESS); the write side had `slice(0,200)` and the read side did not. Extracted into a **shared `coerceSnaps(v)`** so both use one rule, with `slice(0,200)` on both sides. The `id` criterion tightened from "is a string" to "is a non-empty string" — an empty id produces a blank queue row with a card but no title that cannot be tapped.
+
+**S-4: the old comment's snapshot size was a fake number.** It claimed "about 120 bytes per track, about 24 KB for 200 tracks". Rebuilt from the real pipeline (`app.js`'s `QUEUE_SNAP_KEYS` field set + `queueSnap`'s field-picking rules + `netease.js`'s `mapSong` value shapes + `cover(picUrl, 500)`), measured:
+
+| Construction | 200-track snapshot | Per track |
+|---|---|---|
+| Shortest (short titles / single artist) | 51300 bytes ≈ 50.1 KiB | — |
+| Typical (Chinese titles / multiple artists / real cover) | 54600 bytes ≈ 53.3 KiB | **273 bytes/track** |
+| Longest | 64152 bytes ≈ 62.6 KiB | — |
+
+The order of magnitude is **50–63 KiB**, not 24 KB — the old comment was off by **more than a factor of two**. The reason is concrete: a real cover is
+`https://pN.music.126.net/<24-char base64 hash>/<18-char id>.jpg?param=500y500` = **86 bytes**, which alone is a third of one entry; add Chinese UTF-8 at 3 bytes per character.
+
+It still fits comfortably in the 5 MB localStorage quota, but **the headroom is less than half of what the old comment implied**; when adding fields, budget "per field, per 200 tracks: +4 KB".
+
+> Note on measurement basis: the 1.5.2 review report says "37943 bytes ≈ 37.1 KB for 200 tracks" — that was measured with placeholder covers (a dozen or so bytes each), which is a different construction from the real-cover basis here. The two figures do not contradict each other.
+
+---
+
+### ⑧ Playback chain: online-track audio effects no longer fail permanently (review A-2 / A-3 / A-4 / A-6 / A-7 / A-8 / S-2)
+
+**A-2 (high)**: `tryOnlineGraph()` returned early on `if (this.srcNodeA) { … return true; }`, and `_probeCors()` is the only writer of the host CORS cache — so after takeover, **every online track on an unfamiliar host permanently goes through elC**, and the equalizer / normalisation deterministically stop working. Fix: on the early return, still fire a probe for the new host in the background (`_corsProbing` dedupes it; the current routing is not blocked), and call `_afterGraphChange()` when it completes.
+
+**A-3 (high)**: unconditionally writing `_onlineGraphOK = true` on the early return used an **element-level** fact (`srcNodeA` is set) to answer an **audio-graph-level** question (is this track really wired into the filter chain) — a reverse lie. Fix: `ok = (el === elA) && srcNodeA && !_graphDirectOnly && hostConfirmed`, and `return ok`.
+
+**A-4**: `srcNodeA` was assigned late when `_ensureGraph` only half-succeeded; the catch branch where the node connects straight to destination must also set the honest `_graphDirectOnly` flag. `srcNodeA` is now assigned **immediately** after `createMediaElementSource` succeeds.
+
+**A-6**: `_recoverStuckFade`'s self-heal criterion is unreliable under WebView freezing / clock jumps. Added a second criterion `_fadeTicks` (correcting in both directions) plus an unconditional `_forceClearFade()` inside `play()`.
+
+**A-7**: `resumeCtx` only tested `state === 'suspended'` and missed `'interrupted'`. Changed to `if (c.state !== 'running' && c.state !== 'closed')`.
+
+**A-8**: the graph event was emitted even on early-return paths and its payload was unused. Added `_lastGraphEmit` same-value dedupe (with `null` as the initial value so the first emit always fires).
+
+**S-2**: changing tracks during a probe left the new track stuck on "checking…" forever. Fix: after clearing busy in `finally`, a `queueMicrotask` self-calibration re-runs `tryOnlineGraph` if the current track is still an unconfirmed online track.
+
+---
+
+### ⑨ Tests and guards
+
+- JS tests 555 → **593** (**38** net added): **31** in the new `tests/release-1.5.3.test.js`;
+  `tests/release-1.5.0.test.js` **+1** (T-2's behaviour assertion and its mutation self-proof share one
+  `test`); `tests/release-1.5.2.test.js` **+1** (one case split in two while the old anchors were
+  rewritten); `tests/heartmode.test.js` **+5** (heart-mode detail backfill: fill missing fields, send
+  no request when complete, degrade on failure, survive a missing `songDetail`, never overwrite a
+  good existing value). 0 fail / 0 skip
+- Rust unit tests unchanged at **38** (this release does not touch Rust)
+- Full-run measurement: `RIPPLE_JSDOM=/tmp/jsdom/node_modules/jsdom CHROME_PATH=/opt/chrome/chrome-linux64/chrome TMPDIR=/ bash tests/run.sh`
+  → `tests=593 skipped=0 exit=0` (on an unloaded machine; `TMPDIR=/` is required, otherwise headless Chrome will not start)
+- The test count is recomputed by `node scripts/test-count.js`, not typed by hand — this is the direct fix
+  for the 1.5.2 review's T-3~T-6 (that release wrote the same figure four different ways in four places)
+
+**All 23 new guards in this release were mutation-checked**, each one confirmed to go red when the thing
+it guards is broken, with **zero fake greens**:
+
+| Mutation | Must go red |
+|---|---|
+| Degrade `cancel()` to an immediate `return false` | Identify-cancel: `listen()` must reject with `kind='aborted'` |
+| Guard with `if (false)` so `_activeStop` is never registered | Identify-cancel: the microphone must really be released after cancel |
+| Put `_abortRetried = false` back inside `setTimeout` (the 1.5.2 code) | A-1: retries exactly once, gives up exactly once |
+| Replace `_probeCors` with `Promise.resolve({ok:false})` | A-2: must still probe in the background on the early return |
+| Delete `if (this._corsProbing.has(host)) return;` | A-2: one probe per host |
+| Remove the `this.track !== intended` guard | A-5: an old timer must not cross tracks |
+| Clear `_abortRetried` / `_abortRetryFor` unconditionally | A-5: invalidating the old timer must not wipe the new track's allowance |
+| Set the `_fadeTicks` threshold so a healthy fade-in trips it | A-6: must not misjudge a healthy fade as frozen while ticks are running |
+| Make `_forceClearFade` clear the flag only and skip settling the volume | A-6: `_forceClearFade` must stop the timer and settle the volume |
+| Revert the criterion to `c.state === 'suspended'` | A-7: `interrupted` must resume |
+| Relax the criterion to `c.state !== 'running'` | A-7: `closed` must not resume |
+| Revert `grpFoldKeyOf` to reading only `lbl.textContent` | U-1: all five low-frequency groups must fold in English |
+| Drop the wide-screen fallback from `shouldFoldGroups` | U-6: the platform criterion must use the wide-screen threshold |
+| Append the whole-family `nowrap` rule back into `base.css` | U-8: ordinary subtitles must wrap |
+| Delete the `c.trackId !== t.neId` comparison | Heart cache: a track change must re-request |
+| Put the 'clear the cache when leaving heart mode' line back | Heart cache: repeated entry/exit must not re-request |
+| Reuse the old `Player.index` when reusing the queue | Heart cache: the index must be re-located after reuse |
+| Call `onOk()` from the cancel branch too | Confirm card: cancelling must not change current playback |
+| Delete the object-normalisation line | S-1: a corrupt save must not throw |
+| Remove the `queueMicrotask` self-calibration from `finally` | S-2: must self-retry once after the lock is released |
+| Hard-code the text back to 3 | D-4: failure text reads `d.attempts` |
+| Carve out `codePointLength(rtxt) > 140` | T-2: 141 code points must be rejected |
+| Meta-test feeds old/new samples directly as a structural self-proof | T-9: the regex must be sensitive to the old spelling |
+
+**Why "zero fake greens" is defensible this time**: 1.5.2's mutation table contained 4 fake greens, 3 of
+them of the form "the assertion looked at something that looked related rather than at what actually
+decided the behaviour". Per the rule T-8 established, every new high/medium guard this round ships with
+its own **mutation-direction self-proof** — i.e. both directions exist as evidence: "fix present → green"
+and "fix reverted to the old code → red". The last row, `T-9`, is structural: the meta-test feeds the old
+and new spellings in as input samples instead of scraping literals out of the source with `eval()`.
+
+**This round's testing lesson: the third form of fake green — "the side-effect chain is not wired up".**
+The confirm-card guard "cancelling does not change current playback" **did not stub `Netease.songUrl`**
+in its first version. As a result, when the product code was changed to "cancel also plays", the chain
+`playTrack → playOnline → songUrl` **failed silently** because it could not reach the network,
+`Player.track` stayed on the old track, and the test stayed green. After stubbing `songUrl`, the same
+mutation went red immediately.
+
+This is more insidious than the first two forms (wrong assertion semantics, unfaithful mutation), because
+**the product really did the wrong thing but the environment failure swallowed it**, making it look like
+"the product did not do that thing at all". The lesson in one sentence: **a negative-path test must still
+wire up the positive path's whole side-effect chain.**
+
+One more piece of self-reflection worth recording (from the test author): their tests not only failed to
+catch the bug, they **actively accommodated the wrong design** (bypassing the button to set `playMode`
+directly, then asserting the request count went up by one) — so the product and the test were **wrong in
+the same direction and vouched for each other**. That explains why, throughout this repository's history,
+"all tests green" has repeatedly failed to mean "the feature works".
+
+
+---
+
 ## 1.5.2 — Twenty-sixth Version
 
 - **Settings page (Android only) is folded up**: "Lyrics", "Notifications & background", "NetEase Cloud", "Storage" and "About" collapse into card buttons that look just like settings rows — tap to open the group below, and opening another one closes the previous
@@ -470,25 +753,73 @@ Real-browser measurements (411×914): all five headers are 64 px tall with icon,
 
 ### ⑥ Tests and guards
 
-- JS tests 541 → **555** (14 added across the fifth and sixth rounds), 0 fail / 0 skip
+- JS tests 514 → **555** (41 added net: **39** in the new `tests/release-1.5.2.test.js`, plus a net **+2** in `tests/release-1.5.0.test.js` = 39 + 3 − 1), 0 fail / 0 skip
 - Rust unit tests unchanged at **38** (this release only touches the front end and Android Java)
-- All 47 new guards in this release were **mutation-checked**, each one confirmed to go red when the thing it guards is broken
+- All **48 distinct new guards** in this release were **mutation-checked** (the table below has 59 rows = 48 guards + 11 second criteria marked "same"), each one confirmed to go red when the thing it guards is broken
 
 The three guards from the fifth round that matter most:
 
 | Mutation | Must go red |
 |---|---|
-| Remove `el.muted = false` from `load()` | Fifth-round ① (muted leaking onto the element) |
-| Move `_playMuted`'s restore from `finally` back into `catch` | Fifth-round ② |
-| Stop recognising `AbortError` | Fifth-round ③ |
-| Revert the `coerceSettings` array branch to string filtering | Fifth-round ⑤ (snapshot emptied) |
-| Restore `.grp-head:active{transform:scale(.985)}` | Fifth-round ⑦ (press scale) |
-| Add `transform` back to `.grp-head`'s `transition` | Fifth-round ⑧ |
-| Delete the state sync in the `srcNodeA` early return | Fifth-round ⑨ (the equalizer lying) |
-| Remove the "taken over + CORS unconfirmed → elC" route from `_pickEl` | Sixth-round ① (silent track) |
-| Make the guard check `srcNodeA` only, ignoring CORS | Same test (incomplete condition) |
-| Remove overflow/ellipsis/nowrap from the subtitle | Sixth-round ④ |
-| Remove `word-break:break-all` from the popup path | Sixth-round ⑤ |
+| Remove `_ensureGraphForCurrent()` from `setNormalize` | the normalisation case goes red |
+| Write the host cache even when the probe failed temporarily | the host-cache case goes red |
+| Record `_onlineGraphTried` unconditionally | same (second criterion) |
+| `onUp` zeroes `dx=dy=0` unconditionally on release | the drag case goes red |
+| Put `.acc-hint` back into the animation preview | the no-caption case goes red |
+| Drop `rotate(-45deg)` from the backdrop text | the 45° case goes red |
+| Revert `min-height` to a bare `.acc-glass` | same (the specificity case) |
+| Make the download retry loop run only once | the retry case goes red |
+| Delete the watchdog's `seen.set(got)` | the watchdog case goes red |
+| Leave the button at `disabled=true` after a failure | the re-enable case goes red |
+| Add the high-frequency groups (interface / playback) to `GROUP_FOLD` | the high-frequency-group case goes red |
+| Revert the fold body to a bare `0fr` | the `minmax` case goes red |
+| Drop the `Player.on('graph')` listener | the repaint case goes red |
+| Change `store.js`'s `glassBlur` to 3 | the default-value case goes red |
+| Make `saveProgress` stop writing the snapshot | the queue-restore case goes red |
+| Make `restoreLast` pass ids only, no snapshot | same |
+| Stuff `src` into the snapshot | the snapshot-field case goes red |
+| Let the snapshot win over the live object (reversed order) | the ordering case goes red |
+| Make `rememberProgress` stop generating the snapshot | the queue-restore case goes red |
+| Delete the definition of `_recoverStuckFade` | the fade-in self-heal case goes red |
+| Drop the self-heal from `setVolume` | same |
+| Do not call `resumeCtx` when returning to the foreground | the audio-graph-resume case goes red |
+| Revert `wasPlaying` to reading `el.paused` only | the reload-resume case goes red |
+| Revert resume-on-play to hanging off `wasPlaying` only | same (second criterion) |
+| Do not resume inside the `playing` event | the audio-graph-resume case goes red |
+| Change `accBallP`'s `u*u` to `u` (parabola becomes constant speed) | the parabola numeric case goes red |
+| Change the rising segment's `(2-2ph)` to `(2ph)` (no mirroring) | same |
+| Turn `accBallX`'s triangle wave into a sine | the wall-bounce case goes red |
+| Put `easing:'linear'` into the keyframes | the "no easing" case goes red |
+| Write the last frame's t as `i/N` (never reaches 1, loop breaks) | the closed-loop case goes red |
+| Drop the header subtitle (back to a single line of text) | the card-row case goes red |
+| Drop the header's icon square | same |
+| Hard-code the item count to 5 | same (the count-it-up case) |
+| Do not skip folding on desktop | the phone-only case goes red |
+| Judge the platform by `innerWidth>=1180` (guessing from width) | same |
+| Switch the header arrow to chev-right | the arrow-semantics case goes red |
+| Let `.grp-head` keep the UA button border | the appearance case goes red |
+| Give `.grp-head` a height other than 52 px | the alignment case goes red |
+| Make `.grp-head` stop sharing the `.set-row` rules | the shared-rule case goes red |
+| Revert the track height to 60 px (only 19 px of travel) | the travel case goes red |
+| Revert the ball's `transform-origin` to center | the ground-squash case goes red |
+| Revert the ball to a radial-gradient (shading/highlight) | the flat-colour case goes red |
+| Put the ball's `inset` inner shadow back | the no-highlight case goes red |
+| Blend the ball from two colours (`--accent2`) | the flat-colour case goes red |
+| Revert the ball timing to 1600 ms / 6 bounces (267 ms each) | the per-bounce-duration case goes red |
+| Raise the caption's z-index 1 → 3 (back on top of the card) | the stacking-order case goes red |
+| Revert the drag range to the symmetric half `(height−cardHeight)/2` | the real-geometry case goes red |
+| Revert `clampTo` to two params (value + symmetric amplitude) | same |
+| Drop `el.muted = false` from `load()` | fifth-round ① (the muted leak) goes red |
+| Move `_playMuted`'s reset from `finally` back into `catch` | fifth-round ② goes red |
+| Stop recognising `AbortError` | fifth-round ③ goes red |
+| Revert `coerceSettings`' array branch to string filtering | fifth-round ⑤ (snapshot emptied) goes red |
+| Restore `.grp-head:active{transform:scale(.985)}` | fifth-round ⑦ (press scale) goes red |
+| Add `transform` back to `.grp-head`'s `transition` | fifth-round ⑧ goes red |
+| Delete the state sync in the `srcNodeA` early return | fifth-round ⑨ (the equalizer lying) goes red |
+| Remove the "taken over + CORS unconfirmed → elC" route from `_pickEl` | sixth-round ① (silent track) goes red |
+| Make the guard read `srcNodeA` only, ignoring CORS confirmation | same (incomplete condition) |
+| Remove overflow/ellipsis/nowrap from the subtitle | sixth-round ④ goes red |
+| Remove `word-break:break-all` from the popup path | sixth-round ⑤ goes red |
 
 **The lesson from the fifth round**: the six assertions written for `lastQueueTracks` last round were all "does this string appear in the source", and all of them passed while the feature was completely broken. The bug lived in `coerceSettings`, which none of those assertions ever looked at. The fix for the guards themselves is to **actually run store.js** (build a fake `window` with `new Function`, call the real `load()`, assert on what comes back) rather than pattern-matching source text.
 

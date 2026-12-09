@@ -330,6 +330,29 @@
   .np-sheet.peek{transform:translate(-50%,0)}
   .np-sheet#npOptSheet{max-height:min(82%,760px)}
   .np-sheet{max-height:min(72%,680px)}
+  /*
+   * 识曲确认卡（1.5.3 新功能②）在大屏上居中限宽。
+   *
+   * 第一版这张卡是「贴底面板」，所以这里写的是
+   * `translate(-50%,calc(100% + 40px))` / `translate(-50%,0)`（整卡高度的位移）。
+   * 用户在真机上否掉了那个形态：「我要的是悬着的、下方不连接，
+   * 整体就是一个卡片悬浮在上方，位置不变」——
+   * 现在 components.css 里它是**悬浮卡片**（四角全圆、四周留白、
+   * 终态在视口中下部不动），所以这里的位移也要跟着改成
+   * 「只浮 28px」那一套，否则大屏上又会退化成贴底面板的动画。
+   *
+   * 宽度仍用 min(420px, 100% - 48px)：卡片内容少（一张 56px 封面 +
+   * 两行字 + 两个按钮），铺到 560px 会显得空。
+   *
+   * ⚠️ 居中后 transform 必须同时带 -50% 的横轴，否则 left:50% 会把卡片挤偏半个宽度 ——
+   * 这一档最容易漏改（1.5.2 踩过「>=600px 上矮面板收起露顶」）。
+   */
+  .identify-card{
+    left:50%;right:auto;width:min(420px,calc(100% - 48px));
+    margin:0;
+    transform:translate(-50%,28px);
+  }
+  .identify-card.on{transform:translate(-50%,0)}
   .toasts{
     left:50%;right:auto;transform:translateX(-50%);
     width:min(440px,calc(100% - 40px));
@@ -529,6 +552,38 @@
   }
   .np-sheet.on{transform:none}
   .np-sheet.peek{transform:none}
+  /*
+   * 识曲确认卡：手机横屏时**仍然是悬浮卡片**，只是收窄一点。
+   *
+   * 第一版这一档写的是「收回贴底满宽」，理由是「横屏高度只有 360~420px，
+   * 居中卡片会挡住播放页最要紧的部分」。但用户要的形态是悬浮卡片本身 ——
+   * 把它在横屏变回贴底面板，等于同一个功能在转一下屏幕后换了另一种交互语言，
+   * 而且用户会以为"这是另一个东西"。
+   *
+   * 横屏真正的约束是**高度**，所以正确的适配是「压低卡片高度」而不是
+   * 「改变形态」：内边距从 16/18 收到 12/14，封面从 56 收到 48，
+   * 整卡高度从约 200px 压到约 150px，360px 高的屏幕上仍留得下 210px。
+   * 左右继续留白（不是满宽），四角继续全圆 —— 形态不变。
+   */
+  .identify-card{
+    left:0;right:0;width:auto;
+    margin:0 16px;
+    /*
+     * 横屏：底边与竖屏用同一条判据 —— 贴**屏幕**底（`safe-b + 12px`）。
+     *
+     * 这一行也改过两次：最初是 56px、后来跟着竖屏的错误修法改成 82px，
+     * 两次都在「要不要给导航让位」上打转。答案是不让 —— 见 components.css
+     * 里 `.identify-card` 的 bottom 注释（这张卡是 modal 层，盖住整个界面）。
+     *
+     * 横屏真正要处理的是**高度**不是底边：高度只有 360~420px，
+     * 所以下面几行压 padding / 封面 / 按钮高，而底边保持与竖屏一致。
+     */
+    bottom:calc(var(--safe-b) + 12px);
+    padding:12px 14px 14px;
+    gap:10px;
+  }
+  .identify-card .idc-art{width:48px;height:48px;border-radius:12px}
+  .identify-card .idc-btns .btn{height:40px}
   .toasts{left:14px;right:14px;transform:none;width:auto}
 }
 
@@ -702,7 +757,16 @@ html.perf-low .np.animating{will-change:auto!important}
 html.perf-low .np-sheet,
 html.perf-low .sheet-mask,
 html.perf-low .np-sheet.animating,
-html.perf-low .sheet-mask.animating{will-change:auto!important}
+html.perf-low .sheet-mask.animating,
+/*
+ * 识曲确认卡（1.5.3 新功能②）也要进这份名单。
+ *
+ * 它是**动态创建**的组件，没有任何静态 DOM 或既有名单会顺带覆盖它 ——
+ * 1.4.4 M-4 的教训就是「手写名单漏项是时间问题」。低配机提升合成层
+ * 反而更吃显存，所以这里显式压成 auto!important。
+ */
+html.perf-low .identify-card,
+html.perf-low .identify-card.animating{will-change:auto!important}
 html.perf-low .np-bg{filter:blur(38px) saturate(140%)}
 html.perf-low .glass,
 html.perf-low .tabbar,
@@ -714,6 +778,14 @@ html.perf-low .hero,
 html.perf-low .np-top .cir,
 html.perf-low .c-card .c-k,
 html.perf-low .c-card .c-play,
+/* 识曲确认卡同样是液态玻璃面板，低配档一并关掉 backdrop-filter。
+   理由与上面那条 will-change 完全相同：动态创建的组件不会被任何
+   手写名单顺带覆盖，必须显式列进来。
+   ⚠️ 这条是**唯一**来源，不是双保险：base.css 的主链写的是
+   `html:not(.perf-low) .identify-card`，低配档下主链压根不生效 ——
+   所以卡片在 perf-low 下的 backdrop 完全取决于这一行。
+   删掉它不会"被别处兜住"，而是"卡片彻底没有 backdrop 了"（实测如此）。 */
+html.perf-low .identify-card,
 /* 【L-6 / 1.4.5】`.gcard .pl` 已确认是死 CSS 并从 layouts.css 删除，
    这里不再维护它（1.4.4 审查实测 gridHTML / plGridHTML 两个模板
    都不产出 class="pl" 的元素）。 */
@@ -722,6 +794,7 @@ html.perf-low .cmt-hd{
   backdrop-filter:none!important;
 }
 html.perf-low .np-sheet,
+html.perf-low .identify-card,
 html.perf-low .toast{background:color-mix(in srgb,var(--bg) 94%,transparent)}
 html.perf-low .tabbar,
 html.perf-low .dock-inner{background:color-mix(in srgb,var(--bg) 92%,transparent)}

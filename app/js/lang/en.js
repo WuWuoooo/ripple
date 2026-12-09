@@ -61,6 +61,56 @@
     /* 原生麦克风授权请求丢失时的提示（见 app.js 的 __rippleMicLost） */
     "权限已授予，请再点一次识曲": "Permission granted — tap to identify again",
     "没有采集到音频（麦克风可能未授权）": "No audio captured (the microphone may be unauthorised)",
+
+    /* ===== 识曲确认卡：取消后的提示（1.5.3 新功能②）=====
+       用户点「取消」/ 点遮罩 / 按返回键关掉确认卡时，当前播放**不能变**，
+       这条 toast 就是告诉用户「你刚才那个动作什么都没影响」。
+       它与「已取消识曲」是两句不同的话：
+         · 已取消识曲     = 标题（动作名）；
+         · 当前播放没有改变 = 说明（后果）。
+       toast(title, desc) 是两段式，两个都要有词条。 */
+    "当前播放没有改变": "Current playback unchanged",
+
+    /* ===== 启动兜底（1.5.3 S-1 第二层）=====
+       Store.load() 抛错时的最后一道提示。这条文案出现在**启动阶段**，
+       所以不能用 toast（那时 toast 依赖的 DOM/设置链可能还没就绪），
+       app.js 里是直接 window.alert() 出来的。 */
+    "设置读取失败，已用默认设置启动。":
+      "Could not read your settings — started with defaults.",
+
+    /* ===== 心动模式队列复用（1.5.3 新功能③）=====
+       同一会话里 heart → list → heart 来回切时不再重复请求接口，
+       命中缓存就提示「{n} 首 · 复用上次生成的队列」。
+       {n} 是队列长度，插值由 i18n 的 {name} 机制处理。
+       注意别和已有的「{n} 首」片段词条混淆：那条是纯数量片段，
+       这里是完整句子，整串优先匹配。 */
+    "{n} 首 · 复用上次生成的队列":
+      "{n} songs · reusing the queue generated earlier",
+
+    /* ===== 识曲取消 + 识曲确认卡（1.5.3 新功能①②）=====
+       这两条是 1.5.3 新增的、用户能直接看到的文案。i18n 测试会扫
+       app/js/*.js 与 index.html 里的中文字面量，漏一条就红，
+       所以下面每一句都必须与源码里的字面量**逐字一致**（含标点）。
+
+       · 「识曲已取消」：recognize.js 的 cancel() 抛的 Error.message
+         （kind='aborted'）。app.js 收到这个 kind 时是**静默**的 ——
+         不弹「识别失败」，只写日志。但这条 message 仍会进
+         captureError() 的诊断串，属于会被用户读到的文案
+         （比如用户点两次识曲后看到日志、或未来某处把它拼进 toast），
+         所以照样要有译文。 */
+    "识曲已取消": "Identification cancelled",
+
+    /* · 识曲确认卡（.identify-card）的三段文案。
+       结构见 components.css 里 .identify-card 那段长注释与
+       app.js 的 showIdentifyCard()。 */
+    "是否是这首？": "Is this the one?",
+    "播放这首": "Play this",
+    /* 「已取消识曲」是用户点「取消」/ 点遮罩后的一次性轻提示。
+       与上面的「识曲已取消」不是一回事：
+         · 识曲已取消 = 采集中途被打断（还没出结果）；
+         · 已取消识曲 = 已经出了结果，但用户选择不播放。
+       两句必须分开，否则日志里分不清是哪一步被取消。 */
+    "已取消识曲": "Identification dismissed",
     "非法接口路径": "Illegal API path",
     "我的": "Me",
     "未登录": "Not signed in",
@@ -674,6 +724,24 @@
     /* ===== 更新下载的重试与恢复（1.5.2）===== */
     "下载中断，正在重试（{a}/{m}）": "Download interrupted, retrying ({a}/{m})",
     "重新下载": "Download again",
+    /*
+     * ===== 1.5.3：下载停滞 / 退避倒计时 / 不确定进度（D-3 / D-6 / D-7）=====
+     *
+     * 1.5.3 给下载重试加了三条新文案：
+     *   · 「正在下载…」          —— 不确定进度（服务端没返 Content-Length）时的状态文案；
+     *   · 「下载中断，{s} 秒后重试（{a}/{m}）」 —— 退避期间按秒倒计时（D-3：
+     *     以前退避 2s/5s 里界面完全静止，用户以为卡死）；
+     *   · 「重新开始下载（{a}/{m}）」 —— 退避结束、真正重新发起时的那一下。
+     *
+     * ⚠️ 上面那条 `"下载中断，正在重试（{a}/{m}）"` **不要删** ——
+     * 它是 1.5.2 的旧文案，仍被 app.js 的 `__rippleUpdateRetry` 使用
+     * （老 APK 的 HttpBridge 只会推不带剩余秒数的 onRetry，走的就是那条）。
+     * 新旧两条并存是刻意的：新 APK 推倒计时走新键，老 APK 走旧键。
+     */
+    "正在下载…": "Downloading…",
+    "下载中断，{s} 秒后重试（{a}/{m}）":
+      "Download interrupted — retrying in {s}s ({a}/{m})",
+    "重新开始下载（{a}/{m}）": "Restarting download ({a}/{m})",
     "下载失败：{why}（已自动重试 {n} 次）":
       "Download failed: {why} (retried automatically {n} times)",
     /*
@@ -1006,5 +1074,29 @@
       "Levels by measured loudness (local/same-origin, and online sources that allow cross-origin reads)",
     "正在确认这首歌的音频源能否读取…":
       "Checking whether this song's audio source can be read…",
+
+    /* ===== 音频图三态文案（1.5.3 A-2/A-3/S-2）=====
+       1.5.3 把「在线歌到底有没有进音频图」拆成三态（生效 / 还在探 / 已确定不行），
+       原来那句「还不支持读取」把三种情况混成一句 —— 探测中的那一刻其实还没结论，
+       写成「不行」是谎报。拆开后新增了下面这几句，逐字来自 app.js：
+
+         · normalizePanelSub()（约 :4614-4617）
+         · syncEQHint()（约 :4640-4642）
+         · 均衡器面板 body（约 :4509）
+
+       注意「这一首的音频源读不了，归一化对它不生效」和
+       「这一首的音频源读不了，均衡器对它不生效」是**两句不同的文案**
+       （只差「归一化 / 均衡器」），必须各给一条 —— 它们是两个独立面板
+       的提示，合并成一条会让 i18n 扫描报缺。 */
+    "当前音源不支持接入音频图，对它不生效":
+      "This source cannot be routed through the audio graph, so it has no effect",
+    "这一首的音频源读不了，归一化对它不生效":
+      "This song's audio source can't be read, so normalization has no effect on it",
+    "这一首的音频源读不了，均衡器对它不生效":
+      "This song's audio source can't be read, so the equalizer has no effect on it",
+    "已启用 · 正在对这首歌生效":
+      "Enabled · currently active for this song",
+    "这首歌的音频源不支持跨域读取，均衡器对它不生效。<br>换一首、或换成「从手机导入」的本地歌曲即可听到效果。":
+      "This song's audio source does not allow cross-origin reads, so the equalizer has no effect on it.<br>Try another song, or a local track imported from your phone.",
   });
 })(window);

@@ -773,7 +773,156 @@
         Log.add('NCM', 'heartMode empty: code=' + (r && r.code)
           + ' msg=' + (r && r.message) + ' plId=' + (plId || '0'));
       }
-      return this.mapSongs(list, (x) => x.songInfo || x.song || x);
+      /*
+       * 先把**上游原始对象**按 id 索引起来。
+       *
+       * 为什么要留原件：判「这首先不缺元数据」必须看**上游到底给了什么**，
+       * 不能反过来拿映射后的兜底字符串去比（`t.title === '未知曲目'`）。
+       * 后者是手写名单式判据 —— 兜底文案一改、或上游恰好有一首歌就叫
+       * 「未知曲目」，判据立刻失真。这正是 1.4.4 M-4「靠手写名单维护的
+       * 机制，漏项是时间问题」那条教训的同一类错误。
+       * 按 id 建索引不会重复过滤逻辑：songs 仍然只由 mapSongs 产出。
+       */
+      const rawById = new Map();
+      for (const x of list) {
+        if (!x || typeof x !== 'object') continue;
+        const s = x.songInfo || x.song || x;
+        if (s && typeof s === 'object' && s.id !== undefined && s.id !== null) {
+          rawById.set(String(s.id), s);
+        }
+      }
+      const songs = this.mapSongs(list, (x) => x.songInfo || x.song || x);
+      /*
+       * ===== 1.5.3 补充修复：心动队列里冒出「未知曲目 · 未知艺人 · 0:00」=====
+       *
+       * 用户真机截图：心动模式的队列里，第 06 / 09 / 12 行是
+       * 「未知曲目 · 未知艺人 · 0:00」，同一屏其它歌全部正常。
+       * 不是全坏、不是随机坏 —— 哪几首坏取决于上游怎么返回。
+       *
+       * ## 根因（本机实测确认）
+       *
+       * `playmode/intelligence/list` 返回的 `data[]` 每项是
+       * `{ songInfo: {...} }`，而 **songInfo 是精简对象**：它保证 `id`，
+       * 但 `name` / `ar` / `al` / `dt` 这些字段是"可以省略的"。
+       * 于是 mapSong 的三条兜底同时命中：
+       *     title    = s.name || '未知曲目'
+       *     artist   = ar.map(...).join() || '未知艺人'
+       *     duration = Math.round((s.dt || 0) / 1000)   → 0:00
+       *
+       * 三条兜底本身没错（缺字段总得有东西显示），错的是
+       * 「拿到缺字段的数据就认了」—— 上游其实有完整元数据，
+       * 只是不在**这个**接口里。
+       *
+       * 实测取证（裸请求 v3/song/detail，不登录也 200）：
+       *   neId 2748190341 → name='偏执 Pt.5 - SASIOVERLXRD x BOBBYNOPEACE
+       *                     Type Beat', ar=['Eee.T'], dt=168048
+       *   neId 3463645013 → name='Gouyose', ar=['@LV','亚哲大大'], dt=142875
+       * 这几首**一直都查得到**，只是我们没去查。
+       *
+       * ## 为什么补在这里、不在 mapSong 里补
+       *
+       * mapSong 是 30 个调用点共用的纯同步映射器。在里面发请求会让
+       * 所有列表路径都变成异步、且每个列表多打一轮接口 —— 用户已经
+       * 反馈过卡顿。而「精简 songInfo」只有心动模式这一处会产生，范围最小。
+       *
+       * ## 判据：只补**上游真的少给了字段**的那些
+       *
+       * 上游 name / 歌手 / 时长三样都齐的曲目**一个请求都不多发**。
+       * 最常见的路径（上游给了完整 songInfo）保持零额外开销。
+       *
+       * ## 失败必须降级
+       *
+       * 补详情是锦上添花：接口挂了 / 限流 / 未登录，用户至少还能看到
+       * 原来那些兜底值。所以整段 try 包住，失败只记日志、原样返回 ——
+       * 绝不能因为补元数据失败而让「心动模式整个取不到列表」，
+       * 那正是这个函数历史上最惨的一次故障。
+       */
+      try {
+        const need = songs.filter((t) => {
+          if (!t) return false;
+          const s = rawById.get(String(t.neId));
+          /* 连原始对象都找不到：当作缺字段，交给详情补 */
+          if (!s) return true;
+          const ar = s.ar || s.artists || [];
+          const hasName = !!(s.name && String(s.name).trim());
+          const hasAr = Array.isArray(ar) && ar.some((a) => a && a.name);
+          const dt = s.dt || s.duration || 0;
+          return !hasName || !hasAr || !dt;
+        });
+        if (need.length) {
+          /*
+           * 分批：ids 是拼进请求体的。一次塞太多会让 body 过长
+           * （Java 侧对 ids 长度无上限校验，服务端可能回 400/414）。
+           * 40 是实测安全值；失败只影响这一批，不牵连其它批。
+           */
+          const BATCH = 40;
+          const byId = new Map();
+          for (let i = 0; i < need.length; i += BATCH) {
+            const chunk = need.slice(i, i + BATCH);
+            const ids = chunk.map((t) => t.neId)
+              .filter((x) => x !== undefined && x !== null && x !== '')
+              .map(String)
+              .filter((x) => /^\d+$/.test(x));
+            if (!ids.length) continue;
+            let detail = [];
+            try {
+              detail = await this.songDetail(ids);
+            } catch (e) {
+              /* 单批失败只跳过这一批：网络抖动不该让另外几批也拿不到 */
+              try {
+                Log.err('NCM', e, 'heartMode 补详情失败(批次 ' + (Math.floor(i / BATCH) + 1) + ')');
+              } catch (_) {}
+              continue;
+            }
+            for (const d of detail) {
+              if (d && d.neId !== undefined && d.neId !== null) byId.set(String(d.neId), d);
+            }
+          }
+          /*
+           * 回填：**逐字段**判断，只补"当前还是兜底值"的那些。
+           *
+           * ⚠️ 判据必须比对**兜底常量**，不能写成「详情值 != 当前值就覆盖」。
+           * 那是我第一版写的，被单测当场抓出来：
+           *   `if (d.title && d.title !== t.title) t.title = d.title;`
+           * 上游两个接口的歌名口径并不相同（详情可能是 mainTitle 拼的，
+           * 心动那份是原始 name），只要字面不一样就会把**本来正确的歌名**
+           * 换成另一个 —— 用户看到的是"歌名自己变了"，比"未知曲目"更难理解。
+           *
+           * 所以只在上游确实没给（被兜底成 '未知曲目' / '未知艺人' / 0）时才补。
+           * 兜底常量与 mapSong 里写的是同一组字面量 —— 这里天然耦合，
+           * 所以两个位置必须一起改（见 tests/heartmode.test.js 的用例）。
+           */
+          const TITLE_FALLBACK = '未知曲目';
+          const ARTIST_FALLBACK = '未知艺人';
+          let filled = 0;
+          for (const t of need) {
+            const d = byId.get(String(t.neId));
+            if (!d) continue;
+            let hit = false;
+            if (t.title === TITLE_FALLBACK && d.title && d.title !== TITLE_FALLBACK) {
+              t.title = d.title; hit = true;
+            }
+            if (t.artist === ARTIST_FALLBACK && d.artist && d.artist !== ARTIST_FALLBACK) {
+              t.artist = d.artist; hit = true;
+            }
+            if (!t.duration && d.duration) { t.duration = d.duration; hit = true; }
+            /* 顺带补封面/专辑/歌手 id：列表不显示，但播放页与详情面板要用 */
+            if (!t.cover && d.cover) { t.cover = d.cover; hit = true; }
+            if (!t.album && d.album) { t.album = d.album; hit = true; }
+            if (!t.albumId && d.albumId) { t.albumId = d.albumId; hit = true; }
+            if ((!t.artistIds || !t.artistIds.length) && d.artistIds && d.artistIds.length) {
+              t.artistIds = d.artistIds; hit = true;
+            }
+            if (hit) filled++;
+          }
+          Log.add('NCM', 'heartMode 补详情: 上游缺字段 ' + need.length
+            + ' 首, 补回 ' + filled + ' 首');
+        }
+      } catch (e) {
+        /* 最后兜底：连筛选取详情本身出错也不能让心动模式挂掉 */
+        try { Log.err('NCM', e, 'heartMode 补详情'); } catch (_) {}
+      }
+      return songs;
     },
 
     /**

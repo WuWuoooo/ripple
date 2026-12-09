@@ -38,6 +38,34 @@ function read(...p) {
 }
 
 /* ============================================================
+ * 共用断言常量（1.5.2 审查 T-9）
+ *
+ * 以前这些正则有两份：一条在产品断言里、一条在元测试里（元测试还得用
+ * `eval()` 从测试源码里抠字面量）。那种写法脆弱得很 —— 把赋值拆成两行、
+ * 或者换个变量名，元测试就以「找不到正则字面量」报错，而它本该守的是
+ * 「这条正则对旧写法敏不敏感」。
+ *
+ * 现在正则只定义一次，产品断言与元测试**都引用这个常量**：
+ * 任何一侧改了它，另一侧立刻跟着变，不存在「两份各自漂移」的可能。
+ * ============================================================ */
+
+/**
+ * 禁止出现的「旧写法」：`.acc-slot:not([hidden])` 那条带边框的规则。
+ *
+ * ⚠️ 转义坑（1.5.0 审查 H-2）：正则字面量里写 `\\[` 表示「一个字面反斜杠
+ * + 方括号」，而真实 CSS 里是裸 `[hidden]` —— 于是命中数恒为 0，
+ * `assert.equal(0, 0)` 永远通过，这条断言结构上不可能变红。
+ * 下面用裸方括号 `\[hidden\]`（在正则里表示字面方括号）。
+ */
+const OPEN_RULE_RE = /\.acc-slot:not\(\[hidden\]\)[^{]*\{[^}]*\}/g;
+
+/** 旧写法的样本（元测试用来证明 OPEN_RULE_RE 真的认得它） */
+const OPEN_RULE_LEGACY_SAMPLE = '.acc-slot:not([hidden]){border-bottom:1px solid red}';
+
+/** 当前写法的样本（元测试用来证明 OPEN_RULE_RE 不该命中它） */
+const OPEN_RULE_CURRENT_SAMPLE = '.acc-slot.open:last-child{border-bottom:1px solid var(--line)}';
+
+/* ============================================================
  * ① 均衡器对在线歌曲生效
  * ============================================================ */
 
@@ -1315,12 +1343,15 @@ test('1.5.0 预览：预览块自己不能再画下边框（会和下一行的�
   /*
    * 1.5.0 审查 H-2：这里的正则原来写成 `/\[hidden\]/`（正则字面量里 `\[`
    * 表示「一个字面反斜杠 + 方括号」），而真实 CSS 里是裸 `[hidden]` ——
-   * 于是 openRule 恒为 []，assert.equal(0, 0) 永远通过。把旧写法整段塞回
+   * 于是命中数恒为 0，`assert.equal(0, 0)` 永远通过。把旧写法整段塞回
    * CSS，这条断言照样绿，是结构上不可能变红的假护栏。
-   * 下面用裸方括号；变异验证：把 `.acc-slot:not([hidden]){border-bottom:1px solid red}`
-   * 追加到 components.css，该用例必须变红。
+   *
+   * 1.5.2 审查 T-9：下面的正则**不再就地写一个字面量**，改成引用模块级的
+   * OPEN_RULE_RE —— 与元测试共用同一个常量，杜绝「两份正则各自漂移」
+   * （元测试以前得用 eval() 从测试源码里抠字面量，改个写法就误报）。
+   * 变异验证：把 OPEN_RULE_LEGACY_SAMPLE 追加到 components.css，该用例必须变红。
    */
-  const openRule = comp.match(/\.acc-slot:not\(\[hidden\]\)[^{]*\{[^}]*\}/g) || [];
+  const openRule = comp.match(OPEN_RULE_RE) || [];
   assert.equal(openRule.length, 0,
     '.acc-slot:not([hidden]) 那条带 border-bottom 的规则要删掉（已改成按 .open 判定，且不再画线）');
   /* 兜底那条只在「本卡片最后一块」时生效 */
@@ -1527,34 +1558,50 @@ test('H-2 分割线回归断言必须能真的变红（正则不能再多吃一�
    * 是裸 `[hidden]` —— 于是 openRule 恒为 []，assert.equal(0,0) 永远通过。
    * 判据本身与被测现实脱节，这条断言结构上不可能变红。
    *
-   * 本用例不再信任那条正则，而是**直接把旧写法喂给被测的那段源码逻辑**：
-   * 从测试文件里抠出当前使用的正则字面量，喂给旧 CSS 与当前 CSS，
-   * 要求「旧写法匹配得上、当前写法匹配不上」。这样即便以后有人把
-   * 转义写错，这里也会立刻红 —— 因为它测的是「正则对旧写法敏不敏感」，
-   * 不是「匹配数恰好是 0」。
+   * 本用例不再信任那条正则「看起来对」，而是**直接把旧写法喂给产品断言
+   * 用的同一个 RegExp 常量**：要求「旧写法匹配得上、当前写法匹配不上」。
+   * 这样即便以后有人把转义写错，这里也会立刻红 —— 因为它测的是
+   * 「正则对旧写法敏不敏感」，不是「匹配数恰好是 0」。
+   *
+   * ===== 1.5.2 审查 T-9：不再 eval() 抠字面量 =====
+   *
+   * 上一版是 `eval()` 从本测试文件的源码里抠出 `/.../g` 字面量再求值。
+   * 那种写法有三个脆弱点，任意一个都会让这条元测试「报错而不是报红」：
+   *   ① 把赋值拆成两行 → 正则抓不到；
+   *   ② 改个变量名 → 同上；
+   *   ③ 换成 `new RegExp(...)` 或从常量引用 → 同上。
+   * 而它本该守的东西根本不需要 eval：正则已经是模块级常量 OPEN_RULE_RE，
+   * 直接拿来用即可。产品断言用的是同一个对象，**不存在两份能漂移的副本**。
    */
-  const selfSrc = fs.readFileSync(path.join(ROOT, 'tests', 'release-1.5.0.test.js'), 'utf8');
+  const re = OPEN_RULE_RE;
+  assert.ok(re instanceof RegExp, 'OPEN_RULE_RE 不是正则 —— 模块级常量被人改坏了');
 
-  /* 抠出 openRule 那一行里的正则字面量 */
-  const litMatch = /const openRule = comp\.match\((\/.*?\/g)\)/.exec(selfSrc);
-  assert.ok(litMatch, '找不到 openRule 的正则字面量 —— 有人改了这条断言的写法，请同步本条用例');
-
-  /* 用 eval 把字面量还原成真正的 RegExp（避免手抄转义）。 */
-  // eslint-disable-next-line no-eval
-  const re = eval(litMatch[1]);
-  assert.ok(re instanceof RegExp, '抠出来的不是正则');
-
-  const oldCss = '.acc-slot:not([hidden]){border-bottom:1px solid red}';
-  const curCss = '.acc-slot.open:last-child{border-bottom:1px solid var(--line)}';
+  const oldCss = OPEN_RULE_LEGACY_SAMPLE;
+  const curCss = OPEN_RULE_CURRENT_SAMPLE;
 
   const hitsOld = (oldCss.match(re) || []).length;
   const hitsCur = (curCss.match(re) || []).length;
 
   assert.ok(hitsOld >= 1,
     '这条正则匹配不到旧写法 .acc-slot:not([hidden]){...} —— 说明它又变成了 '
-    + '「结构上不可能变红」的假护栏（审查 H-2 的原样复发）。当前正则：' + litMatch[1]);
+    + '「结构上不可能变红」的假护栏（审查 H-2 的原样复发）。当前正则：' + String(re));
   assert.equal(hitsCur, 0,
     '当前写法 .acc-slot.open:last-child 不该被这条「禁止旧写法」的正则命中');
+
+  /*
+   * 再补一层：产品断言那段**确实用的是这个常量**，而不是又退回就地写字面量。
+   * 只验证常量本身对，不能排除「常量是好的，但产品断言另写了一份错的」——
+   * 那正是 H-2 假绿的原形状（判据与产品断言不是同一个东西）。
+   */
+  const selfSrc = fs.readFileSync(path.join(ROOT, 'tests', 'release-1.5.0.test.js'), 'utf8');
+  const useAt = selfSrc.indexOf('const openRule = comp.match(');
+  assert.ok(useAt > 0, '找不到 `const openRule = comp.match(...)` —— 产品断言被改写了，请同步本条');
+  const useLine = selfSrc.slice(useAt, selfSrc.indexOf('\n', useAt));
+  assert.match(useLine, /OPEN_RULE_RE/,
+    '产品断言必须引用模块级常量 OPEN_RULE_RE，不能就地再写一份字面量 —— '
+    + '两份副本会各自漂移，T-9 就是要把它们合成一份');
+  assert.doesNotMatch(useLine, /\/\\\.acc-slot/,
+    '产品断言里又出现了就地写的正则字面量 —— 请改用 OPEN_RULE_RE');
 });
 
 /* ---------------------------------------------------------- H-3 */
@@ -1588,11 +1635,39 @@ test('H-3 server 的 comment_floor / comment_reply 校验必须被行为级测�
   bad(srv.validateCommentFloor, { threadId: 'R_SO_4_1', parentCommentId: '1', limit: '0' }, 'limit 为 0');
   bad(srv.validateCommentFloor, { threadId: 'R_SO_4_1', parentCommentId: '1', limit: '999' }, 'limit 超上限');
 
-  /* comment_reply：四道校验 */
+  /* comment_reply：五道校验 */
   bad(srv.validateCommentReply, { commentId: '1', content: 'x' }, 'threadId 缺失');
   bad(srv.validateCommentReply, { threadId: 'R_SO_4_1', content: 'x' }, 'commentId 缺失');
   bad(srv.validateCommentReply, { threadId: 'R_SO_4_1', commentId: 'a', content: 'x' }, 'commentId 非数字');
   bad(srv.validateCommentReply, { threadId: 'R_SO_4_1', commentId: '1', content: '   ' }, 'content 全空白');
+  /*
+   * 1.5.2 审查 T-2（high）：上面那 11 个 bad() 覆盖了 threadId /
+   * parentCommentId / commentId / 空内容 / limit，**唯独没有超长内容**。
+   * 于是 server.js:981 的 `codePointLength(rtxt) > 140` 整行删掉之后，
+   * 行为测试照样全绿 —— 只有一条源码字符串元测试会红。
+   *
+   * 这是典型的「防线看着有、实际为零」：140 字限制是用户能直接撞到的
+   * 那个边界（回复框输入超长内容），而它的行为级覆盖是 0。
+   *
+   * 判据要同时钉住两端：
+   *   · 141 个 emoji 必须抛 badRequest（超限）；
+   *   · 140 个 emoji 必须**放行**（刚好到上限）。
+   * 只测 141 不测 140 的话，把 140 改成 100 也能让它绿 —— 那不是
+   * 「140 字限制」，那是「有个上限」。两端一起测才锁死了这个数字。
+   *
+   * 为什么用 emoji 而不是 'x'.repeat(141)：emoji 同时把**码点口径**也测了
+   * （'x' 在 UTF-16 与码点下长度相同，测不出口径错误；1 个 emoji 在
+   * .length 下是 2，与 Java 的 text.length() 口径冲突 —— 见 M-1）。
+   */
+  bad(srv.validateCommentReply, {
+    threadId: 'R_SO_4_1', commentId: '1', content: '😀'.repeat(141),
+  }, 'comment_reply 超过 140 码点（141 个 emoji 必须被拒）');
+
+  const okEmoji140 = srv.validateCommentReply({
+    threadId: 'R_SO_4_1', commentId: '1', content: '😀'.repeat(140),
+  });
+  assert.equal(Array.from(okEmoji140.content).length, 140,
+    '140 个 emoji 必须原样放行（码点口径），否则上限被悄悄收紧了一半');
 
   /* 合法入参必须放行，且原样返回清洗结果 */
   const okFloor = srv.validateCommentFloor({
@@ -1612,12 +1687,11 @@ test('H-3 变异方向：删掉任何一道校验，上面那条必须红', () =
   /*
    * 这条是元测试：它不直接测产品代码，而是证明「上面那条用例的判据不是恒真」。
    *
-   * 做法：把 server.js 里的某一道校验在内存里"挖掉"（用字符串替换构造一个
-   * 变异版模块），确认随后它对非法入参就**不再抛错**。如果连挖掉都不抛错，
-   * 说明上面那条用例根本没测到这道校验（它可能被别的分支兜住了）。
-   *
-   * 用 new Function 造模块太重，这里改成更直接的判据：
-   * 直接检查源码里每条校验都还在，并逐条列出。
+   * 1.5.2 审查 T-2 指出上一版这条**还不够** —— 它只做源码字符串 includes，
+   * 属于「判据与行为之间隔了一层」。所以拆成两半：
+   *   · 本用例：源码里每条校验都还在（快速失败，报错直接给位置）；
+   *   · 下面那条「140 字变异自证」：把校验从源码里**真的挖掉**再跑一遍，
+   *     证明挖掉之后行为测试的判据会翻脸。字符串在 ≠ 行为对。
    */
   const src = read('server.js');
   const must = [
@@ -1630,6 +1704,101 @@ test('H-3 变异方向：删掉任何一道校验，上面那条必须红', () =
   ];
   const missing = must.filter(([needle]) => !src.includes(needle)).map(([, why]) => why);
   assert.deepEqual(missing, [], '以下校验被删掉了：\n  ' + missing.join('\n  '));
+});
+
+/* ---------------------------------------------------------- T-2 / H-3 行为变异自证 */
+
+/**
+ * 从 server.js 源码里切出 `function <name>(` 的完整函数体（含花括号）。
+ *
+ * 用花括号配对而不是找下一个 `\n}`：这些函数体里有对象字面量与嵌套块，
+ * 按行猜边界会把函数切一半 —— 切一半之后 new Function 出来的东西
+ * 只是「碰巧还能跑」，变异自证就成了假的。
+ */
+function sliceFn(src, name) {
+  const at = src.indexOf('function ' + name + '(');
+  if (at < 0) return '';
+  const open = src.indexOf('{', at);
+  if (open < 0) return '';
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'" || c === '`') {
+      const q = c;
+      i++;
+      while (i < src.length) {
+        if (src[i] === '\\') { i += 2; continue; }
+        if (src[i] === q) break;
+        i++;
+      }
+      continue;
+    }
+    if (c === '{') depth++;
+    else if (c === '}') { depth--; if (depth === 0) return src.slice(at, i + 1); }
+  }
+  return '';
+}
+
+test('T-2 变异自证：把 140 字校验从源码挖掉，141 个 emoji 必须不再被拒', () => {
+  /*
+   * ============================ 这条在防什么 ============================
+   *
+   * 审查 T-2 的复现步骤是：把 server.js:981 那行 `if (codePointLength(rtxt) > 140)`
+   * 替换成 `/* MUTATED *\/`，然后跑行为测试 —— 实测全绿。
+   * 也就是说「140 字限制存不存在」这件事，当时**没有任何测试能感觉到**。
+   *
+   * 上面那条 H-3 用例现在补了 141/140 两端的行为断言。本用例再来一步：
+   * 不信任「我写的断言看起来在测它」，而是**真的把那一行挖掉**，
+   * 用同一份源码构造一个变异版 validateCommentReply，确认它不再抛。
+   *
+   * 如果挖掉之后仍然抛 → 说明那段校验其实是由**别的**代码兜住的，
+   * 上面那条 141 emoji 断言就没有真正盯住 `codePointLength > 140` 这一行
+   * （那种情况下它只是「碰巧红」，换个等价写法就不红了）。
+   */
+  const src = read('server.js');
+  const fnSrc = sliceFn(src, 'validateCommentReply');
+  assert.ok(fnSrc.length > 200,
+    '切不出 validateCommentReply（' + fnSrc.length + ' 字符）—— 锚点漂了，本条自证失去依据');
+
+  /* 用真 server.js 里的两个依赖造工厂，保证被切出来的函数跑的是真语义 */
+  const srv = require(path.join(ROOT, 'server.js'));
+  /*
+   * badRequest 没有从 server.js 导出（它是 server-security.js 的东西，
+   * server.js 内部 require 进来的）。这里直接取同一份实现 ——
+   * 从 server-security 拿到的就是 server.js 用的那一个，
+   * 不是测试里另抄一个「行为相似」的仿制品。
+   */
+  const security = require(path.join(ROOT, 'server-security.js'));
+  const make = (body) => {
+    // eslint-disable-next-line no-new-func
+    const f = new Function('badRequest', 'codePointLength',
+      body + '\nreturn validateCommentReply;')(security.badRequest, srv.codePointLength);
+    return f;
+  };
+
+  const over = { threadId: 'R_SO_4_1', commentId: '1', content: '😀'.repeat(141) };
+
+  /* 原样：必须拒 */
+  const original = make(fnSrc);
+  assert.throws(() => original(over), (e) => e && e.badRequest === true,
+    '（前提校验）原样源码必须拒绝 141 个 emoji —— 不满足说明本用例的前提就不成立');
+
+  /* 变异：把 140 那行整行挖掉，全长与缩进原样保留，只把内容换成空 */
+  const mutatedSrc = fnSrc.replace(
+    /^[ \t]*if \(codePointLength\(rtxt\) > 140\)[^\n]*$/m,
+    (line) => ' '.repeat(line.length) + '0;'
+  );
+  assert.notEqual(mutatedSrc, fnSrc,
+    '没能定位到 `if (codePointLength(rtxt) > 140)` 那一行 —— '
+    + '要么它被删了（那上面那条 141 断言应该已经红了），要么写法变了，请同步本条');
+
+  const mutated = make(mutatedSrc);
+  assert.doesNotThrow(() => mutated(over),
+    '把 140 字校验挖掉之后 141 个 emoji 仍然被拒 —— 说明拒绝来自**别的代码**，'
+    + '上面那条行为断言并没有真正盯住 `codePointLength > 140` 这一行');
+
+  /* 反向再确认一次：挖掉之后 140 个 emoji 仍然放行（上限没了，边界不该反而收紧） */
+  assert.doesNotThrow(() => mutated({ threadId: 'R_SO_4_1', commentId: '1', content: '😀'.repeat(140) }));
 });
 
 /* ---------------------------------------------------------- M-1 */

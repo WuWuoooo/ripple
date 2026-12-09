@@ -1929,10 +1929,53 @@ html.no-karaoke .lyric .ln.on{color:var(--text)!important}
  * 为什么同时写 width:100%：span 是 block，但在 flex 容器里它的可用宽度
  * 由父级 .tx 决定；不加这条在部分 WebView 上 block 子元素会按 max-content
  * 参与计算，省略号不生效（这条在真机上是会踩到的）。
+ *
+ * ⚠️ 1.5.3 审查 U-8 已推翻本段的「全局单行省略」结论 —— 保留原文是为了
+ * 记住当时的推理链（它只对日志路径成立，对普通副标题是错的）。
+ * 现在的实际写法见下面紧接的两条规则。
+ */
+/*
+ * ===== 1.5.3 审查 U-8：上面那轮的修法**修过头了**，这里收窄 =====
+ *
+ * 第六轮为了救日志那一行，把 `.set-row .tx span,.grp-head .tx span`
+ * **整族**都加了 `overflow:hidden + text-overflow:ellipsis + white-space:nowrap`。
+ * 那个改动隐含了一个没人验证过的假设：「副标题都是短句」。
+ *
+ * 中文原文确实短（「支持 MP3 / FLAC / M4A / WAV / OGG，保存在本机」23 字符），
+ * 但英文译文平均比中文长 2~3 倍：
+ *   · 「从手机导入音乐」→ "Supports MP3 / FLAC / M4A / WAV / OGG, saved on this device"（60+ 字符）
+ *   · 「登录网易云」    → "Sign in to play member tracks and sync Liked Songs and Daily Picks"（66 字符）
+ * 411px 屏上 `.tx` 的可用宽约 240px、字号 10px —— 一行根本放不下，末尾被省略号吃掉。
+ *
+ * 而省略号在这里是**纯损失**：
+ *   · 日志行有弹窗能看全文（`#logHint` 点开就是软件日志），截断有兜底；
+ *   · 普通副标题**没有任何其他查看入口**，也没有 `title` 属性 ——
+ *     被截掉的那截信息永久丢失，用户连"还有更多"都点不到。
+ *
+ * 所以现在把职责拆开，一条规则只管一件事：
+ *   · 本规则（所有副标题）：只管排版 + **自然换行**，保留 min-width:0
+ *     让 flex 子项肯收缩；
+ *   · 下面那条 `.path / #logHint` 规则：只给「路径」做单行省略 ——
+ *     它才需要单行（rtl 让省略号落在开头的前提就是单行），
+ *     而且它有弹窗兜底。
+ *
+ * 代价（可接受）：英文态下少数几行卡片会高出一行（约 15px），设置页略长。
+ * 换来的是「信息不再丢失」，比省那 15px 划算得多。
+ *
+ * 为什么仍然保留 width:100%：span 是 block，但在 flex 容器里它的可用宽度
+ * 由父级 .tx 决定；不加这条在部分 WebView 上 block 子元素会按 max-content
+ * 参与计算 —— 换行场景下同样会踩到（长译文把 .tx 撑到内容宽度、
+ * 把右侧 .val 挤出去）。这条不是截断专用的。
  */
 .set-row .tx span,.grp-head .tx span{display:block;font-size:10px;color:var(--text3);margin-top:3px;line-height:1.5;
   width:100%;min-width:0;
-  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  /*
+   * 断词兜底：英文里没有空格的长串（URL、`Notifications` 这种长单词）
+   * 默认不折行、会直接溢出容器。anywhere 只在真的放不下时才断，
+   * 正常情况仍然按空格折行，观感不变。
+   * 中文不受影响（汉字本来就能在任意字之间折）。
+   */
+  overflow-wrap:anywhere}
 /*
  * 「软件日志」那一行的副标题是**路径**，不是普通说明文字。
  *
@@ -1945,8 +1988,20 @@ html.no-karaoke .lyric .ln.on{color:var(--text)!important}
  * 必须配 `text-align:left` 兜回来：rtl 会把文本整体右对齐，
  * 那会和左边的图标错位。只借它「截断发生在哪一端」这一个行为。
  * 用 unicode-bidi 保证路径里的拉丁字母/数字顺序不被 rtl 打乱。
+ *
+ * ===== 1.5.3 U-8：nowrap + ellipsis 从上面那条「全族规则」搬到了这里 =====
+ *
+ * 上面那条注释（第六轮）说的「这一行的语义是说明，单行省略比折三行合适」
+ * 只对**路径**成立，对普通副标题不成立 —— 完整推导见上一条注释。
+ * 所以省略所需的三个声明（overflow / text-overflow / white-space）
+ * 整体下移到本规则，只作用于日志路径。
+ *
+ * 为什么 nowrap 必须留在这里、不能顺手删：rtl 开头省略的效果**依赖单行** ——
+ * 一旦允许折行，浏览器会把整串拆成多行，`text-overflow` 直接失效，
+ * 路径又会顶到右边 .val 上（1.5.2 第六轮修的就是这个）。
  */
 .set-row .tx span.path,#logHint{
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
   direction:rtl;text-align:left;unicode-bidi:plaintext}
 .set-row .val{font-size:11px;color:var(--text3);white-space:nowrap;display:flex;align-items:center;gap:4px}
 .set-row .val svg{width:13px;height:13px;opacity:.6}
@@ -2240,6 +2295,20 @@ button:focus-visible,a:focus-visible,input:focus-visible,
  */
 .np.animating{will-change:transform}
 .np-sheet.animating,.sheet-mask.animating{will-change:transform}
+/*
+ * 识曲确认卡（1.5.3 新功能②）：滑动这段时间才需要合成层。
+ *
+ * 为什么必须单独列一条、不能指望上面那行顺带管到它：
+ * 上面是按 `.np-sheet.animating` / `.sheet-mask.animating` **精确选择器**
+ * 枚举的，`.identify-card` 不在其中。而这张卡是**动态创建**的 ——
+ * 没有静态 DOM，也没有任何既有名单会覆盖它。
+ * 这正是 1.4.4 M-4 的教训：「凡是靠手写名单维护的机制，漏项是时间问题」。
+ *
+ * 与 .np-sheet 同一套做法：JS 用 liftWhileAnimating(el, ms) 在滑动开始时
+ * 加 .animating、结束后摘掉；这里只负责响应这个类，静止时零成本。
+ * 由 app.js 的 showIdentifyCard() / closeIdentifyCard() 负责加/摘。
+ */
+.identify-card.animating{will-change:transform}
 .np-bg.animating{will-change:filter}
 .np-cover.peek.animating{will-change:transform,opacity}
 
@@ -2405,6 +2474,12 @@ html.kb-open .pick-hex{
  * 这几个 box-shadow 是「反射」那一项的主体 ——
  * 玻璃有厚度，所以上边缘会亮、下边缘会带一点环境色的暗，
  * 这些都要用 inset 阴影画在元素内部。
+ *
+ * 1.5.3 补充：`.identify-card`（识曲确认卡）也在名单里。
+ * 用户报「识曲卡开着高画质没有液态玻璃效果」——根因就是它从来没进过
+ * 任何一份玻璃名单：components.css 里它自己只写了 blur+saturate，
+ * 没有 brightness、没有 inset 反射、也没有折射。纳入主链后，
+ * 低配与「关玻璃」两条降级路径也自动覆盖它，不需要再单列一遍。
  */
 html:not(.perf-low) .glass,
 html:not(.perf-low) .tabbar,
@@ -2412,7 +2487,8 @@ html:not(.perf-low) .dock-inner,
 html:not(.perf-low) .hero,
 html:not(.perf-low) .np-sheet,
 html:not(.perf-low) .toast,
-html:not(.perf-low) .acct{
+html:not(.perf-low) .acct,
+html:not(.perf-low) .identify-card{
   /*
    * ② 折射：这里是**不折射**的保底写法（只看模糊 + 饱和度）。
    *
@@ -2592,6 +2668,19 @@ html:not(.perf-low) .c-card .c-k{
   html:not(.perf-low):not(.lg-off) .np-sheet,
   html:not(.perf-low):not(.lg-off) .toast,
   html:not(.perf-low):not(.lg-off) .acct,
+  /*
+   * 识曲确认卡（1.5.3）：**别漏了它**。
+   *
+   * 用户报「识曲确认卡片开启高画质后没有液态玻璃效果」，根因就在这个名单：
+   * 卡片是 app.js 动态创建的新组件，而这里的两处折射名单（本段 + 下面
+   * will-change 那段）和 js/glass-lens.js 的 SURFACES 都是**手写**的，
+   * 新组件不会自动进来 —— 这正是 1.4.4 M-4「靠手写名单维护的机制，
+   * 漏项是时间问题」的又一次复现。
+   *
+   * 它只做了 blur+saturate，没有折射、没有高光反射，所以开着高画质
+   * 也只是一张"半透明纸"，和旁边 .np-sheet 的材质明显不是一套。
+   */
+  html:not(.perf-low):not(.lg-off) .identify-card,
   /* 平板/桌面宽屏的侧栏：整块玻璃，虽然手机上不出现 */
   html:not(.perf-low):not(.lg-off) .rail{
     -webkit-backdrop-filter:
@@ -2700,7 +2789,9 @@ html:not(.perf-low) .c-card .c-k{
   html:not(.perf-low):not(.lg-off) .np-sheet,
   html:not(.perf-low):not(.lg-off) .toast,
   html:not(.perf-low):not(.lg-off) .acct,
-  html:not(.perf-low):not(.lg-off) .rail{
+  html:not(.perf-low):not(.lg-off) .rail,
+  /* 识曲确认卡：与上面折射那段必须**同进同出**，否则一处有滤镜一处没缓存 */
+  html:not(.perf-low):not(.lg-off) .identify-card{
     /*
      * will-change 里的 backdrop-filter 提示 WebKit/Blink 把它放进
      * 独立的合成层并缓存滤镜输出。
@@ -2722,7 +2813,11 @@ html.lg-off:not(.perf-low) .dock-inner,
 html.lg-off:not(.perf-low) .hero,
 html.lg-off:not(.perf-low) .np-sheet,
 html.lg-off:not(.perf-low) .toast,
-html.lg-off:not(.perf-low) .acct{
+html.lg-off:not(.perf-low) .acct,
+/* 识曲确认卡：与上面主链、折射、will-change 三段名单必须**同步维护**。
+   一处漏了的表现极隐蔽：主链还在跑滤镜、或折射变量没清掉，
+   低配档用户会看到「明明选了省电，这张卡还在吃性能」。 */
+html.lg-off:not(.perf-low) .identify-card{
   -webkit-backdrop-filter:none;
   backdrop-filter:none;
   background:color-mix(in srgb, var(--bg) 92%, transparent);
