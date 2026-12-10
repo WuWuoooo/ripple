@@ -982,6 +982,40 @@ function validateCommentReply(p) {
   return { threadId: tid, commentId: rcid, content: rtxt };
 }
 
+/**
+ * comment_like 的参数校验（1.5.5 新增）。合法返回清洗后的对象，非法 throw badRequest。
+ *
+ * `like` 必须是布尔语义的字符串。不能直接把任意值透传：上游拿到的
+ * 是 `like=true/false`，若传进来一个对象，`!!p.like` 恒为 true ——
+ * 用户点「取消点赞」会变成重复点赞，而且看起来成功了。
+ *
+ * 这里刻意**不接受**数字 1/0：三端（Node / Java / Rust）的布尔解析
+ * 各不相同（Java 是 optBoolean、Rust 是 as_bool、Node 是 !!），
+ * 数字在不同语言里的真假规则正好是它们最容易漂移的地方。
+ * 只认 'true'/'false' 两个字符串，前端也只发这两个。
+ */
+function validateCommentLike(p) {
+  const q = p || {};
+  const tid = String(q.threadId == null ? '' : q.threadId);
+  if (!/^R_SO_4_\d+$/.test(tid)) throw badRequest('comment_like: threadId 不合法');
+  const cid = String(q.commentId == null ? '' : q.commentId);
+  if (!/^\d+$/.test(cid)) throw badRequest('comment_like: commentId 必须是数字');
+  /*
+   * 只接受**字符串** 'true'/'false'（大小写不敏感）。
+   *
+   * 为什么连布尔 true 也要拒：三端拿到的入参都是 JSON，网页发过来的是
+   * 字符串（见 app/js/netease.js 的 likeComment）。如果这里悄悄接受布尔，
+   * 那么「布尔也是合法」就会变成一个口头约定 —— 而 Java 的 optString
+   * 会把布尔 true 读成 "true"、Rust 的 Value::as_bool 却对字符串返回 None。
+   * 三端各自容错一点，行为就开始不同。宁可在这里 400，让不一致当场暴露。
+   */
+  const v = q.like;
+  if (typeof v !== 'string') throw badRequest('comment_like: like 只能是 true / false');
+  const raw = v.trim().toLowerCase();
+  if (raw !== 'true' && raw !== 'false') throw badRequest('comment_like: like 只能是 true / false');
+  return { threadId: tid, commentId: cid, like: raw === 'true' };
+}
+
 /** 与 NeteaseClient.call 的命令表一一对应 */
 async function ncmCall(cmd, p = {}) {
   switch (cmd) {
@@ -1169,6 +1203,59 @@ async function ncmCall(cmd, p = {}) {
       const v = validateCommentReply(p);
       return ncmPost('v1/resource/comments/reply', {
         threadId: v.threadId, commentId: v.commentId, content: v.content,
+      });
+    }
+    /*
+     * 1.5.5：给一条评论点赞 / 取消点赞。
+     *
+     * ===== 点赞与取消是**两个不同的上游接口** =====
+     *
+     *   点赞：v1/comment/like
+     *   取消：v1/comment/unlike
+     *
+     * 这条是用户真机反馈「取消赞点了取消不掉」的根因。1.5.5 第一版只打
+     * v1/comment/like 并带 like=true/false，以为参数能区分两个动作 ——
+     * 但那个参数**上游根本不读**。实测证据（未登录，都是 code 301，
+     * 说明 path 存在、只是要登录，参数完全不影响结果）：
+     *
+     *   v1/comment/like   {threadId, commentId, like: true}        → 301
+     *   v1/comment/like   {threadId, commentId, like: false}       → 301
+     *   v1/comment/like   {threadId, commentId, like: '__garbage__'} → 301  ← 关键
+     *   v1/comment/like   {threadId, commentId}（不传 like）        → 301  ← 同一个结果
+     *   v1/comment/unlike {threadId, commentId}                    → 301  ← 独立存在
+     *   v1/comment/toggle / v1/comment/like/cancel                  → 404
+     *
+     * 第四、五条是判据：传一个非法字符串与完全不传，响应一模一样 ——
+     * 说明 like 这参数只是被 JSON 收下、没有参与任何分支。而 unlike 的
+     * 301 与 like 的 301 同形，才是「两个动作两条路」的正证。
+     * 官方参考实现（NeteaseCloudMusicApi 4.34.1 的 module/comment_like.js）
+     * 也是这样拆的：`query.t = query.t == 1 ? 'like' : 'unlike'` 之后拼
+     * `/api/v1/comment/${query.t}`。
+     *
+     * ===== 为什么前端还保留 like 参数 =====
+     *
+     * 前端只表达「我想要赞 / 我不想赞」这个意图（like=true/false），
+     * **由后端决定打哪个路径**。这样三端各自只需要一处映射，前端不必知道
+     * 上游是两个接口 —— 那种知识一旦散到前端，下次上游改形状就得改两端。
+     *
+     * `like` 仍然要过 validateCommentLike：它是三端的输入契约，
+     * 只认字符串 'true'/'false'，拒绝布尔/数字/任意值（理由见该函数注释）。
+     *
+     * ===== 一致性检查器会守住这件事 =====
+     *
+     * check-manifest-consistency.js 的 [B] 段按「命令名 → 上游 path 集合」比对，
+     * 这个 case 块里出现两条 ncmPost，所以三端都必须是**同一组两个 path**。
+     * 任何一端漏了 unlike，[B] 立刻红 —— 这正是不该靠人记住的地方。
+     */
+    case 'comment_like': {
+      const v = validateCommentLike(p);
+      if (!v.like) {
+        return ncmPost('v1/comment/unlike', {
+          threadId: v.threadId, commentId: v.commentId,
+        });
+      }
+      return ncmPost('v1/comment/like', {
+        threadId: v.threadId, commentId: v.commentId,
       });
     }
     case 'comments': {
@@ -1912,5 +1999,6 @@ module.exports = {
   /* H-3：1.5.0 新命令的参数校验（纯函数，测试可直接喂非法入参断言抛错） */
   validateCommentFloor: validateCommentFloor,
   validateCommentReply: validateCommentReply,
+  validateCommentLike: validateCommentLike,
   codePointLength: codePointLength,
 };

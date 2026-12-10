@@ -1,0 +1,93 @@
+{
+  "_comment": [
+    "1.5.5 变异表的**唯一来源**（1.5.2 审查 T-3 建立的规矩）。",
+    "中英两张表都由本文件生成：node scripts/test-count.js --mutations 1.5.5 --lang zh|en",
+    "本版六条全部来自真机反馈，且全部是「代码看着对、眼睛看到的不对」：",
+    "所以每一条的护栏都是几何/像素/行为判据，没有一条是源码字符串断言。",
+    "另有三条（第 7~9 行）是同一条根因「取消赞走错接口」的三个侧面，共用用例 ④。",
+    "全部由 lead 本轮实测：先跑干净基线（6 条全绿）→ 打变异 → 确认指定用例变红 → 恢复。",
+    "11 条全部实测变红，0 假绿。"
+  ],
+  "version": "1.5.5",
+  "measuredAt": "2026-12-10",
+  "countedBy": "node scripts/test-count.js --mutations 1.5.5 --count",
+  "rows": [
+    {
+      "zh": "把 `responsive.css` 的 `html.perf-low .ambient{filter:none}` 改回 1.5.4 的父层双 radial-gradient",
+      "zhExpect": "① 低画质氛围光层数用例必须红：逐行色差总和从 93 涨到 681（阈值 < 120）",
+      "en": "Restore the 1.5.4 dual parent radial-gradient on `html.perf-low .ambient` in `responsive.css`",
+      "enExpect": "① The ambient-layer-count case must go red: the per-row colour difference total rises from 93 to 681 (threshold < 120)",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `.pl-head` 的 `padding-bottom` 从 26px 改回 18px —— **两个文件同时改**（`components.css` 与 `responsive.css`）",
+      "zhExpect": "② 阴影淡出用例必须红：实测 18.0px < 阴影需求的 22.0px。注意只改一处时用例仍绿（覆盖规则赢），这也是变异本身要记下来的事实",
+      "en": "Change `.pl-head`'s `padding-bottom` from 26px back to 18px in **both** files (`components.css` and `responsive.css`)",
+      "enExpect": "② The shadow-fade case must go red: 18.0px measured against the 22.0px the shadow needs. Note that changing only one file leaves it green (the override wins) — that fact is part of the measurement",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `#plBack` 的绑定改回 `go('library')`",
+      "zhExpect": "③ 歌单返回用例必须红，并报出「应回 home，实测回到 library」",
+      "en": "Revert the `#plBack` binding to `go('library')`",
+      "enExpect": "③ The playlist-back case must go red and report \"expected home, got library\"",
+      "source": "lead"
+    },
+    {
+      "zh": "删掉 `toggleCmtLike` 失败分支里的 `paint(wasLiked, prevCount)`（即不回滚）",
+      "zhExpect": "④ 乐观更新用例必须红：失败后仍停在 已赞/8，而不是回滚到 未赞/7",
+      "en": "Delete `paint(wasLiked, prevCount)` from `toggleCmtLike`'s failure branch (i.e. never roll back)",
+      "enExpect": "④ The optimistic-update case must go red: it stays at liked/8 instead of rolling back to unliked/7",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `toggleCmtLike` 的 `like: on ? 'true' : 'false'` 改成发布尔 `like: !!on`",
+      "zhExpect": "④ 的源码断言必须红（三端只认字符串；布尔会在 server 的 validateCommentLike 处 400）",
+      "en": "Change `like: on ? 'true' : 'false'` in `toggleCmtLike` to send a boolean `like: !!on`",
+      "enExpect": "④'s source assertion must go red (all three backends accept strings only; a boolean 400s in the server's `validateCommentLike`)",
+      "source": "lead"
+    },
+    {
+      "zh": "给 `validateCommentLike` 加回「布尔也接受」的宽容分支（`typeof v === 'boolean'` 时直接放行）",
+      "zhExpect": "④ 的校验器行为断言必须红：`like=true` 这个非法入参必须被拒绝",
+      "en": "Restore a lenient branch in `validateCommentLike` that also accepts booleans (pass through when `typeof v === 'boolean'`)",
+      "enExpect": "④'s validator behaviour assertion must go red: the illegal input `like=true` must be rejected",
+      "source": "lead"
+    },
+    {
+      "zh": "从 `.grp-head` 的 transition 里去掉 `border-radius`",
+      "zhExpect": "⑤ 折叠圆角用例必须红：收起过程中 2/2 个中间帧（高度还在 130.1 / 44.2px）头部圆角已经是 18px",
+      "en": "Remove `border-radius` from `.grp-head`'s transition",
+      "enExpect": "⑤ The collapse-radius case must go red: 2/2 mid frames (height still 130.1 / 44.2px) already show an 18px head radius",
+      "source": "lead"
+    },
+    {
+      "zh": "删掉 `.acc-glass` 的 `background:color-mix(in srgb,var(--bg) 88%,transparent)` 台面",
+      "zhExpect": "⑥ 玻璃预览用例必须红：background 实测为 `rgba(0, 0, 0, 0)`；若只跳过这条断言继续跑，高画质糊字 drop 会从 0.588 涨到 0.947",
+      "en": "Delete the `background:color-mix(in srgb,var(--bg) 88%,transparent)` stage from `.acc-glass`",
+      "enExpect": "⑥ The glass-preview case must go red: background measures `rgba(0, 0, 0, 0)`; skipping just that assertion, the high-quality blur drop rises from 0.588 to 0.947",
+      "source": "lead"
+    },
+    {
+      "zh": "把「取消赞」改回只打 `v1/comment/like` 并给 `like` 传 false（1.5.5 第一版的写法，三端任一端即可）",
+      "zhExpect": "④ 取消赞路径断言必须红：上游根本不读 like 这个参数 —— 实测传 `like:'__garbage__'` 与完全不传，响应逐字相同（都 code 301），所以「给 like 传 false」是空操作，界面回滚了但服务端仍记着已赞",
+      "en": "Change \"unlike\" back to hitting `v1/comment/like` with `like=false` (the 1.5.5 first-version shape; any one of the three backends)",
+      "enExpect": "④ The unlike-path assertion must go red: upstream does not read the `like` parameter at all — measured, `like:'__garbage__'` and omitting it produce byte-identical responses (both code 301), so passing false is a no-op: the UI rolls back but the server still records the comment as liked",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `comment_like` 的请求体里加回 `like` 键（三端任一端）",
+      "zhExpect": "④ 的「不许再把 like 当上游参数发」断言必须红 —— 那个参数不参与上游任何分支，留着只会让下一个人以为「传 false 就能取消」",
+      "en": "Add the `like` key back into the `comment_like` request body (any one of the three backends)",
+      "enExpect": "④ the \"must not send like upstream\" assertion must go red — the parameter participates in no upstream branch, and keeping it only makes the next reader believe passing false cancels the like",
+      "source": "lead"
+    },
+    {
+      "zh": "只保留 `v1/comment/like` 而不改 `v1/comment/unlike` 的那一端（验证 [B] 段会拦住三端路径集合不一致）",
+      "zhExpect": "一致性检查器 [B] 必须红：该命令在三端提取出的 path 集合不再相同（一边是 {like, unlike}，另一边只有 {like}）",
+      "en": "Leave one backend with only `v1/comment/like` and no `v1/comment/unlike` (verifies section [B] catches the path-set mismatch)",
+      "enExpect": "Consistency checker section [B] must go red: the extracted path set for that command differs across backends (one side {like, unlike}, the other {like})",
+      "source": "lead"
+    }
+  ]
+}

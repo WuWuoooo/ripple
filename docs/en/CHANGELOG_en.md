@@ -8,6 +8,220 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.5.5 — Twenty-ninth Version
+
+- **Charts no longer look "cut in half" in low-quality mode**: the low-quality mode stacked an extra layer of background glow, so the chart page drifted toward teal from the cover downward; both modes now share one background stack
+- **The "Play all" button shadow is no longer clipped**: in high-quality mode the soft glow under the button had 4px shaved off by the card edge; it now has enough bottom padding
+- **The playlist page's back button finally returns to where you came from**: before, entering from Discover, Search or Me all dumped you on Library; now it goes back to the origin page
+- **Comments can now be liked and un-liked**: every comment has a heart button that turns red and bumps the count immediately, and tapping again removes the like; on failure it rolls itself back. Liking and un-liking are two different NetEase endpoints (`like` / `unlike`) — the first version only hit `like`, so un-liking did nothing. Fixed in this release
+- **Folded settings groups now move as one piece when collapsing**: the "NetEase" style fold header used to finish rounding its corners first while the content below was still shrinking, which read as disconnected
+- **The glass card inside the accordion looks the same in high and low quality**: previously the same card over the same text produced two different effects
+
+---
+
+## 1.5.5 details (technical record)
+
+> All six items in this release come from real-device reports. All six are "the code looks right,
+> what the eye sees is wrong", so every guard added here is a **geometry / pixel / behaviour**
+> assertion. None of them is a source-string assertion — 1.5.4 already proved those cannot catch
+> "the CSS is written but overridden".
+
+### ① Low-quality chart "colour split" (screenshot + per-row sampling)
+
+**Symptom**: in low-quality mode the background of the playlist/chart page drifts toward teal from
+the cover downward, looking like it was cut in two.
+
+**Root cause**: the low-quality downgrade in `responsive.css` painted **two large radial gradients on
+the `.ambient` parent**, but the three child elements `.ambient i` only had `animation` disabled —
+they were **never removed**. So the two modes have different layer counts:
+
+- high quality: 3 child blobs
+- low quality: 2 parent gradients **+** the same 3 child blobs = **5 layers**
+
+Real Chrome at 411×914, per-row horizontal median colour (immune to text):
+
+| y | high | low |
+|---|---|---|
+| 240 | `[241,238,234]` | `[241,238,234]` |
+| 300 | `[241,238,234]` | `[237,237,235]` |
+| 360 | `[241,238,234]` | `[234,236,235]` |
+| 420 | `[241,238,234]` | `[230,236,236]` |
+
+High quality is a flat solid colour from y≈240 down; low quality is off by 15 levels. Attribution
+experiment (injecting `<style>` only): removing the parent background drops the total difference from
+**1006** to **93**; removing the child blobs alone changes nothing (1020).
+
+**Fix**: low quality keeps only `filter:none` and no longer stacks a parent background. The "haze"
+still comes from the three child blobs — they are pure fill + transform with no filter. What is
+actually expensive is the parent's 46px blur and the full-screen grain, and both are still disabled.
+
+### ② "Play all" shadow clipped (a 4px gap)
+
+**Root cause**: two numbers that never matched, each correct on its own:
+
+- `.btn.solid`'s shadow `0 10px 24px -12px` reaches `10+24−12 = 22px` downward
+- `.pl-head` has `overflow:hidden` (its `::after` gradient mask depends on it), and the button's
+  bottom edge sits only `18px` above the header's bottom edge
+
+So the shadow is sheared off exactly at the header's bottom edge. Scanning x=68 downward: the button
+edge at 242px, a gradual brightening to 259px, then a **hard jump** at 260px to the page background.
+With `padding-bottom:26px` injected, the same span becomes a smooth 260→266px fade.
+
+**Fix**: `.pl-head`'s `padding-bottom` 18 → **26px** (22 needed + 4 margin). Both `components.css`
+and `responsive.css` **must change together** — a mutation test confirmed that changing only one leaves
+the test green (the override wins). That is documented in both files.
+
+### ③ Playlist back button not returning to the origin page
+
+**Root cause**: `#plBack` was hard-wired to `go('library')`, but both entries into the playlist page
+(chart cards on Discover, the Daily Picks "more" link) are not on Library.
+
+**Fix**: a `markPlFrom()` records the current page **before** `go('playlist')`; back reads it.
+No real history stack: the app has only 5 pages and the playlist is the only second-level one —
+adding a stack would touch `go()`, which every entry point shares, for the sake of one field. The
+fallback is `'home'`, not `'library'`.
+
+### ④ Comment likes (a new command on all three backends)
+
+**The endpoint was found empirically** — do not "unify" it into the add/reply shape:
+
+| candidate path | result |
+|---|---|
+| `v1/comment/like` | **code 301** (not signed in) — exists and needs login ✓ |
+| `v1/resource/comments/like` | code 400 `illegal resourceId!` |
+| `resource/comments/like` | code 400 `illegal resourceId!` |
+| `v1/resource/comment/like` | code 404 not found |
+| `resource/comment/like` | code 404 not found |
+
+Note that within the same family add/reply go through `v1/resource/comments/…` while like goes
+through `v1/comment/like`.
+
+#### Liking and un-liking are **two different endpoints** (the real-device "cannot un-like" report)
+
+The first version hit only `v1/comment/like` with `like: true/false`, assuming the parameter picked
+the action. **Upstream does not read that parameter at all.** Two hard pieces of evidence:
+
+| request | response |
+|---|---|
+| `v1/comment/like` `{threadId, commentId, like:'true'}` | code 301 |
+| `v1/comment/like` `{threadId, commentId, like:'false'}` | code 301 |
+| `v1/comment/like` `{threadId, commentId, like:'__garbage__'}` | code 301 ← the key one |
+| `v1/comment/like` `{threadId, commentId}` (no `like` at all) | code 301 ← byte-identical to the row above |
+| `v1/comment/unlike` `{threadId, commentId}` | code 301 ← exists separately ✓ |
+| `v1/comment/toggle` / `v1/comment/like/cancel` | code 404 |
+
+Rows 3 and 4 are the discriminator: **a garbage string and omitting the key produce the same
+response** — the parameter is accepted by the JSON layer and participates in no branch. Row 5 is the
+correct answer. The official reference implementation (`NeteaseCloudMusicApi` 4.34.1,
+`module/comment_like.js`) splits it the same way:
+`query.t = query.t == 1 ? 'like' : 'unlike'` and then `/api/v1/comment/${query.t}`.
+
+**Fix**: each backend now has two paths inside the `comment_like` case, and **both are written as
+literals** (never folded into a ternary or a variable — the consistency checker's section [B]
+extractor only recognises literals, and folding them makes that command's path comparison go silently
+dead). The front end still only expresses intent (`like=true/false`); the backend decides which path
+to hit. Upstream knowledge like this, once spread into the front end, means two places to change the
+next time upstream reshapes its API.
+
+**Why the earlier test did not catch it**: the first version only asserted "all three backends hit
+`v1/comment/like`" — which is exactly the state produced by the bug. An assertion that only checks
+"this line of text is present" is blind to "an endpoint is missing". The current criterion slices out
+that case block and requires **both** `like` and `unlike` inside it, plus a separate "the `like` key
+must no longer be sent upstream". Not slicing (and keeping a `[\s\S]{0,1400}?` window instead) already
+bit this release: adding 30 lines of comment to that case blew the window and turned the test red with
+"must hit v1/comment/like" — a red that looks like a product regression but is only a test window
+that was too small.
+
+The `like` parameter accepts **only the strings** `"true"` / `"false"` on all three backends —
+even boolean `true` is rejected with a 400. Reason: Java's `optString` turns a boolean into `"true"`
+while Rust's `as_bool` returns `None` for a string — each backend being a little lenient is exactly
+how behaviour starts to drift. Failing here is better. It is now purely the **input contract** for
+the three backends and is no longer sent upstream.
+
+The front end uses **optimistic updates**: the heart flips and the count ±1 immediately; on failure it
+rolls back **to the exact previous value** (not a negation — the user may tap again while the request
+is in flight, and negating would move in the wrong direction).
+
+### ⑤ Folded group "collapses its body first"
+
+**Root cause**: the border radii had **no transition**, while `setGrpOpen()` removes `.grp-open` first:
+
+```
+expanded:    head 18px 18px 0 0 / card 0 0 18px 18px   ← joined into one card
+1st frame:   head 18px        / card 18px              ← instantly two separate cards
+height:      256 → 222 → 130 → 44 → 10 → 0            ← still animating for 520ms
+```
+
+Frame-by-frame measurement confirms the radii reach their final value on frame 1 while `bodyH` keeps
+changing until 520ms.
+
+**Fix**: give `.grp-head` and `.grp-body .set-card` a `border-radius` transition with the **same curve
+and duration** as the height (`var(--dur-l)`) — they are the same "join into one card" motion.
+
+### ⑥ Glass card in the accordion differs between quality modes
+
+**Root cause**: `.acc-glass-card` has a `backdrop-filter`, so it samples the composited result of its
+ancestors. The ancestor `.set-card` carries `blur + saturate + brightness + url(#lg-lens)` in high
+quality and `none` in low quality. Same card, same CSS, completely different backdrop:
+
+| | card-region pixel diff between modes | "text blur" drop (closer to 1 = not blurred) |
+|---|---|---|
+| 1.5.4 | 41.03 | high **0.947** / low 0.579 |
+
+In other words, **"glass blurs the text under it" barely worked in high quality and only worked in
+low quality.**
+
+Two approaches tried and **rejected** (both measured):
+
+- adding only `isolation:isolate` to `.acc-glass` → diff 16.64
+- disabling only the ancestor's `backdrop-filter` → diff 16.86
+
+**Fix**: give the preview its **own stage**,
+`color-mix(in srgb,var(--bg) 88%,transparent)`, sitting between the card and its ancestor. The glow
+and the diagonal text are **above** it and still show through.
+
+Result: card-region diff **3.11**, text-blur drop high **0.588** / low **0.581** (gap 0.007).
+
+**Note: `isolation` is deliberately not added here** — it was, and the measurement went the other way:
+with it the diff rose from 3.11 to **29.27**. The stage is painted by `.acc-glass` itself, and
+`isolation` puts the backdrop root on that same element: per spec, a root's own background is not part
+of its descendants' backdrop, so the stage stops doing anything. Without it, the stage is an ordinary
+element genuinely sitting in between. That is documented in the CSS so nobody "restores" it.
+
+### Tests
+
+JS tests **610 → 616**, adding `tests/release-1.5.5.test.js` (6 cases).
+Rust unit tests stay at 38, Java at 32.
+
+All 11 new guards in this release were mutation-verified (revert the fix, the case must go red —
+one table, zero false greens):
+
+| mutation | result |
+|---|---|
+| restore the parent dual gradient on `perf-low .ambient` | ✗ red: per-row colour difference total 681 (threshold < 120); the 1.5.4 baseline was 1006 |
+| `.pl-head`'s `padding-bottom` back to 18px in both files | ✗ red: 18.0px measured against the 22.0px the shadow needs |
+| `#plBack` back to `go('library')` | ✗ red: expected home, got library |
+| delete `toggleCmtLike`'s failure-branch rollback | ✗ red: stays at liked/8 instead of rolling back to unliked/7 |
+| send `like` as a boolean `!!on` | ✗ red: all three backends accept strings only; a boolean 400s in `validateCommentLike` |
+| re-add "booleans are OK too" to `validateCommentLike` | ✗ red: the illegal input `like=true` must be rejected |
+| **"un-like" back to hitting `v1/comment/like` with `like=false` (any one backend)** | ✗ red: `v1/comment/unlike` is gone from the block; the consistency checker's section [B] also reports "path sets differ: Java=`["v1/comment/like"]` / server.js and Rust=`["v1/comment/like","v1/comment/unlike"]`" |
+| **put the `like` key back into the `comment_like` body (Java)** | ✗ red: "must not send `like` upstream" — upstream does not read it, and keeping it only leads the next reader to believe passing false cancels the like |
+| **leave one backend with `v1/comment/like` only** | ✗ red: checker section [B] independently catches that the path sets are no longer identical (same error text as above) |
+| remove `border-radius` from `.grp-head`'s transition | ✗ red: 2/2 mid frames (height 130.1 / 44.2px) already at 18px |
+| remove the `.acc-glass` stage | ✗ red: background measures `rgba(0, 0, 0, 0)`; skipping that assertion, the high-quality blur drop rises from 0.588 to 0.947 |
+
+Row 2 records a fact worth keeping: `.pl-head`'s `padding-bottom` is written in **two places**
+(`components.css` and `responsive.css`), and changing only one leaves the case green because the
+`responsive.css` rule is an override and wins. Both the fix and the mutation must touch both files —
+one more instance of "the same value copied into several places".
+
+Rows 7–9 are three sides of one root cause (the "un-like" hitting the wrong endpoint), so they share
+**one** test case ④: one is behaviour (un-like must hit `unlike`), one is the contract (stop sending a
+parameter upstream ignores), one is structure (checker section [B] independently catches a three-way
+path-set mismatch — a second gate that does not depend on ④).
+
+---
+
 ## 1.5.4 — Twenty-eighth Version
 
 - **"Turn glass off" now really turns all of it off**: the four round buttons in the top bar and the two round buttons on the playback sheet were still running backdrop blur after you turned glass off, quietly burning performance behind your back

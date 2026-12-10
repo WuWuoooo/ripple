@@ -998,6 +998,14 @@
         avatar: cover((c.user && c.user.avatarUrl) || '', 80),
         content: c.content || '',
         liked: c.likedCount || 0,
+        /*
+         * 1.5.5：「我有没有赞过这条」。
+         *
+         * `liked` 是**总赞数**（所有人），而 `liked` 字段本身的布尔语义
+         * 上游用的是 `liked` —— 名字撞了，所以这里明确叫 `likedByMe`。
+         * 未登录时上游不给这个字段，回落 false（按钮显示成未赞，点了会提示登录）。
+         */
+        likedByMe: !!c.liked,
         time: c.time || 0,
         /*
          * 1.5.0：`replyCount` 是「查看回复」按钮的**唯一依据**。
@@ -1064,6 +1072,8 @@
         avatar: cover((c.user && c.user.avatarUrl) || '', 80),
         content: c.content || '',
         liked: c.likedCount || 0,
+        /* 1.5.5：楼层里的每一条同样可以点赞，判据与主评论一致 */
+        likedByMe: !!c.liked,
         time: c.time || 0,
         /* 回复给谁 —— 楼层里的每条都带，界面上要显示「回复 @某人」 */
         replyTo: (c.beRepliedUser && c.beRepliedUser.nickname)
@@ -1119,6 +1129,48 @@
       const code = r && (r.code == null ? 200 : Number(r.code));
       if (code !== 200) {
         const e = new Error((r && r.message) || (code === 301 || code === 250 ? '需要登录后才能回复' : '回复失败'));
+        if (code === 301 || code === 250 || code === 401) e.needLogin = true;
+        throw e;
+      }
+      return r;
+    },
+
+    /**
+     * 1.5.5：给一条评论点赞 / 取消点赞。
+     *
+     * 上游命令是 `comment_like` → `v1/comment/like`（三端对齐，见 server.js
+     * 同名 case 的注释：path 形状与 add/reply **不同**，别去「统一」它）。
+     *
+     * `like` 必须是字符串 "true"/"false"：三端都按字符串判，
+     * 传布尔的话 Rust 的 s() 会走 Number 分支、Java 的 optString 会得到 "true"
+     * —— 看起来碰巧都能work，但 server.js 的 validateCommentLike 明确只收
+     * 两个字符串，传布尔会 400。所以这里统一 String(!!on)。
+     *
+     * 未登录时上游回 301/250，与 add/reply 一样转成 needLogin，
+     * 让界面提示「先登录」而不是弹一句接口错误。
+     */
+    async likeComment(songId, commentId, on) {
+      const cid = String(commentId == null ? '' : commentId);
+      if (!/^\d+$/.test(cid)) throw new Error('评论 id 不合法');
+      let r;
+      try {
+        r = await this.call('comment_like', {
+          threadId: 'R_SO_4_' + String(songId),
+          commentId: cid,
+          like: on ? 'true' : 'false',
+        }, { noDedupe: true });
+      } catch (e) {
+        if (e && (e.needLogin || /301|250|401/.test(String(e.message)))) {
+          const err = new Error('需要登录后才能点赞');
+          err.needLogin = true;
+          throw err;
+        }
+        throw e;
+      }
+      const code = r && (r.code == null ? 200 : Number(r.code));
+      if (code !== 200) {
+        const e = new Error((r && r.message)
+          || (code === 301 || code === 250 ? '需要登录后才能点赞' : '点赞失败'));
         if (code === 301 || code === 250 || code === 401) e.needLogin = true;
         throw e;
       }

@@ -1035,6 +1035,18 @@
     "图标与示例音频为本项目原创，仅用于演示。":
       "Icons and sample audio are original to this project and used for demonstration only.",
 
+    /* ===== 评论点赞（1.5.5）=====
+     * 「赞」与「取消赞」是按钮的 aria-label（读屏念的那句话），
+     * 界面上只显示心形 + 数字，不显示这两个词 —— 但读屏用户只有它。
+     * 已有 "{n} 赞" 是「总赞数」那行小字，与本组不是同一处。 */
+    "赞": "Like",
+    "取消赞": "Unlike",
+    "需要登录才能点赞": "Sign in to like comments",
+    "需要登录后才能点赞": "Sign in first to like comments",
+    "去「我的」登录网易云": "Sign in to NetEase Cloud under Me",
+    "评论 id 不合法": "Invalid comment id",
+    "点赞失败": "Failed to like",
+
     /* ===== 评论回复（1.5.0）===== */
     "查看 {n} 条回复": "View {n} replies",
     "回复": "Reply",

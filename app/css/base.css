@@ -1823,7 +1823,7 @@ html.no-karaoke .lyric .ln.on{color:var(--text)!important}
    * 这里如果继续留着 transform，就成了一条「永远等不到变化」的过渡声明 ——
    * 读代码的人会以为这行还会动。现在只留 background。
    */
-  transition:background var(--dur) var(--ease);
+  transition:background var(--dur) var(--ease),border-radius var(--dur-l) var(--ease);
 }
 /*
  * 折叠头**不做**按压缩放（1.5.2 第五轮，用户反馈「被折叠的那几个设置不需要按压动画」）。
@@ -1852,11 +1852,34 @@ html.no-karaoke .lyric .ln.on{color:var(--text)!important}
   transition:transform var(--dur) var(--ease)}
 .grp-open>.grp-head .grp-chev{transform:rotate(180deg)}
 /*
- * 展开时折叠头与内容连成一体：头部的下方圆角收平。
- * 不收平的话，头是圆角卡片、下面是另一张圆角卡片，中间露出一道
- * 背景色的缝 —— 看起来像两个不相干的块，而不是"头 + 它管的那些设置"。
+ * ===== 圆角必须过渡，否则「主体还没等下方收完就先把下方收起了」（1.5.5）=====
+ *
+ * 用户报：「Android 端设置中被折叠的设置 收起时主体过早收起下方，例如『网易云』
+ * 这个折叠设置主体 还没等下方其他设置收起 主体就先把下方收起了 看起来不连贯」。
+ *
+ * 根因是下面两条圆角规则（.grp-open>.grp-head / .grp-open>.grp-body .set-card）
+ * **没有 transition**，而 setGrpOpen() 的第一件事就是把 .grp-open 摘掉。
+ * 于是高度还在 256→0 缓慢收的 520ms 里，头部的下圆角与卡片的上圆角
+ * **在第一帧就弹回 18px**：
+ *
+ *   展开态： head 18px 18px 0 0 / card 0 0 18px 18px（拼成一张卡）
+ *   收起第1帧：head 18px      / card 18px          ← 已经变回两张独立卡片
+ *   高度：     256 → 222 → 130 → 44 → 10 → 0（还在动 520ms）
+ *
+ * 本机逐帧实测（requestAnimationFrame 每帧读 computedStyle）确认：
+ * 圆角在第 1 帧就跳到终值，而 bodyH 一直变到第 520ms。
+ * 用户看到的就是「上面那块已经收好了、下面还在慢慢缩」——
+ * 两块内容看起来脱节，不连贯。
+ *
+ * 修法：给这两个圆角加与高度过渡**同一条**曲线、同一个时长。
+ * 它们本来就是「拼成一张卡」的同一个动作，必须一起动。
+ *
+ * 为什么用 var(--dur-l) 而不是更短的 var(--dur)：两者必须严格等长，
+ * 否则收尾时仍会有一小段「圆角已经到位、高度还在缩」。
+ * .grp-body 的高度过渡用的就是 var(--dur-l)。
  */
 .grp-open>.grp-head{border-radius:18px 18px 0 0}
+.grp-body .set-card{transition:border-radius var(--dur-l) var(--ease)}
 /*
  * 折叠体的高度过渡。
  *

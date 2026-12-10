@@ -503,6 +503,7 @@ versions try to `import` a directory.
 | `glass-manifest.test.js` | 6 | Two-way reconciliation of the **six** glass manifests (`SURFACES` ↔ base.css main chain / `@supports` / `will-change` / `lg-off` / `perf-low`); one missing entry turns it red (1.5.4) |
 | `u-group.test.js` | 5 | Behaviour guards for U-2/U-3/U-4/U-5/U-7, all **running the real product functions** (function body extracted, real pointer events driven in jsdom) (1.5.4) |
 | `store-s6-s7.test.js` | 6 | S-6 read-side cap of 200 and S-7's two read paths agreeing (runs the real `store.js` plus a single-source structural check) (1.5.4) |
+| `release-1.5.5.test.js` | 6 | Behaviour/geometry guards for six real-device reports: low-quality ambient layer count, Play-all shadow not clipped, playlist back honoring its origin page, comment like/un-like across all three backends (like and unlike are two separate paths) plus optimistic-update rollback, collapse border-radius staying in sync with height, and the glass preview's own stage (1.5.5; the 1st and last two need Chrome) |
 | **`accordion-collapse-height.test.js`** | **2** | **Real browser checks that accordions collapse to exactly 0 and never freeze mid-way** (1.5.0, needs Chrome) |
 | `lazy-identify-engine.test.js` | 11 | Lazy identify engine: the three scripts stay but become type=text/plain, loader sits after the tags, async=false, 12 s fallback, and startup must not depend on window.Recognize (1.5.1) |
 | **`desktop-ui-700.test.js`** | **3** | **Real browser measures the hero heading vs. cover geometry** (1.4.6, needs Chrome) |
@@ -864,7 +865,7 @@ It now fails explicitly with `kind='no-data'`.
     during the 1.4.0 retro: mechanically moving one 104-line section into its own file dropped
     `RippleApp`'s members from 24 to **0** and left the page half-dead, while all 256 tests of that
     time stayed **green** — removing the guardrails is far more dangerous than removing the code.)
-11. **No coverage measurement**: 610 + 38 tests, **plus 32 Java tests** (`tests/java/`, requires a JDK, run by the Java section of `tests/run.sh`). This is the **live** count during 1.5.4 development; `node scripts/test-count.js --fix` recomputes it. Historical: 593 + 38 at 1.5.3 release, 555 + 38 at 1.5.2, 514 + 38 at 1.5.1, 503 + 38 at 1.5.0, 439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1, but no line-coverage metric; it is held up by the culture
+11. **No coverage measurement**: 616 + 38 tests, **plus 32 Java tests** (`tests/java/`, requires a JDK, run by the Java section of `tests/run.sh`). This is the **live** count during 1.5.5 development; `node scripts/test-count.js --fix` recomputes it. Historical: 610 + 38 at 1.5.4 release, 593 + 38 at 1.5.3 release, 555 + 38 at 1.5.2, 514 + 38 at 1.5.1, 503 + 38 at 1.5.0, 439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1, but no line-coverage metric; it is held up by the culture
     of "every fix ships with a case that would go red".
 12. **Windows desktop loopback is unverified on hardware** (1.4.0): `audio_capture.rs` explicitly returns
     `Unsupported` on Windows and the frontend's `listen()` falls back to the web-layer microphone by kind

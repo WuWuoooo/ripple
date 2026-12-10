@@ -599,7 +599,30 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
 .plrow .go svg{width:14px;height:14px}
 
 /* ---------- 歌单详情头 ---------- */
-.pl-head{position:relative;margin:8px -18px 0;padding:0 18px 18px;overflow:hidden}
+/*
+ * ===== 下内边距必须 ≥ 26px，不能是 18px（1.5.5 真机回归）=====
+ *
+ * 用户报「高画质情况下榜单中播放全部按钮下方阴影被截断」。
+ *
+ * 根因是两个数不匹配，而且都是对的、只是没人对过：
+ *   · `.btn.solid` 的阴影是 `0 10px 24px -12px`，往下延伸 10+24−12 = **22px**；
+ *   · 而 `.pl-head` 有 `overflow:hidden`（下面那条），按钮底边距头部底边
+ *     原先只有 **18px**（本条的 padding-bottom）。
+ * 于是阴影在 y=头部底边 处被 overflow 一刀切掉，差 4px 没能淡出。
+ *
+ * 本机 411×914 真 Chrome，沿 x=68（按钮中心）竖着扫：
+ *   242px 按钮下缘 → 259px 渐渐变亮 → 260px **突然**变成页面底色。
+ * 注入 padding-bottom:26px 后同一段变成 260→266px 平滑淡出。
+ *
+ * 为什么不能改成 overflow:visible 了事：`.pl-head::after` 那条
+ * 从透明到 --bg 的遮罩渐变要靠 overflow 裁在头部范围内，
+ * 放开它会让遮罩盖到曲目列表上。所以只能给足内边距。
+ *
+ * 26 = 22（阴影需求）+ 4（留一点余量，避免圆角处提前露出硬边）。
+ * 低画质下没有这个问题（html.perf-low .btn.solid 直接把 box-shadow 去掉了），
+ * 所以这条只在高画质看得出来 —— 但内边距两档共用，不需要分档。
+ */
+.pl-head{position:relative;margin:8px -18px 0;padding:0 18px 26px;overflow:hidden}
 .pl-head .back{position:relative;z-index:3;width:34px;height:34px;border-radius:50%;display:grid;
   place-items:center;color:var(--text);background:var(--panel);border:1px solid var(--line);margin:6px 0 14px}
 .pl-head .back svg{transform:rotate(90deg);width:15px;height:15px}
@@ -851,6 +874,24 @@ body.compact .qitem{padding-top:3px;padding-bottom:3px}
 .cmt-acts button:active{color:var(--accent)}
 .cmt-floor-btn{color:var(--accent);opacity:.9}
 .cmt-floor-btn:disabled{opacity:.5}
+/*
+ * 评论点赞（1.5.5）。
+ *
+ * 图标 + 数字是一行，所以单独给它 display:inline-flex 与 4px 间距
+ * —— .cmt-acts 的其它成员都是纯文字按钮，直接套用会让心形和数字被
+ * 行内空白撑开一小段，看起来像两个元素。
+ *
+ * 「已赞」只用颜色表达（accent），不改字号/字重：
+ * 这一行本身只有 10px，任何尺寸变化都会让整行高度跳一下，
+ * 而点赞是一个会被频繁点的小动作，跳动比不醒目更难受。
+ * 心形从描边（i-heart-o）换成实心（i-heart）已经是足够强的视觉差异。
+ */
+.cmt-like-btn{display:inline-flex;align-items:center;gap:4px}
+.cmt-like-btn svg{width:12px;height:12px;flex:none}
+.cmt-like-btn.on{color:var(--accent)}
+.cmt-like-btn.on svg{color:var(--accent)}
+/* 请求在飞：只降不透明度，不换图标也不禁用（禁用会让 :active 反馈消失） */
+.cmt-like-btn[data-busy]{opacity:.55}
 
 /* 楼层容器：左侧一条细竖线表明「这些是属于上面那条的回复」 */
 .cmt-floor{margin-top:6px;padding-left:10px;border-left:2px solid var(--line2)}
@@ -1194,7 +1235,10 @@ html.perf-low #updateProgressBar.is-indet{animation:none;margin-left:31%}
  * 生效。所以按钮后面必须真有东西可糊 —— 于是垫一层彩色光晕；
  * 按钮自己不能有实心背景，否则磨砂被盖住，拖滑块就看着像空实现。
  *
- * .acc-glass 只负责定位与高度，自己不铺任何底色（否则又变成「卡片里套卡片」）。
+ * .acc-glass 负责定位与高度；1.5.5 起它**还铺一层半透明台面** ——
+ * 那是为了让高/低画质看到同一张卡片（推导见 .acc-glass 规则里的长注释）。
+ * 注意它与「卡片里套卡片」不是一回事：台面在光晕与斜排字**之下**，
+ * 透明度 88%，视觉上读起来是「这块预览的底」，不是又一张卡片。
  */
 /*
  * ===== 这个 min-height 必须写成 .acc-slot>.acc-glass（1.5.2 实测）=====
@@ -1228,7 +1272,71 @@ html.perf-low #updateProgressBar.is-indet{animation:none;margin-left:31%}
    */
   overflow:hidden;
   /* 拖动手势不能被浏览器的滚动/缩放抢走 */
-  touch-action:pan-y}
+  touch-action:pan-y;
+  /*
+   * ===== 预览自己铺一层「与画质档无关的台面」（1.5.5）=====
+   *
+   * 用户报：「高画质与低画质情况下 玻璃强度展开的手风琴内部的可拖动玻璃
+   * 在『拖动滑块调通透度 · 卡片可以随手拖，超出范围会自动弹回』文字处
+   * 展现的效果不同」。
+   *
+   * 根因和这一项预览最初的设计约束冲突了。
+   *
+   * 1.5.0 定过一条规则（见下面 .acc-demo 那段注释）：「预览容器不再自己铺背景」，
+   * 理由是它挂在 .set-card 里，而那张卡片本身就是 .glass，再铺一层
+   * 会变成「卡片里套卡片」，像浮起来的第三层。那条规则对**容器装饰**是对的。
+   *
+   * 但 1.5.2 给玻璃预览加了「可拖动卡片 + 背景斜 45° 字」，这一项的功能
+   * 就变成了「看清透过玻璃还剩多少笔划」—— 它需要一块**稳定的、可比较的底**。
+   * 而 .acc-glass-card 有 backdrop-filter，它采样的是祖先层级合成后的结果：
+   * 祖先 .set-card 在高画质下带 `blur + saturate + brightness + url(#lg-lens)`
+   * 一整套折射滤镜，低画质下是 `none`。
+   *
+   * 于是同一张卡片、同一段 CSS，两档采样到的底完全不同。本机 411×914 实测：
+   *
+   *   卡片区域内，高画质与低画质逐像素平均差 **41.03**，28.4% 的像素差 >20；
+   *   把同样的文字压到卡片下方，文字边缘能量比（糊得越狠比值越大）：
+   *     高画质 1.496（文字反而更锐 —— 玻璃**没**起到糊字作用）
+   *     低画质 1.197（正常糊掉）
+   * 也就是说：**「玻璃把字糊掉」这个效果，高画质下是不成立的，低画质下才成立。**
+   *
+   * ===== 为什么不能靠 isolation 或关掉祖先滤镜 =====
+   *
+   * 两个方向都实测过，都不行：
+   *   · 只给 .acc-glass 加 isolation:isolate → 差 16.64，仍 19.9% 像素 >20；
+   *   · 只把祖先 .set-card 的 backdrop-filter 关掉 → 差 16.86；
+   *   · 两者都做仍然有 16.6 的差（祖先的折射滤镜改变了它的合成输出，
+   *     子级无论采到哪一层都不再是「原图」）。
+   *
+   * ===== 所以真正的解法：给预览一块自己的底 =====
+   *
+   * 台面用 `--bg` 88% 铺在 .acc-glass 上（也就是光晕、斜排字、卡片**之下**、
+   * .set-card 之上）。它盖住的是「祖先那层滤镜造成的差异」，而不是光晕 ——
+   * 光晕和斜排字都在它上面，照样透得出来。
+   *
+   * 实测（同上环境，只加 background 这一行）：
+   *   两档平均差 **3.11**、最大 8、0% 像素 >20；
+   *   文字边缘能量比 → 高 1.228 / 低 1.207（差 0.021，两档一致）。
+   *
+   * 为什么不是 95%/100%：那会让两档差降到 1.37 / 0.01，但代价是光晕
+   * 被压得几乎看不见 —— 这一项预览的「玻璃悬在彩色光晕上」就不成立了。
+   * 88% 是「刚好抵消祖先滤镜差异」与「光晕仍然通透」的平衡点。
+   *
+   * ===== 为什么**不加** isolation:isolate（加过，实测后拿掉的）=====
+   *
+   * 直觉上应该加：isolation 让 .acc-glass 自成 backdrop root，
+   * 卡片就只采样这一层，而不穿到 .set-card 的滤镜输出。
+   * 实测是反的 —— 加上它两档差从 3.11 涨到 **29.27**，
+   * 糊字比值从 1.228/1.207（差 0.021）变成 1.334/1.207（差 0.127）。
+   *
+   * 原因是台面是 .acc-glass **自己画**的，而 isolation 把 backdrop root
+   * 也放在 .acc-glass 上：按规范，「root 自己画的背景」不计入它后代的
+   * backdrop，于是卡片看到的还是一路穿下去的东西，台面白铺。
+   * 不加 isolation 时，台面就是**普通的一层**，实实在在挡在卡片与祖先之间。
+   *
+   * 结论：这里只留 background，别再加 isolation。
+   */
+  background:color-mix(in srgb,var(--bg) 88%,transparent)}
 /*
  * 背景斜排文字（1.5.2）。
  *

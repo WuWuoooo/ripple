@@ -553,6 +553,14 @@ function check() {
          所以两种检查都要做：① 正文里写的条数 = 数据行数；② 表格数据行 = JSON 行数。 */
   for (const t of [
     { ver: '1.5.2', zhHeader: '| 变异 | 期望 |', enHeader: '| Mutation | Must go red |', rel: [ZH_CHANGELOG, EN_CHANGELOG] },
+    /*
+     * 1.5.5 起每条发版都补一张变异表（1.5.2 那句「本版 N 条新护栏」
+     * 当时只校验了一个版本，于是 1.5.3 / 1.5.4 都漏了这道对账）。
+     * 表头用「变异 | 结果」/「mutation | result」—— 与 1.5.2 那张
+     * 「变异 | 期望」不同，因为新表的每一格写的是**实测红成什么样**，
+     * 而不只是「应当红」。
+     */
+    { ver: '1.5.5', zhHeader: '| 变异 | 结果 |', enHeader: '| mutation | result |', rel: [ZH_CHANGELOG, EN_CHANGELOG] },
   ]) {
     const data = readMutations(t.ver);
     if (!data) {
@@ -586,7 +594,11 @@ function check() {
         problems.push(rel + '：' + t.ver + ' 变异表有 ' + n + ' 个数据行，'
           + mutationFile(t.ver) + ' 是 ' + stats.rows + ' 行（T-3 就是这个形态）');
       }
-      /* 正文里的「N 条新护栏」必须等于独立用例数 */
+      /*
+       * 正文里的「N 条新护栏」必须等于独立用例数。
+       * 1.5.5 的句子是「本版 8 条新护栏，全部做过变异验证…」，
+       * 与 1.5.2 的「本版 47 条新护栏」形状相同，同一条正则能覆盖。
+       */
       const claim = sec.match(/本版\s*(\d+)\s*条新护栏|All\s+(\d+)\s+new guards/);
       if (claim) {
         const said = Number(claim[1] || claim[2]);

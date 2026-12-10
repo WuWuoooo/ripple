@@ -1013,6 +1013,75 @@ impl Client {
                 )
             }
 
+            /*
+             * 1.5.5：给一条评论点赞 / 取消点赞。
+             *
+             * 上游 path 是 `v1/comment/like`（本机实测撞出来的）——
+             * 注意它与上面 comment_reply 的 `v1/resource/comments/reply`
+             * 形状**不一样**。三端必须写成一样，
+             * 见 scripts/check-manifest-consistency.js 的 [B] 段。
+             *
+             * like 只认 "true" / "false" 两个字符串。不用 Value::as_bool()
+             * 直接取：前端发的是字符串（与 comment_floor 的 limit 同一套序列化），
+             * as_bool() 对 JSON 字符串恒为 None → 每次都当 false →
+             * 点「点赞」变成取消点赞，且三端行为各不相同。
+             * 与 server.js / NeteaseClient 保持同一套判据。
+             */
+            "comment_like" => {
+                let tid = s("threadId");
+                let ok_tid = tid.starts_with("R_SO_4_")
+                    && tid.len() > 7
+                    && tid[7..].bytes().all(|b| b.is_ascii_digit());
+                if !ok_tid {
+                    return Err(i18n::t("comment_like: threadId 不合法",
+                            "comment_like: invalid threadId").into());
+                }
+                let cid = s("commentId");
+                if cid.is_empty() || !cid.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(i18n::t("comment_like: commentId 必须是数字",
+                            "comment_like: commentId must be numeric").into());
+                }
+                let raw = {
+                    let v = s("like");
+                    let v = if v.is_empty() { "true".to_string() } else { v };
+                    v.trim().to_ascii_lowercase()
+                };
+                if raw != "true" && raw != "false" {
+                    return Err(i18n::t("comment_like: like 只能是 true / false",
+                            "comment_like: like must be true or false").into());
+                }
+                /*
+                 * 点赞与取消是**两个不同的上游接口**：
+                 *   v1/comment/like   ← 赞
+                 *   v1/comment/unlike ← 取消赞
+                 *
+                 * 第一版只打 like 并带 like=true/false，以为参数能区分动作，
+                 * 但上游**根本不读**那个参数（实测：传 like:'__garbage__'
+                 * 与完全不传，响应一模一样，都是 301 未登录）。于是点「取消」
+                 * 界面变了、服务端没变 —— 用户报的「取消取消不了」就是这个。
+                 * 详见 server.js 同名声明的完整证据与官方参考实现对照。
+                 *
+                 * 两条 self.post 都要写成**字面量**：一致性检查器 [B] 段只认
+                 * `.post("字面量")` / `format!("字面量")`，拼成一个变量会让它
+                 * 提取不到，等于这条命令的路径比对静默失效。
+                 */
+                if raw == "true" {
+                    self.post(
+                        "v1/comment/like",
+                        serde_json::json!({
+                            "threadId": tid, "commentId": cid,
+                        }),
+                    )
+                } else {
+                    self.post(
+                        "v1/comment/unlike",
+                        serde_json::json!({
+                            "threadId": tid, "commentId": cid,
+                        }),
+                    )
+                }
+            }
+
             "personal_fm" => self.post("v1/radio/get", Value::Object(Default::default())),
 
             /*

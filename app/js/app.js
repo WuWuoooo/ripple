@@ -6024,6 +6024,7 @@
           <p>${esc(c.content)}</p>
           <small>${esc(TT('{n} 赞', { n: fmtN(c.liked) }))}</small>
           <div class="cmt-acts">
+            ${cmtLikeBtnHTML(c)}
             ${rc > 0
               ? `<button type="button" class="cmt-floor-btn" data-floor="${esc(String(c.id))}" data-rc="${rc}">
                    ${esc(TT('查看 {n} 条回复', { n: fmtN(rc) }))}
@@ -6214,6 +6215,7 @@
           <p>${c.replyTo ? `<span class="cmt-at">${esc(TT('回复 @{u}', { u: c.replyTo }))}</span>` : ''}${esc(c.content)}</p>
           <small>${esc(TT('{n} 赞', { n: fmtN(c.liked) }))}</small>
           <div class="cmt-acts">
+            ${cmtLikeBtnHTML(c)}
             <button type="button" class="cmt-reply-btn" data-reply="${esc(String(c.id))}"
                     data-user="${esc(c.user)}">${esc(TT('回复'))}</button>
           </div>
@@ -6351,6 +6353,117 @@
     }
   }
 
+  /**
+   * 一条评论的「点赞」按钮（1.5.5）。
+   *
+   * ===== 为什么状态挂在 DOM 上而不是查数据 =====
+   *
+   * 评论列表会被**整体重画**（首屏 / 加载更多 / 切歌 / 展开楼层），
+   * 每次重画都从数据重新生成按钮，所以「当前是不是已赞」只能来自
+   * 渲染那一刻的数据。点完赞之后不重画整列表（那样会跳滚动位置、
+   * 也会把刚展开的楼层收起来），而是就地改这一个按钮的
+   * `data-liked` 与文案 —— 于是 DOM 成了这一格状态的唯一来源。
+   *
+   * 这也正好对上事件委托：委托处理器只读 `data-liked`，不查任何缓存，
+   * 不存在「数据说赞过、按钮显示没赞」的双份状态。
+   *
+   * ===== 数字的显示 =====
+   *
+   * `data-count` 存的是当前总赞数，乐观更新时 ±1 再格式化。
+   * 用 `data-count` 而不是重算 `liked`：`liked` 在渲染时的闭包里已经用完了，
+   * 点完赞再拿它做基数就永远是旧值。
+   */
+  function cmtLikeBtnHTML(c) {
+    const on = !!c.likedByMe;
+    const n = Number(c.liked) || 0;
+    return `<button type="button" class="cmt-like-btn${on ? ' on' : ''}"
+        data-cmtlike="${esc(String(c.id))}" data-liked="${on ? '1' : '0'}"
+        data-count="${n}" aria-pressed="${on ? 'true' : 'false'}"
+        aria-label="${esc(TT(on ? '取消赞' : '赞', {}))}"
+      ><svg width="12" height="12" aria-hidden="true"><use href="#${on ? 'i-heart' : 'i-heart-o'}"/></svg><span>${fmtCount(n)}</span></button>`;
+  }
+
+  /**
+   * 评论赞数格式化。
+   *
+   * 与 openComments / cmtFooterHtml 里那两份内联的 fmtN 同口径
+   * （中文「万」/ 英文「K」），但**故意不抽公共函数**去改那两处：
+   * 它们各自处理的是「总数 / 剩余数」，改动面比收益大。
+   * 这里只服务点赞按钮，独立一份即可，规则必须一致。
+   */
+  function fmtCount(n) {
+    const v = Number(n) || 0;
+    const isEn = !!(window.I18n && window.I18n.lang === 'en');
+    if (v < 10000) return String(v);
+    return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
+  }
+
+  /**
+   * 点赞 / 取消点赞（1.5.5）。
+   *
+   * ===== 为什么先改界面再发请求 =====
+   *
+   * 点赞是一个「高频、低风险、失败可回滚」的动作。等网络往返再变心形，
+   * 用户会觉得点了没反应（国内网络下经常要 300ms+）。所以走乐观更新：
+   * 立刻切换按钮状态与数字，请求失败再**原样回滚**。
+   *
+   * 回滚必须恢复到点击前的值，而不是简单取反 —— 请求在飞的过程中
+   * 用户可能又点了一次（`busy` 期间直接忽略，见下），
+   * 取反的话会算错方向。
+   *
+   * ===== busy 用 DOM 标记而不是变量 =====
+   *
+   * 同一条评论可能同时出现在「精彩评论」与「最新评论」两块里：
+   * 它们各自有一份按钮 DOM，但对应同一条评论。用一个全局 Set 记 id
+   * 只能防住其中一份；按按钮自身记 busy，能精确到「你点的这一个」，
+   * 而重复点击本来就该按按钮算。另一份按钮在下次整体重画时对齐。
+   */
+  async function toggleCmtLike(btn, cid, wasLiked) {
+    if (!btn || btn._cmtBusy) return;
+    const t = Player.track;
+    if (!t || t.source !== 'online') return;
+    if (!Netease.loggedIn) {
+      toast('需要登录才能点赞', '去「我的」登录网易云', 'warn');
+      return;
+    }
+    btn._cmtBusy = true;
+    btn.setAttribute('data-busy', '1');
+
+    const prevCount = Number(btn.dataset.count) || 0;
+    const nextLiked = !wasLiked;
+    const nextCount = Math.max(0, prevCount + (nextLiked ? 1 : -1));
+
+    const paint = (on, n) => {
+      btn.dataset.liked = on ? '1' : '0';
+      btn.dataset.count = String(n);
+      btn.classList.toggle('on', on);
+      btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+      btn.setAttribute('aria-label', TT(on ? '取消赞' : '赞', {}));
+      const use = btn.querySelector('use');
+      if (use) use.setAttribute('href', on ? '#i-heart' : '#i-heart-o');
+      const span = btn.querySelector('span');
+      if (span) span.textContent = fmtCount(n);
+    };
+
+    paint(nextLiked, nextCount);
+
+    try {
+      await Netease.likeComment(t.neId, cid, nextLiked);
+      btn._cmtBusy = false;
+      btn.removeAttribute('data-busy');
+      return true;
+    } catch (e) {
+      /* 原样回滚到点击前的值与状态（不是取反） */
+      paint(wasLiked, prevCount);
+      btn._cmtBusy = false;
+      btn.removeAttribute('data-busy');
+      Log.err('CMMT', e, 'like ' + cid);
+      toast(e && e.needLogin ? '需要登录才能点赞' : '点赞失败',
+        (e && e.message) || '稍后再试', 'warn');
+      return false;
+    }
+  }
+
   /** 评论区的楼层/回复事件委托（列表会被整体重画，只能委托） */
   function bindCmtFloor() {
     const body = $('#cmtBody');
@@ -6373,6 +6486,18 @@
       if (bReply) {
         e.preventDefault();
         setCmtReplyTarget(bReply.dataset.reply, bReply.dataset.user);
+        return;
+      }
+      /*
+       * 1.5.5：评论点赞。
+       *
+       * 必须放在最后判断（前面几个 data-* 各自 return），
+       * 否则一条同时带 data-cmtlike 与 data-reply 的按钮会被抢。
+       */
+      const bLike = e.target.closest('[data-cmtlike]');
+      if (bLike) {
+        e.preventDefault();
+        toggleCmtLike(bLike, bLike.dataset.cmtlike, bLike.dataset.liked === '1');
         return;
       }
     });
@@ -7056,9 +7181,52 @@
   }
 
   /* ================= 每日推荐（当成一个歌单展示） ================= */
+  /**
+   * ===== 1.5.5：歌单页的「返回」必须回它被打开时所在的那一页 =====
+   *
+   * 用户报：「发现页进入榜单 点击左上角返回后返回的是曲库页而不是原本的页面
+   * 需要遵循从哪来 回哪去 并且也查看其他地方有无此情况」。
+   *
+   * 根因就是下面 #plBack 的绑定：`go('library')` 是**写死的**。
+   * 而歌单页有两条入口，都不在曲库：
+   *   · 发现页 → 排行榜横滑卡 → openPlaylist()
+   *   · 发现页 → 每日推荐「更多」→ openDaily()
+   * 于是从发现页进去、点返回却掉到曲库，等于凭空多走一趟。
+   *
+   * ===== 为什么不加一条真正的历史栈 =====
+   *
+   * 全 App 只有 5 个可导航页（发现/曲库/搜索/我的/歌单），而且
+   * 歌单页是唯一的「二级页」—— 其余四页都是底部胶囊里的平级 tab。
+   * 为此引一个 `_navStack` 要动 go() 这个所有入口共用的函数，
+   * 还得处理「tab 之间来回切要不要入栈」「返回到底层页时栈要不要清」
+   * 这些语义，收益却只是省一个字段。
+   *
+   * 所以只记一件事：**打开歌单页之前在哪一页**。
+   * 它的生命周期和 #plBack 的语义完全一致（离开歌单页就作废），
+   * 不存在需要维护的中间状态。
+   *
+   * 兜底必须是 'home' 而不是 'library'：所有入口都在发现页，
+   * 记不到来源时（比如直接调 openPlaylist 的调试路径）回到发现页
+   * 比回到曲库更符合用户来时的位置。
+   */
+  let _plFrom = 'home';
+
+  /** 记下「现在在哪一页」，供歌单页返回用。在 go('playlist') **之前**调用。 */
+  function markPlFrom() {
+    const cur = App.page;
+    /*
+     * 只接受四个平级页。歌单页自己不该成为来源 —— 从一张歌单里
+     * 点另一张歌单（目前没有这条路，但结构上允许）时，返回应该回到
+     * 最初的那个 tab，而不是「上一张歌单」（那不叫返回，叫后退一步）。
+     */
+    _plFrom = (cur && cur !== 'playlist' && TITLES[cur]) ? cur : 'home';
+    return _plFrom;
+  }
+
   function openDaily() {
     const songs = App._dailyCache || [];
     if (!songs.length) return toast('还没有推荐', '稍后再来，或先登录', 'info');
+    markPlFrom();
     App._plCurrent = {
       title: Netease.loggedIn ? '每日推荐' : '今日推荐',
       sub: TT('{n} 首 · 按你的口味生成', { n: songs.length }),
@@ -7100,6 +7268,7 @@
      * 标题却是新歌单 —— 张冠李戴。请求前先置空，成功后再赋值。
      */
     App._plCurrent = null;
+    markPlFrom();
     go('playlist');
     $('#plTitle').textContent = (meta && meta.title) || '歌单';
     $('#plSub').textContent = (meta && meta.sub) || '读取中…';
@@ -8452,7 +8621,15 @@
     });
 
     // 歌单详情返回
-    $('#plBack').addEventListener('click', () => go('library'));
+    /*
+     * 返回：回到**打开这张歌单时**所在的那一页（1.5.5）。
+     *
+     * 这里以前写死 `go('library')`，而歌单页的两条入口
+     * （发现页的榜单卡 / 每日推荐更多）都不在曲库 ——
+     * 用户从发现页点进去，返回却掉到曲库，是明确的「从哪来不回哪去」。
+     * 来源由 markPlFrom() 在 go('playlist') 之前记下。
+     */
+    $('#plBack').addEventListener('click', () => go(_plFrom));
     $('#plPlay').addEventListener('click', () => {
       if (!App._plCurrent || !App._plCurrent.tracks.length) return toast('空歌单', '', 'info');
       S().playMode = 'list'; Store.save(); syncModeButtons();

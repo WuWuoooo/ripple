@@ -1,4 +1,4 @@
-const CACHE = 'ripple-154';
+const CACHE = 'ripple-155';
 const SHELL = [
   './', './index.html', './manifest.webmanifest',
   './css/base.css', './css/layouts.css', './css/components.css', './css/responsive.css',

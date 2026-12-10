@@ -839,6 +839,70 @@ final class NeteaseClient {
                 o.put("content", text);
                 return post("v1/resource/comments/reply", o.toString());
             }
+            /*
+             * 1.5.5：给一条评论点赞 / 取消点赞。
+             *
+             * 上游 path 是 `v1/comment/like`，本机实测撞出来的 ——
+             * 注意它与上面的 comment_reply（`v1/resource/comments/reply`）
+             * 形状**不一样**，同一族接口里 add/reply 走 resource/，like 走
+             * v1/comment/。三端必须写成一样（见 check-manifest-consistency.js）。
+             *
+             * like 只认 "true" / "false" 两个字符串，不接受数字或任意值：
+             * 直接 optBoolean 会把 "false" 之外的一切都当 true，
+             * 用户点「取消点赞」就变成重复点赞，而且界面上看起来成功了。
+             * 与 server.js 的 validateCommentLike 保持同一套判据。
+             */
+            case "comment_like": {
+                String tid = p.optString("threadId").trim();
+                String cid = p.optString("commentId").trim();
+                String rawLike = p.optString("like", "true").trim().toLowerCase();
+                if (!tid.matches("^R_SO_4_\\d+$")) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("评论楼层参数不合法", "Invalid comment thread"));
+                    return bad.toString();
+                }
+                if (!cid.matches("^\\d+$")) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("评论 id 必须是数字", "Comment id must be numeric"));
+                    return bad.toString();
+                }
+                if (!"true".equals(rawLike) && !"false".equals(rawLike)) {
+                    JSONObject bad = new JSONObject();
+                    bad.put("code", -1);
+                    bad.put("msg", L10n.t("点赞参数只能是 true 或 false", "Like must be true or false"));
+                    return bad.toString();
+                }
+                /*
+                 * 点赞与取消是**两个不同的上游接口**：
+                 *   v1/comment/like   ← 赞
+                 *   v1/comment/unlike ← 取消赞
+                 *
+                 * 第一版只打 like 并带 like=true/false，以为参数能区分动作，
+                 * 但上游**根本不读**那个参数（实测：传 like:'__garbage__'
+                 * 与完全不传，响应一模一样，都是 301 未登录）。于是点「取消」
+                 * 界面变了、服务端没变 —— 用户报的「取消取消不了」就是这个。
+                 * 详见 server.js 同名声明的完整证据与官方参考实现对照。
+                 *
+                 * 这个 case 块里出现两条 post()，一致性检查器 [B] 段会把它们
+                 * 当作「本命令的 path 集合」与另两端逐条比对，漏一条立刻红。
+                 */
+                /*
+                 * 两条 post() 必须**各自写成字面量**，不能合成一个三元表达式
+                 * `post(cond ? "a" : "b", ...)`：
+                 * 一致性检查器 [B] 段的提取器只认 `post("字面量"`，
+                 * 三元写法会让它一条都提取不到，于是 [B] 报「提取不出上游路径」
+                 * ——或者更糟，看起来绿了其实没在比。宁可多两行。
+                 */
+                JSONObject o = new JSONObject();
+                o.put("threadId", tid);
+                o.put("commentId", cid);
+                if ("true".equals(rawLike)) {
+                    return post("v1/comment/like", o.toString());
+                }
+                return post("v1/comment/unlike", o.toString());
+            }
             // 私人 FM（未登录可用的无限电台兜底）
             case "personal_fm": return post("v1/radio/get", "{}");
             /*

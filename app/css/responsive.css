@@ -195,7 +195,13 @@
 .carousel{margin:0 calc(var(--pad-x) * -1);padding:0 var(--pad-x) 4px}
 .pl-head{
   margin:8px calc(var(--pad-x) * -1) 0;
-  padding:0 var(--pad-x) 18px;
+  /*
+   * 下内边距必须与 components.css 里那条保持一致（1.5.5）：
+   * 播放全部按钮的阴影往下要 22px，而 .pl-head 是 overflow:hidden，
+   * 内边距给不够就会把阴影切掉。这条覆盖式规则如果只写 18px，
+   * 宽屏下同一个 bug 会回来 —— 两个文件必须同一个数。
+   */
+  padding:0 var(--pad-x) 26px;
 }
 /* 播放页底部三个按钮的满宽出血同理 */
 .np-actions{
@@ -735,15 +741,39 @@
  * 每次切歌取色 / 换主题，低配机都要把这块 46px 模糊整层重算一遍。
  * 低配机最该省掉的恰好就是这个。
  *
- * 改用「更大的扩散半径 + 更低不透明度」来表达同样的雾感：
- * radial-gradient 的过渡本身不花 GPU 采样，纯填充。
+ * ===== 为什么这段**不能**再给 .ambient 铺 background（1.5.5 真机回归）=====
+ *
+ * 上面那句「改用更大的扩散半径来表达同样的雾感」是第一版写的，
+ * 它给了父层 .ambient 两块 58%/52% 的 radial-gradient。问题是：
+ * 那三个子元素 .ambient i **并没有被关掉**，只关了 animation。
+ * 于是两档的层数根本不同：
+ *
+ *   高画质：3 个子 blob（带 76px 模糊的 radial-gradient）
+ *   低画质：2 个父层大渐变 **＋** 同样那 3 个子 blob = 5 层叠加
+ *
+ * 用户报的正是「低画质模式下榜单的颜色会呈现出割裂状态」。
+ * 本机 411×914 真 Chrome 逐行取横向中位数颜色（避开文字）实测：
+ *
+ *   y   高画质            低画质
+ *   240 [241,238,234]     [241,238,234]
+ *   300 [241,238,234]     [237,237,235]
+ *   360 [241,238,234]     [234,236,235]
+ *   420 [241,238,234]     [230,236,236]
+ *
+ * 高画质从 y≈240 往下是**彻底纯色** #F1EEEA，低画质却在缓慢往青绿漂移，
+ * 到 y=420 已偏 15 个色阶。而那两块渐变的边缘（78%/74% 处的 transparent 过渡）
+ * 正好横切歌单头与曲目区，交界处就是肉眼看到的「割裂」。
+ *
+ * 归因实验（只注入 <style>，不动源码）：把父层 background 去掉后，
+ * 低画质与高画质的逐点色差从 1006 掉到 93（最大单点 36 → 15），
+ * 视觉上完全一致；只去掉子 blob 则毫无改善（1020）。
+ *
+ * 所以修法是**不要再叠一层**：低配档只关动画、不加父层背景。
+ * 「雾感」由那三个子元素照旧提供，它们本来就是纯填充 + transform，
+ * 不挂滤镜，低配机完全扛得住 —— 真正贵的是 base.css 里那层 46px
+ * 父级模糊与整屏颗粒噪点，那两项在下面照样关掉。
  */
-html.perf-low .ambient{
-  filter:none;opacity:.3;
-  background:
-    radial-gradient(58% 58% at 22% 18%,var(--accent),transparent 72%),
-    radial-gradient(52% 52% at 78% 74%,var(--accent2),transparent 74%);
-}
+html.perf-low .ambient{filter:none}
 html.perf-low .ambient i{animation:none!important}
 html.perf-low .grain{display:none}
 html.perf-low .page.on{animation:none}
