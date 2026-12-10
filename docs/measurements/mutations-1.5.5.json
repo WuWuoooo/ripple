@@ -88,6 +88,13 @@
       "en": "Leave one backend with only `v1/comment/like` and no `v1/comment/unlike` (verifies section [B] catches the path-set mismatch)",
       "enExpect": "Consistency checker section [B] must go red: the extracted path set for that command differs across backends (one side {like, unlike}, the other {like})",
       "source": "lead"
+    },
+    {
+      "zh": "把 ⑥ 的能力探针里的 `backdrop-filter:blur(6px)` 去掉（模拟「浏览器不合成」的环境）",
+      "zhExpect": "探针必须把它判成「不合成」：ratio 由 0.013 涨到 0.975，日志出现「本次浏览器不合成 backdrop-filter」的 warning，⑥ 只保留两档一致性判据。这条变异证明探针自己是可信的 —— 没有它，CI 那条永久红永远分不清是产品坏了还是浏览器不支持",
+      "en": "Remove `backdrop-filter:blur(6px)` from case ⑥'s capability probe (simulating a browser that does not composite)",
+      "enExpect": "The probe must classify it as \"does not composite\": ratio rises from 0.013 to 0.975, the log carries the \"this browser does not composite backdrop-filter\" warning, and ⑥ keeps only the cross-quality consistency assertion. This mutation proves the probe is trustworthy — without it, a permanent red on CI can never be told apart from a product regression",
+      "source": "lead"
     }
   ]
 }

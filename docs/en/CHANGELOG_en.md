@@ -188,12 +188,44 @@ with it the diff rose from 3.11 to **29.27**. The stage is painted by `.acc-glas
 of its descendants' backdrop, so the stage stops doing anything. Without it, the stage is an ordinary
 element genuinely sitting in between. That is documented in the CSS so nobody "restores" it.
 
+#### The first dispatch was stopped by CI: a browser capability gap, not a regression
+
+The first 1.5.5 release dispatch failed on case ⑥ with
+"in high quality the glass does **not** blur the text beneath it: drop=0.923".
+
+Same code, same assertion: Chrome 159 locally measured 0.588, CI measured 0.923 — and **0.923 is
+very close to the 0.947 this machine produces when the stage is removed**. Following that thread:
+
+**The apt/snap chromium 158 that CI installs does not composite `backdrop-filter` at all under
+`--headless=new`.** On that host the glass element is a transparent box and "blurring the text"
+does not physically happen.
+
+The diagnosis is not a version-number guess; it is confirmed with a capability probe — paint a
+black/white stripe pattern, cover half of it with `backdrop-filter:blur(6px)`, and compare the
+horizontal edge energy of the covered and uncovered halves:
+
+| environment | ratio |
+|---|---|
+| local Chrome 159 | **0.013** (genuinely blurred) |
+| CI snap chromium 158 headless | **0.975** (no effect at all) |
+
+So ⑥ now asks the probe first: will this browser really composite `backdrop-filter`?
+- **Yes** → run the full blur assertions (the path taken locally);
+- **No** → keep only the **cross-quality consistency** group (which is the problem the user
+  actually reported, and does not depend on that browser capability) and emit a `::warning::`
+  explaining why.
+
+One thing matters: **the consistency assertion (a) passes on CI** (colour diff < 12). So "high and
+low quality now look the same" *is* verified there; the failing assertion was "both modes must really
+blur the text" — which tests the browser, not our code. The probe itself was also verified to go red:
+remove the `blur` and the ratio goes straight from 0.013 back to 0.975.
+
 ### Tests
 
 JS tests **610 → 616**, adding `tests/release-1.5.5.test.js` (6 cases).
 Rust unit tests stay at 38, Java at 32.
 
-All 11 new guards in this release were mutation-verified (revert the fix, the case must go red —
+All 12 new guards in this release were mutation-verified (revert the fix, the case must go red —
 one table, zero false greens):
 
 | mutation | result |
@@ -208,7 +240,8 @@ one table, zero false greens):
 | **put the `like` key back into the `comment_like` body (Java)** | ✗ red: "must not send `like` upstream" — upstream does not read it, and keeping it only leads the next reader to believe passing false cancels the like |
 | **leave one backend with `v1/comment/like` only** | ✗ red: checker section [B] independently catches that the path sets are no longer identical (same error text as above) |
 | remove `border-radius` from `.grp-head`'s transition | ✗ red: 2/2 mid frames (height 130.1 / 44.2px) already at 18px |
-| remove the `.acc-glass` stage | ✗ red: background measures `rgba(0, 0, 0, 0)`; skipping that assertion, the high-quality blur drop rises from 0.588 to 0.947 |
+| remove the `.acc-glass` stage | ✗ red: background measures `rgba(0, 0, 0, 0)` (this assertion precedes the capability probe, so it goes red regardless of browser support) |
+| remove `backdrop-filter:blur(6px)` from ⑥'s capability probe (simulating a non-compositing browser) | ✗ green → warning: probe ratio rises from 0.013 to 0.975, the log carries "this browser does not composite backdrop-filter", and ⑥ keeps only the consistency assertion. This mutation proves **the probe itself is trustworthy** — without it a permanent CI red can never be told apart from a product regression |
 
 Row 2 records a fact worth keeping: `.pl-head`'s `padding-bottom` is written in **two places**
 (`components.css` and `responsive.css`), and changing only one leaves the case green because the
@@ -219,6 +252,11 @@ Rows 7–9 are three sides of one root cause (the "un-like" hitting the wrong en
 **one** test case ④: one is behaviour (un-like must hit `unlike`), one is the contract (stop sending a
 parameter upstream ignores), one is structure (checker section [B] independently catches a three-way
 path-set mismatch — a second gate that does not depend on ④).
+
+The last row is special: it is the only mutation that does **not** turn the case red, because its job
+is to make a red *explainable* rather than to find a new defect — when the probe misjudges, the case
+takes the skip branch and warns. Its value is the reverse direction: it proves the probe's judgement
+itself is correct (0.013 → 0.975).
 
 ---
 

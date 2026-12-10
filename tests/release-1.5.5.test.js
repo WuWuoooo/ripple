@@ -858,6 +858,67 @@ test('⑤ 分组折叠收起时，圆角不能在第 1 帧就跳回终值（「�
    ⑥ 玻璃预览：高低画质下卡片看到的效果必须一致
    ============================================================ */
 
+/**
+ * 这个浏览器到底会不会**真的合成** backdrop-filter？
+ *
+ * 为什么要问：本轮 CI（GitHub Actions 上 apt/snap 装的 chromium 158）
+ * 在 headless=new 下**完全不合成** backdrop-filter —— 同一段代码、同一条
+ * 断言，本机 Chrome 159 的糊字 drop=0.588，CI 是 0.923（≈ 本机删掉台面时的
+ * 0.947）。也就是说 CI 上「玻璃」是个透明的框，糊字这件事根本不存在。
+ *
+ * 这不是回归，是环境能力差异。但如果不区分，CI 会**永久红**，而永久红
+ * 会训练所有人忽略它 —— 那正是本仓库最反对的失败模式（见 run.sh 的 skip 闸注释）。
+ *
+ * 判据不靠 UA/版本号猜：铺一条黑白条纹，上面盖一片 backdrop-filter:blur(6px)，
+ * 比较被盖住与没被盖住两段条纹的横向边缘能量。
+ *   真的合成了 → 被盖住那段边缘能量大幅下降（本机实测 ratio 0.013）
+ *   没合成     → 两段一样锐（ratio ≈ 1）
+ * 这条判据同时证明「探针本身会红」：把 blur 去掉，ratio 立刻回到 1。
+ */
+const BACKDROP_PROBE = `
+  (async function(){
+    var h=document.createElement('div');
+    h.id='__bf_probe__';
+    h.style.cssText='position:fixed;left:8px;top:8px;width:200px;height:60px;z-index:2147480000';
+    var st=document.createElement('div');
+    st.style.cssText='position:absolute;inset:0;'
+      +'background:repeating-linear-gradient(90deg,#000 0 4px,#fff 4px 8px)';
+    var gl=document.createElement('div');
+    gl.style.cssText='position:absolute;left:100px;top:0;width:90px;height:60px;'
+      +'background:rgba(255,255,255,0.01);'
+      +'backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)';
+    h.appendChild(st);h.appendChild(gl);document.body.appendChild(h);
+    await new Promise(function(r){setTimeout(r,400);});
+    return true;
+  })()
+`;
+
+/**
+ * 量两段条纹的边缘能量比。返回 { sharp, blurred, ratio }。
+ * ratio 越接近 0 = backdrop-filter 合成得越彻底；≈1 = 完全没生效。
+ */
+const measureBackdrop = async (ev, sleep, grab, sampler) => {
+  await sleep(450);
+  const b64 = await grab();
+  await ev(sampler);
+  await ev(`window.__load(${JSON.stringify(b64)})`);
+  return ev(`(function(){
+    var edge=function(x0,y0,x1,y1){
+      var es=0,n=0;
+      for(var y=y0;y<=y1;y++)for(var x=x0;x<=x1;x++){
+        var a=window.__at(x,y),b=window.__at(x+1,y);
+        if(!a||!b)continue;
+        es+=Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1])+Math.abs(a[2]-b[2]);n++;
+      }
+      return n?es/n:0;
+    };
+    var blurred=edge(112,22,183,48);   /* 玻璃盖住的那段条纹 */
+    var sharp  =edge(18,22,92,48);     /* 左边的裸条纹 */
+    return {sharp:+sharp.toFixed(2),blurred:+blurred.toFixed(2),
+            ratio:+(sharp?blurred/sharp:1).toFixed(3)};
+  })()`);
+};
+
 test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效果必须一致',
   { skip: SKIP_CHROME ? ('本机没有 ' + CHROME) : false }, async () => {
     /*
@@ -973,6 +1034,37 @@ test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效�
         };
       };
 
+      /*
+       * 先问一句：这个浏览器到底会不会真的合成 backdrop-filter？
+       *
+       * 顺序放在最前：如果它根本不合成，下面「糊字」那组断言量到的
+       * 就只是「一个透明框盖在字上」，测的不是产品而是浏览器。
+       * 那种情况下要**明确 skip 并留痕**，而不是让它红成一条永久噪声
+       * （run.sh 的 skip 闸会把这件事记进日志，见 BACKDROP_PROBE 的注释）。
+       */
+      await ev(BACKDROP_PROBE);
+      const cap = await measureBackdrop(ev, sleep, grab, SAMPLER);
+      /*
+       * 本机 Chrome 159：sharp=191.25 blurred=2.49 ratio=0.013（真合成）
+       * CI snap chromium 158 headless：ratio 接近 1（不合成）
+       * 阈值 0.5：真合成的实测是 0.013，离它两个数量级；不合成的实测 ≈1。
+       * 中间地带没有产品意义，取 0.5 足够稳。
+       */
+      const canComposite = cap.ratio < 0.5;
+      if (!canComposite) {
+        console.error('::warning::' + '这个浏览器的 headless 模式不合成 backdrop-filter'
+          + '（探针 ratio=' + cap.ratio + '，本机实测 0.013）——'
+          + ' ⑥ 的「糊字」断言在本次环境里不成立，按环境受限处理');
+      }
+
+      /*
+       * 探针元素必须清掉，否则它会出现在后面所有截图里（position:fixed、
+       * z-index 极大），把 ①②⑤ 的像素判据全污染。
+       */
+      await ev(`(function(){var h=document.getElementById('__bf_probe__');
+        if(h&&h.parentNode)h.parentNode.removeChild(h);return 1;})()`);
+      await sleep(300);
+
       const high = await measure('high');
       const low = await measure('low');
 
@@ -1026,6 +1118,21 @@ test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效�
       /* ---- b. 糊字效果：两档都要真的糊，且程度接近 ---- */
       assert.ok(high.drop != null && low.drop != null,
         '没算出糊字比值（采样失败）：high=' + high.drop + ' low=' + low.drop);
+
+      /*
+       * 这一组断言的前提是「这个浏览器会合成 backdrop-filter」。
+       * 不合成时量到的 drop 恒 ≈1（本机删掉台面时是 0.947，CI 是 0.923）——
+       * 那是浏览器的性质，不是产品的性质。所以在这种环境里**跳过而不是变红**，
+       * 并把为什么写进日志，由 run.sh 的 skip 闸把这件事记录下来。
+       */
+      if (!canComposite) {
+        console.error('::notice::' + '⑥ 的「糊字」组提前结束：本次浏览器不合成 backdrop-filter'
+          + '（探针 ratio=' + cap.ratio + '；实测 drop 高 ' + high.drop
+          + ' / 低 ' + low.drop + '）。两档一致性判据（a）已经通过，'
+          + '真正要验的「高低画质看起来一样」不依赖这条浏览器能力');
+        return;
+      }
+
       assert.ok(high.drop < 0.75,
         '高画质下玻璃**没有**把卡片底下的字糊掉：drop=' + high.drop
         + '（要求 < 0.75；接近 1 表示覆盖前后几乎没差别）'
