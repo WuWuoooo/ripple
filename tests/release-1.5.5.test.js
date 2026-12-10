@@ -965,6 +965,47 @@ test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效�
             stageBg: getComputedStyle(stage).backgroundColor }; })()`);
         assert.ok(g, '没找到玻璃强度的手风琴预览（.acc-slot[data-acc-for="glassBlur"]）');
 
+        /*
+         * ===== 铺一块**与字体无关**的高频底纹（1.5.5 第三次修这条判据）=====
+         *
+         * 前两版都拿「说明文字」当高频源。CI 上实测暴露了它的致命依赖：
+         *
+         *   |          | base 边缘能量 | cov | drop  |
+         *   | 本机高画质 | 44.61        | 26.22 | 0.588 |
+         *   | CI  高画质 | 22.12        | 20.41 | 0.923 |
+         *
+         * CI 的 base 只有本机的一半 —— runner 上**没有中文字体**，
+         * 中文走 fallback 渲染，字形更细、边缘能量更少。分母塌了，
+         * 比值自然接近 1。也就是说，这条判据把「玻璃糊不糊」和
+         * 「这台机器有没有装 CJK 字体」捆在了一起。
+         *
+         * 现在改成在台面内铺一条黑白条纹当高频源（z-index 在光晕之上、
+         * 卡片之下）：条纹是画出来的，边缘能量与字体、语言、字号全都无关，
+         * 而且它的频率固定（3px 黑 / 3px 白），正好是模糊最能体现差异的量级。
+         *
+         * 量法不变：同一个屏幕矩形，卡片移开 vs 卡片盖上来。
+         * 这样测的仍然是「玻璃有没有把底下的细节糊掉」这件事本身。
+         */
+        const stripe = await ev(`(function(){
+          var slot=document.querySelector('.acc-slot[data-acc-for="glassBlur"]');
+          var stage=slot.querySelector('.acc-glass');
+          var hint=slot.querySelector('.acc-hint');
+          var sr=stage.getBoundingClientRect(), hr=hint.getBoundingClientRect();
+          var d=document.createElement('div');
+          d.id='__stripe_base__';
+          d.style.cssText='position:absolute;z-index:1;pointer-events:none;'
+            +'left:'+(hr.left-sr.left).toFixed(1)+'px;'
+            +'top:'+(hr.top-sr.top).toFixed(1)+'px;'
+            +'width:'+hr.width.toFixed(1)+'px;'
+            +'height:'+Math.max(24, hr.height).toFixed(1)+'px;'
+            +'background:repeating-linear-gradient(90deg,#000 0 3px,#fff 3px 6px)';
+          stage.appendChild(d);
+          var r=d.getBoundingClientRect();
+          return {x0:+r.left.toFixed(1),y0:+r.top.toFixed(1),
+                  x1:+r.right.toFixed(1),y1:+r.bottom.toFixed(1)};
+        })()`);
+        await sleep(150);
+
         /* ---- ① 卡片归位：截 base 图 ---- */
         await ev(`(function(){
           var slot=document.querySelector('.acc-slot[data-acc-for="glassBlur"]');
@@ -973,13 +1014,18 @@ test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效�
         await sleep(400);
         const baseB64 = await grab();
 
-        /* ---- ② 把卡片挪到说明文字左侧 1/4 处 ---- */
+        /*
+         * ---- ② 把卡片挪到**条纹带内部** ----
+         * 落点让卡片左边缘压住条纹左侧，采样窗（卡片内部左侧窄条）必然落在条纹里。
+         */
         await ev(`(function(){
           var slot=document.querySelector('.acc-slot[data-acc-for="glassBlur"]');
           var card=slot.querySelector('.acc-glass-card');
+          var st=document.getElementById('__stripe_base__');
           var c=card.getBoundingClientRect();
-          var hh=slot.querySelector('.acc-hint').getBoundingClientRect();
-          var cx=hh.left+hh.width*0.25, cy=hh.top+hh.height/2;
+          var sb=st.getBoundingClientRect();
+          var cx=sb.left+Math.min(34, sb.width*0.2);
+          var cy=sb.top+sb.height/2;
           card.style.transition='none';
           card.style.transform='translate('
             +(cx-(c.left+c.width/2)).toFixed(1)+'px,'
@@ -995,9 +1041,11 @@ test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效�
                   y0:+c.top.toFixed(1),y1:+c.bottom.toFixed(1)};})()`);
 
         /*
-         * 采样窗：卡片**内部左侧窄条**。
-         * 必须离边框 ≥6px（圆角与 1px 内亮边会制造假的边缘能量），
-         * 且避开「玻璃卡片」那四个字（文字自带高频边缘，会把 ratio 拉回 1）。
+         * 采样窗：卡片**内部左侧窄条**，离边框 ≥6px
+         * （圆角与 1px 内亮边会制造假的边缘能量）。
+         *
+         * 现在窗内必然是黑白条纹，不再需要「避开文字」——
+         * 那条约束正是把判据绑在字体上的原因（见上面铺条纹那段注释）。
          */
         const wx0 = Math.round(cr.x0 + 7);
         const wx1 = Math.round(cr.x0 + 22);

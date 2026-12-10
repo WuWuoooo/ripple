@@ -90,10 +90,10 @@
       "source": "lead"
     },
     {
-      "zh": "把 ⑥ 的能力探针里的 `backdrop-filter:blur(6px)` 去掉（模拟「浏览器不合成」的环境）",
-      "zhExpect": "探针必须把它判成「不合成」：ratio 由 0.013 涨到 0.975，日志出现「本次浏览器不合成 backdrop-filter」的 warning，⑥ 只保留两档一致性判据。这条变异证明探针自己是可信的 —— 没有它，CI 那条永久红永远分不清是产品坏了还是浏览器不支持",
-      "en": "Remove `backdrop-filter:blur(6px)` from case ⑥'s capability probe (simulating a browser that does not composite)",
-      "enExpect": "The probe must classify it as \"does not composite\": ratio rises from 0.013 to 0.975, the log carries the \"this browser does not composite backdrop-filter\" warning, and ⑥ keeps only the cross-quality consistency assertion. This mutation proves the probe is trustworthy — without it, a permanent red on CI can never be told apart from a product regression",
+      "zh": "把 ⑥ 的底纹从「黑白条纹」改回「说明文字」（即 1.5.5 前两版的判据）",
+      "zhExpect": "⑥ 在**没有 CJK 字体的机器上**会假红：CI 实测 base 边缘能量只有 22.12（本机 44.61），drop 由 0.563 涨到 0.923，越过阈值 0.75。这条变异记录的是「判据依赖字体」这个错误本身 —— 它在本机不会红，所以只能用 CI 复现",
+      "en": "Change case ⑥ backing from drawn stripes back to the explanatory text (the first two versions of the assertion)",
+      "enExpect": "⑥ goes falsely red **on a machine without CJK fonts**: CI measured base edge energy of 22.12 (44.61 locally), pushing drop from 0.563 to 0.923 past the 0.75 threshold. This row records the assertion-depends-on-fonts mistake itself — it does not go red locally, so it can only be reproduced on CI",
       "source": "lead"
     }
   ]

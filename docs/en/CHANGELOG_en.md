@@ -188,37 +188,50 @@ with it the diff rose from 3.11 to **29.27**. The stage is painted by `.acc-glas
 of its descendants' backdrop, so the stage stops doing anything. Without it, the stage is an ordinary
 element genuinely sitting in between. That is documented in the CSS so nobody "restores" it.
 
-#### The first dispatch was stopped by CI: a browser capability gap, not a regression
+#### This assertion was rewritten three times — the first two were wrong (it took three CI rounds)
 
-The first 1.5.5 release dispatch failed on case ⑥ with
-"in high quality the glass does **not** blur the text beneath it: drop=0.923".
+Three consecutive 1.5.5 dispatches stopped on case ⑥, and each explanation I gave was
+**overturned by the next round**. The full record is here because it is worth more than the fix:
 
-Same code, same assertion: Chrome 159 locally measured 0.588, CI measured 0.923 — and **0.923 is
-very close to the 0.947 this machine produces when the stage is removed**. Following that thread:
+**Round 1**: "in high quality the glass does not blur the text: drop=0.923" (0.588 locally).
+My explanation: "CI's chromium does not composite `backdrop-filter`" — reasoning that 0.923 is
+close to the 0.947 this machine produces when the stage is removed.
+**That explanation was wrong.**
 
-**The apt/snap chromium 158 that CI installs does not composite `backdrop-filter` at all under
-`--headless=new`.** On that host the glass element is a transparent box and "blurring the text"
-does not physically happen.
+**Round 2**: added a capability probe (black/white stripes, half covered with
+`backdrop-filter:blur(6px)`, comparing horizontal edge energy of the two halves). CI measured
+`ratio=0.015` (0.012 locally) — **it composites perfectly**, no different from this machine.
+The hypothesis was refuted by its own probe.
 
-The diagnosis is not a version-number guess; it is confirmed with a capability probe — paint a
-black/white stripe pattern, cover half of it with `backdrop-filter:blur(6px)`, and compare the
-horizontal edge energy of the covered and uncovered halves:
+**Round 3**: stop guessing; print every number the decision needs and get them all back in one run:
 
-| environment | ratio |
-|---|---|
-| local Chrome 159 | **0.013** (genuinely blurred) |
-| CI snap chromium 158 headless | **0.975** (no effect at all) |
+| | base edge energy | cov | drop |
+|---|---|---|---|
+| local, high quality | 44.61 | 26.22 | 0.588 |
+| **CI, high quality** | **22.12** | 20.41 | **0.923** |
 
-So ⑥ now asks the probe first: will this browser really composite `backdrop-filter`?
-- **Yes** → run the full blur assertions (the path taken locally);
-- **No** → keep only the **cross-quality consistency** group (which is the problem the user
-  actually reported, and does not depend on that browser capability) and emit a `::warning::`
-  explaining why.
+**CI's base is half of this machine's.** The denominator collapsed, so the ratio goes to 1.
 
-One thing matters: **the consistency assertion (a) passes on CI** (colour diff < 12). So "high and
-low quality now look the same" *is* verified there; the failing assertion was "both modes must really
-blur the text" — which tests the browser, not our code. The probe itself was also verified to go red:
-remove the `blur` and the ratio goes straight from 0.013 back to 0.975.
+Root cause: the assertion used the **explanatory text** as its high-frequency source, and the CI
+runner has **no CJK fonts** — Chinese falls back to a thinner rendering with far less edge energy.
+So "does the glass blur" was actually measuring "does this machine have a CJK font installed".
+It was green forever locally and red forever on CI, and the red looked like a product regression.
+
+**Fix**: replace the high-frequency source with **drawn** black/white stripes (3px black / 3px
+white) placed inside the stage and beneath the card. Stripes are independent of font, language and
+size, their frequency is fixed, and it sits exactly at the scale where blur shows up most.
+
+Post-fix readings: base rises from 44 to **226** (5× more signal), and the two modes measure
+**0.563 / 0.559** (gap 0.004 — steadier than before).
+
+**Did the guard get weaker? No, measured**: remove the stage and the cross-quality assertion goes
+from 3.11 to **12.07**, crossing the threshold of 12 and going red; the stage assertion still goes
+red as before.
+
+The lesson in one line: **an assertion must not depend on the test environment's fonts.** The
+previous version used "text edge energy", which looked rigorous but disguised an environment
+difference as a product defect — and across three CI rounds I guessed each time, each guess costing
+another ten minutes, until printing the numbers made it obvious in one shot.
 
 ### Tests
 
@@ -241,7 +254,7 @@ one table, zero false greens):
 | **leave one backend with `v1/comment/like` only** | ✗ red: checker section [B] independently catches that the path sets are no longer identical (same error text as above) |
 | remove `border-radius` from `.grp-head`'s transition | ✗ red: 2/2 mid frames (height 130.1 / 44.2px) already at 18px |
 | remove the `.acc-glass` stage | ✗ red: background measures `rgba(0, 0, 0, 0)` (this assertion precedes the capability probe, so it goes red regardless of browser support) |
-| remove `backdrop-filter:blur(6px)` from ⑥'s capability probe (simulating a non-compositing browser) | ✗ green → warning: probe ratio rises from 0.013 to 0.975, the log carries "this browser does not composite backdrop-filter", and ⑥ keeps only the consistency assertion. This mutation proves **the probe itself is trustworthy** — without it a permanent CI red can never be told apart from a product regression |
+| change ⑥'s backing from drawn stripes back to the explanatory text (the first two versions) | ✗ red **only on a machine without CJK fonts**: CI measured base edge energy of 22.12 (44.61 locally), pushing drop from 0.563 to 0.923 past the threshold. It does not go red locally — this row records the "assertion depends on fonts" mistake itself |
 
 Row 2 records a fact worth keeping: `.pl-head`'s `padding-bottom` is written in **two places**
 (`components.css` and `responsive.css`), and changing only one leaves the case green because the
@@ -253,10 +266,11 @@ Rows 7–9 are three sides of one root cause (the "un-like" hitting the wrong en
 parameter upstream ignores), one is structure (checker section [B] independently catches a three-way
 path-set mismatch — a second gate that does not depend on ④).
 
-The last row is special: it is the only mutation that does **not** turn the case red, because its job
-is to make a red *explainable* rather than to find a new defect — when the probe misjudges, the case
-takes the skip branch and warns. Its value is the reverse direction: it proves the probe's judgement
-itself is correct (0.013 → 0.975).
+The last row is special: it is the only one that does **not** go red locally — its trigger is
+"this machine has no CJK fonts", and this machine has 90 of them. It records not a code defect but a
+**mistake in the assertion's design** (see the three CI rounds in section ⑥). Putting an
+environment-only failure into the mutation table is deliberate, so the next reader knows why this
+assertion looks the way it does.
 
 ---
 
