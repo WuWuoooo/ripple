@@ -1025,12 +1025,33 @@ test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效�
           }
         }
 
+        /*
+         * 卡片的 computed backdrop-filter：CI 上要看的第一个事实。
+         * 如果它算出来是 `none` 或 blur(0px)，那「不糊字」就有了直接解释，
+         * 不必再靠像素比值反推。
+         */
+        const glassFilter = await ev(`(function(){
+          var card=document.querySelector('.acc-slot[data-acc-for=\"glassBlur\"] .acc-glass-card');
+          if(!card) return null;
+          var cs=getComputedStyle(card);
+          var bs=getComputedStyle(document.documentElement);
+          return {
+            bf: cs.backdropFilter || cs.webkitBackdropFilter || '(unset)',
+            wbf: cs.webkitBackdropFilter || '(unset)',
+            blurVar: (bs.getPropertyValue('--glass-blur')||'(unset)').trim(),
+            strengthVar: (bs.getPropertyValue('--glass-strength')||'(unset)').trim(),
+            opacity: cs.opacity
+          };})()`);
+
         return {
           stageBg: g.stageBg, cardPix: cardPixDark,
           baseEdge: baseStats && baseStats.edge,
           covEdge: covStats && covStats.edge,
           drop: (baseStats && covStats && baseStats.edge)
             ? +(covStats.edge / baseStats.edge).toFixed(3) : null,
+          glassFilter,
+          win: { wx0, wy0, wx1, wy1 },
+          cardRect: cr,
         };
       };
 
@@ -1067,6 +1088,22 @@ test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效�
 
       const high = await measure('high');
       const low = await measure('low');
+      /*
+       * 无论成败都打一行完整读数 —— CI 上要**一轮就拿全**，不能靠反复猜。
+       * 这行只在失败排查时需要，量很小，留在日志里不碍事。
+       */
+      console.error('::notice::⑥ 读数 high=' + JSON.stringify({
+        base: high.baseEdge, cov: high.covEdge, drop: high.drop,
+        bf: high.glassFilter && high.glassFilter.bf,
+        wbf: high.glassFilter && high.glassFilter.wbf,
+        blurVar: high.glassFilter && high.glassFilter.blurVar,
+        strength: high.glassFilter && high.glassFilter.strengthVar,
+        win: high.win, card: high.cardRect, stage: high.stageBg,
+      }) + ' low=' + JSON.stringify({
+        base: low.baseEdge, cov: low.covEdge, drop: low.drop,
+        bf: low.glassFilter && low.glassFilter.bf,
+        win: low.win, stage: low.stageBg,
+      }) + ' probe=' + JSON.stringify(cap) + ' canComposite=' + canComposite);
 
       /*
        * 台面必须真的存在。注意**不要求** isolation:isolate ——
@@ -1133,10 +1170,32 @@ test('⑥ 手风琴玻璃预览：高低画质下卡片区域与「糊字」效�
         return;
       }
 
+      /*
+       * 失败时把**判断所需的事实**一起打出来，而不是只报一个比值。
+       *
+       * 这条在 CI 上连续两轮漏报（探针判成「会合成」，drop 仍是 0.923），
+       * 说明我前一个假设（不合成）是错的。按本仓库的规矩，猜错之后不许再猜
+       * 第二个 —— 把能定点问题的数字先摆出来：
+       *   · 卡片的实际 computed backdrop-filter（是不是真的还在、
+       *     有没有被 min()/calc() 算成 0）；
+       *   · 两档各自的 base/cov 边缘能量绝对值（比值会掩盖两侧都塌的情况）；
+       *   · 采样窗的坐标（有没有整块落在卡片外/文字外）；
+       *   · --glass-blur 的实际值（滑块默认值变了会让模糊量变，但不该为 0）。
+       */
+      if (high.drop >= 0.75) {
+        console.error('::error::⑥ 诊断：'
+          + 'high=' + JSON.stringify({ base: high.baseEdge, cov: high.covEdge, drop: high.drop })
+          + ' low=' + JSON.stringify({ base: low.baseEdge, cov: low.covEdge, drop: low.drop })
+          + ' glassFilter=' + JSON.stringify(high.glassFilter)
+          + ' win=' + JSON.stringify(high.win)
+          + ' card=' + JSON.stringify(high.cardRect));
+      }
       assert.ok(high.drop < 0.75,
         '高画质下玻璃**没有**把卡片底下的字糊掉：drop=' + high.drop
         + '（要求 < 0.75；接近 1 表示覆盖前后几乎没差别）'
-        + '。删掉台面时本机实测 0.947，有台面时 0.588');
+        + '。删掉台面时本机实测 0.947，有台面时 0.588'
+        + '。本次实测 base=' + high.baseEdge + ' cov=' + high.covEdge
+        + '；卡片 backdrop-filter=' + JSON.stringify(high.glassFilter));
       assert.ok(low.drop < 0.75,
         '低画质下玻璃没有糊字：drop=' + low.drop);
       const gap = Math.abs(high.drop - low.drop);
