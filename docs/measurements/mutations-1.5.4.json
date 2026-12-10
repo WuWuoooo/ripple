@@ -1,0 +1,134 @@
+{
+  "_comment": [
+    "1.5.4 变异表的**唯一来源**（1.5.2 审查 T-3 建立的规矩）。",
+    "中英两张表都由本文件生成：node scripts/test-count.js --mutations 1.5.4 --lang zh|en",
+    "本版主题是**护栏债清算**，不是新功能：六项全部是把「代码改了但没有会变红的测试」补成真护栏。",
+    "所以本表的每一条都以「退回旧写法 / 造成原始 bug」为变异方向，验证新加的护栏真的会红。",
+    "全部由 lead 本轮实测：每条都先跑干净基线（全绿）→ 打变异 → 确认指定护栏变红 → 恢复。",
+    "17 条全部实测变红，0 假绿。"
+  ],
+  "version": "1.5.4",
+  "measuredAt": "2026-12-10",
+  "countedBy": "node scripts/test-count.js --mutations 1.5.4 --count",
+  "rows": [
+    {
+      "zh": "把 `setCmtReplyTarget` 里的 `setMaybeRemoteText` 退回 1.5.0 的裸 `textContent` 写法",
+      "zhExpect": "H-1 三处护栏必须**同时**红：源码级、真跑产品的 e2e、元测试（这是 1.5.2 T-1 原文的要求）",
+      "en": "Revert `setMaybeRemoteText` inside `setCmtReplyTarget` to the 1.5.0 bare `textContent` write",
+      "enExpect": "All three H-1 guards must go red together: source-level, product-running e2e, and the meta-test (the exact requirement in 1.5.2 T-1)",
+      "source": "lead"
+    },
+    {
+      "zh": "在 `setCmtReplyTarget` 附近插入一句注释，里面写着 `setMaybeRemoteText` 但不调用",
+      "zhExpect": "H-3 源码级护栏（必须先剥注释再判定）",
+      "en": "Insert a comment near `setCmtReplyTarget` that mentions `setMaybeRemoteText` without calling it",
+      "enExpect": "H-3 source-level guard (must strip comments before judging)",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `setCmtReplyTarget` 里的写入改成 `const who = $('#cmtReplyUser'); who.textContent = ...`（变量写法）",
+      "zhExpect": "H-1 元测试（变量写法必须被就近解析回 id 并走真实 `_wouldTranslate()` 判定）",
+      "en": "Rewrite the write in `setCmtReplyTarget` as `const who = $('#cmtReplyUser'); who.textContent = ...` (variable form)",
+      "enExpect": "H-1 meta-test (variable form must be resolved back to an id and go through the real `_wouldTranslate()` check)",
+      "source": "lead"
+    },
+    {
+      "zh": "删除 `server.js` 里 `codePointLength(rtxt) > 140` 的校验",
+      "zhExpect": "T-2 行为测试（141 个 emoji 必须被拒、140 个必须放行）",
+      "en": "Delete the `codePointLength(rtxt) > 140` check in `server.js`",
+      "enExpect": "T-2 behaviour test (141 emoji must be rejected, 140 must pass)",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `DownloadLogic.settleWindow` 的速率判据退回 `delta === 0`（1.5.2 的涓流漏判）",
+      "zhExpect": "Java 行为测试：涓流 45 秒 1/2 字节必须判停滞（两条）",
+      "en": "Revert the rate criterion in `DownloadLogic.settleWindow` to `delta === 0` (the 1.5.2 trickle blind spot)",
+      "enExpect": "Java behaviour tests: a 1–2 byte trickle over 45s must be flagged as stalled (two cases)",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `DownloadLogic.classify` 退回按 `getMessage()` 里有没有「停滞 / 校验 / 写入」分类",
+      "zhExpect": "Java 行为测试：分类必须看异常类型，不能被 message 文案带偏（三条）",
+      "en": "Revert `DownloadLogic.classify` to sniffing `getMessage()` for 「stalled / verify / write」",
+      "enExpect": "Java behaviour tests: classification must follow the exception type, not the message text (three cases)",
+      "source": "lead"
+    },
+    {
+      "zh": "删掉看门狗里判停滞后的 `victim.disconnect()`（1.5.2 D-1 假修原形：只置标志位）",
+      "zhExpect": "Java 源码级护栏：看门狗线程体（去注释后）必须含 `.disconnect()`",
+      "en": "Remove `victim.disconnect()` from the watchdog after it flags a stall (the 1.5.2 D-1 fake fix: set a flag and nothing else)",
+      "enExpect": "Java source-level guard: the watchdog thread body (comments stripped) must contain `.disconnect()`",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `disconnect()` 换成一句注释声称已中断 + 一行无害的日志",
+      "zhExpect": "Java 源码级护栏（剥注释后必须真的还有这次调用）",
+      "en": "Replace `disconnect()` with a comment claiming it was interrupted plus a harmless log line",
+      "enExpect": "Java source-level guard (the real call must still be there after stripping comments)",
+      "source": "lead"
+    },
+    {
+      "zh": "从 `glass-lens.js` 的 `SURFACES` 删掉 `.identify-card` 那一档（B-8 的原始漏洞）",
+      "zhExpect": "玻璃名单 B/C/D 三条同时红（CSS 要折射、@supports 漏项、will-change 漏项）",
+      "en": "Remove the `.identify-card` entry from `SURFACES` in `glass-lens.js` (the original B-8 defect)",
+      "enExpect": "Glass-manifest B/C/D all go red together (CSS wants refraction, @supports miss, will-change miss)",
+      "source": "lead"
+    },
+    {
+      "zh": "从 `base.css` 的 `lg-off` 关闭名单里删掉 `.tb-btn` / `.np-top .cir`",
+      "zhExpect": "玻璃名单 E 条（关闭玻璃后小元素仍在跑 backdrop-filter）",
+      "en": "Remove `.tb-btn` / `.np-top .cir` from the `lg-off` shutdown list in `base.css`",
+      "enExpect": "Glass-manifest E (small elements still run backdrop-filter after glass is turned off)",
+      "source": "lead"
+    },
+    {
+      "zh": "在 `SURFACES` 里重复登记同一个类名",
+      "zhExpect": "玻璃名单 F 条（重复档位会让前一档静默失效）",
+      "en": "Register the same class name twice in `SURFACES`",
+      "enExpect": "Glass-manifest F (a duplicate tier silently disables the earlier one)",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `onCancel()` 退回 `if (!active) return;` 的 early-return（1.5.2 U-3 原形）",
+      "zhExpect": "U-3 行为测试：pointercancel 与 pointerup 的终态必须一致",
+      "en": "Revert `onCancel()` to the `if (!active) return;` early return (the 1.5.2 U-3 shape)",
+      "enExpect": "U-3 behaviour test: pointercancel and pointerup must end in the same state",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `will-change: transform` 从 `.acc-glass-card.is-drag` 挪回 `.acc-glass-card` 常驻",
+      "zhExpect": "U-5 判据（主规则里不许有 will-change）",
+      "en": "Move `will-change: transform` from `.acc-glass-card.is-drag` back onto `.acc-glass-card` permanently",
+      "enExpect": "U-5 check (the main rule must not carry will-change)",
+      "source": "lead"
+    },
+    {
+      "zh": "删掉 `ensureAccBallResizeWatch` 里的 `orientationchange` 监听，只留 `resize`",
+      "zhExpect": "U-2 判据（转屏必须也重算关键帧）",
+      "en": "Remove the `orientationchange` listener in `ensureAccBallResizeWatch`, keeping only `resize`",
+      "enExpect": "U-2 check (rotation must also recompute the keyframes)",
+      "source": "lead"
+    },
+    {
+      "zh": "把折叠头的项数统计退回 `querySelectorAll('.set-row')`（不排除 hidden）",
+      "zhExpect": "U-7 判据（项数必须排除隐藏行）",
+      "en": "Revert the fold-header item count to `querySelectorAll('.set-row')` (hidden rows included)",
+      "enExpect": "U-7 check (the count must exclude hidden rows)",
+      "source": "lead"
+    },
+    {
+      "zh": "删掉 `coerceSnaps` 里的 `.slice(0, 200)`（S-6 的读侧封顶）",
+      "zhExpect": "S-6 行为测试：5000 条快照读回来必须只剩 200 条（两条）",
+      "en": "Delete the `.slice(0, 200)` in `coerceSnaps` (the read-side cap from S-6)",
+      "enExpect": "S-6 behaviour tests: 5000 snapshots must come back as 200 (two cases)",
+      "source": "lead"
+    },
+    {
+      "zh": "把 `out[k] = coerceSnaps(v)` 退回内联手抄 filter（S-7 的判据漂移）",
+      "zhExpect": "S-7 结构判据（`typeof x.id === 'string'` 全仓必须只有 1 处）+ 两条路径结果必须一致",
+      "en": "Revert `out[k] = coerceSnaps(v)` to an inline hand-copied filter (the S-7 criterion drift)",
+      "enExpect": "S-7 structural check (`typeof x.id === 'string'` must appear exactly once repo-wide) plus the two paths must agree",
+      "source": "lead"
+    }
+  ]
+}

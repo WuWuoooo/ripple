@@ -199,6 +199,30 @@ fi
 # skipped=0 时部分 Node 版本不打印这一行，按 0 处理（不是解析失败）
 skipped="${skipped:-0}"
 
+# ---------------------------------------------------------------------------
+# Java 段（1.5.4 新增）
+#
+# 为什么放在 node 段之后单独跑：Java 层测的是下载链路（D-1~D-7），
+# 与 node 段没有任何共享资源。分开跑有两个好处：
+#   · 缺 JDK 时只 skip 这一段，不影响 node 全量；
+#   · 整包编译要十几秒，放在最后，node 的失败能先报出来。
+#
+# 为什么必须是**真跑**而不是「检查有没有测试文件」：
+# 审查 1.5.3 第 10 节把 D-1~D-7 判为「弱」，根因就是 Java 层零自动化护栏。
+# 加一个「有 tests/java 目录就算过」的检查，等于把同一个错误换个形式再犯一次。
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+JAVA_SCRIPT="$SCRIPT_DIR/java/run-java-tests.sh"
+java_status=0
+if [ -f "$JAVA_SCRIPT" ]; then
+  echo ""
+  echo "── Java 段"
+  bash "$JAVA_SCRIPT" || java_status=$?
+  if [ "$java_status" -ne 0 ]; then
+    echo "❌ Java 段失败（exit=$java_status）" >&2
+  fi
+fi
+
 echo ""
 echo "汇总：tests=$total skipped=$skipped"
 
@@ -256,6 +280,11 @@ if [ "$skipped" -gt 0 ]; then
     # 即便 node 自己全绿，skip 超过上限就红 —— 这正是本条要立的规矩
     exit 1
   fi
+fi
+
+# Java 段失败必须让整体红 —— 它测的是下载链路，是最要紧的一组。
+if [ "${java_status:-0}" -ne 0 ]; then
+  exit "$java_status"
 fi
 
 # 最后一步：把 node 自己的退出码原样透传。

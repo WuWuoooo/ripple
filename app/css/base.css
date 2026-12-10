@@ -2826,6 +2826,45 @@ html.lg-off:not(.perf-low) .identify-card{
 }
 
 /*
+ * ===== 1.5.4 补：小元素档也要关 =====
+ *
+ * 上面那条大块玻璃的关闭名单**没有覆盖小元素**，而小元素的模糊来自
+ * **另一条独立规则**（见前方 `html:not(.perf-low) .tb-btn, ... .np-top .cir`
+ * 那段「小元素只保留模糊」）。那条写的是 `html:not(.perf-low)`，
+ * 并不排除 `lg-off` —— 于是用户点了「关闭玻璃」之后，大块玻璃全关了，
+ * 而顶栏 4 个圆按钮 + 播放面板 2 个圆钮**还在跑 backdrop-filter**。
+ *
+ * 这是 tests/glass-manifest.test.js 的 E 条抓出来的**真漏洞**（不是判据误报）：
+ * 它把「主链已排除 lg-off」与「主链没排除、必须显式关」两种情况分开判，
+ * `.tb-btn` / `.np-top .cir` / `.c-card .c-k` 落进了后一类。
+ *
+ * 为什么以前没人发现：这三块面积都小，视觉上看不出「还在吃性能」，
+ * 手机上也卡不到能注意的程度 —— 但「关闭玻璃」是用户明确点下去的动作，
+ * 留着几块偷偷跑滤镜属于「用户以为生效了、其实没有」，
+ * 与 1.5.2 U-1（英文态折叠失效）是同一类问题。
+ *
+ * 注意：这里**不清** --lg-lens。小元素档的规则里从来就没有
+ * var(--lg-lens)（折射只给大块玻璃），所以没有变量需要清。
+ */
+html.lg-off:not(.perf-low) .tb-btn,
+html.lg-off:not(.perf-low) .np-top .cir,
+html.lg-off:not(.perf-low) .c-card .c-k{
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+  background:color-mix(in srgb, var(--bg) 92%, transparent);
+}
+
+/* 小元素档（.tb-btn / .np-top .cir / .c-card .c-k）的关闭：
+   它们本来就只做 blur+saturate，没有折射，所以只需要关滤镜 + 给回实色底。 */
+html.lg-off:not(.perf-low) .tb-btn,
+html.lg-off:not(.perf-low) .np-top .cir,
+html.lg-off:not(.perf-low) .c-card .c-k{
+  -webkit-backdrop-filter:none;
+  backdrop-filter:none;
+  background:color-mix(in srgb, var(--bg) 92%, transparent);
+}
+
+/*
  * SVG 滤镜在低配模式 / 关闭时不要留在 DOM 里参与计算。
  * display:none 的 filter 不占运行时，但保留它可以让状态切换无闪烁，
  * 所以这里只是把它藏起来，而不是删除节点。

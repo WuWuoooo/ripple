@@ -8,6 +8,234 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.5.4 — Twenty-eighth Version
+
+- **"Turn glass off" now really turns all of it off**: the four round buttons in the top bar and the two round buttons on the playback sheet were still running backdrop blur after you turned glass off, quietly burning performance behind your back
+- **High-quality glass no longer has silently missing pieces**: the identify confirm card and the tablet sidebar could lose their refraction without any error; a test now watches the "which surface should refract" list, and a missing entry fails loudly
+- **The "download stuck" fix for update checks finally has machine-verifiable guards**: correctness used to depend on a human reading the code; the Java layer now has 32 automated tests covering stall detection, failure classification and the real disconnect
+- **Settings-page folding, glass-card dragging and the marble animation's rotation recompute now all have regression tests**, so breaking them fails immediately instead of surfacing on your device weeks later
+- **"My stuff was gone after a restart" class of bugs** (corrupted save, unrecoverable queue snapshot) now has tests, and the two read paths are guaranteed to agree
+
+---
+
+## 1.5.4 details (technical record)
+
+> This release ships **no new features**. It does one thing: every item the 1.5.3 review marked as
+> "the code was changed correctly, but **nothing would turn red if it regressed**" is now backed by a
+> real guard. The value of 1.5.4 is not something you can do more of today — it is that the next
+> person who breaks these areas gets stopped by CI instead of you finding it on your device weeks later.
+
+### ① "Turn glass off" missed two classes of small elements (a real defect found in 1.5.4)
+
+**Symptom**: after the user drags glass strength to 0 or picks "glass off", the large glass surfaces
+(navigation, playback sheet, toasts, settings cards) correctly stop blurring — but the **four round
+buttons in the top bar** and the **two round buttons on the playback sheet** keep running
+`backdrop-filter`.
+
+**Root cause**: the small elements' blur comes from a **separate rule**
+(`html:not(.perf-low) .tb-btn, … .np-top .cir`, "small elements keep blur only"). That rule is written
+as `html:not(.perf-low)` and does **not** exclude `lg-off`. Meanwhile the shutdown list
+`html.lg-off:not(.perf-low) …` only ever named the large surfaces. So "turn glass off" only turned
+off half of it.
+
+**Why nobody noticed**: these elements are small, so "still burning performance" is invisible, and it
+is not enough to make a phone stutter. But "off" is something the user explicitly tapped, and leaving
+a few pieces quietly filtering is the same class of problem as 1.5.2 U-1 (folding broken in English):
+**the user believes it took effect when it did not.**
+
+**How it was found**: by the new clause E in `tests/glass-manifest.test.js`. It judges
+"the main chain already excludes `lg-off`" and "the main chain does not, so it must be shut down
+explicitly" as **two separate cases**, and `.tb-btn` / `.np-top .cir` fell into the latter. The test
+went red the first time it ran; I suspected a bad criterion, checked the CSS line by line, and
+confirmed it is a **real defect**.
+
+**Fix** (`app/css/base.css`): a separate rule inside the `lg-off` section turns `backdrop-filter` off
+for those three small element classes and restores a solid background. Note that `--lg-lens` is
+deliberately not cleared — the small-element rules never had that variable (refraction is only for
+large surfaces).
+
+### ② The glass manifests went from "six hand-written lists" to "six hand-written lists with a test watching"
+
+**Background**: liquid glass in this repo means maintaining **six** lists, none of which may be
+missed — `base.css`'s main chain / `@supports` refraction / `will-change` / `lg-off`, plus
+`responsive.css`'s `perf-low`, plus `glass-lens.js`'s `SURFACES` (the JS side). Missing any one is
+extremely quiet: **no error, no crash, just "high quality is on but nothing changed"**. That is
+exactly how 1.5.3's B-8 (identify card had no glass) happened.
+
+**What this release does**: `tests/glass-manifest.test.js` performs a **two-way reconciliation**
+rather than "check whether one specific component is present":
+
+- **A**: every selector in `SURFACES` must be consumed by a real CSS rule (otherwise JS computes a
+  pile of SVGs that CSS never reads through `var(--lg-lens)` — wasted work and no visible effect);
+- **B**: every surface that references `var(--lg-lens)` must have a `SURFACES` entry (otherwise the
+  variable is permanently an empty filter);
+- **C**: the `@supports` refraction list must cover every refracting surface;
+- **D**: `will-change` must cover every **large** glass surface (small round buttons are
+  **intentionally** excluded — the CSS comments state that boundary, and the test must follow the
+  real design intent rather than blanket-requiring everything);
+- **E**: the `lg-off` / `perf-low` degradation paths must really turn off every glass surface;
+- **F**: no duplicate class names inside `SURFACES` (a duplicate makes the earlier tier silently
+  ineffective, which shows up as "I changed the upper tier and nothing happened").
+
+**Mutation checks**: removing `.identify-card` from `SURFACES` (the original B-8 defect) turns B / C /
+D red together; removing the small elements from the `lg-off` list turns E red.
+
+**Why not "scan the DOM and auto-discover what needs glass"**: that requires a real browser, is
+expensive and flaky. List-to-list reconciliation already catches the overwhelming majority of misses;
+the remainder is covered by the real-browser case in `release-1.5.3.test.js`.
+
+### ③ The download pipeline (D-1–D-7) finally has 32 automated Java tests
+
+**Background**: this was the **only group marked high-risk** in section 10 of the 1.5.3 review, for a
+very direct reason: all 30 files under `tests/` were JavaScript and
+`find . -name '*Test*.java'` returned 0. The 1.5.2 D-1 fake fix (the watchdog set a flag and never
+interrupted the connection) survived all the way to release because there was **no Java test capable
+of going red** — correctness depended on a human reading 800 lines of heavily commented source, and
+that shape **reads very much like it is already fixed**. 1.5.3 rebuilt the pipeline (real
+`disconnect()` + rate criterion + in-loop self-check), but the developer only verified it with a JVM
+script in `/tmp`; that was **never committed**, so it is one-off evidence nobody can re-run.
+
+**Why not simply write tests for `UpdateChecker`**: it `extends android.app.Activity` and needs
+`Context` / `Handler` / `Looper`, so a plain JVM cannot construct it. Forcing it would mean a pile of
+stubs, and **you would be testing the stubs, not the product**.
+
+**What this release does**: extract the only part of the pipeline that has to be *judged correctly*
+into the dependency-free `DownloadLogic.java`:
+
+- `settleWindow()` — the stall criterion (a pure function: reads no clock, mutates no state);
+- `classify()` — failure classification, returning an **enum** so callers do the translation and the
+  logic stays JVM-testable;
+- four threshold constants (`STALL_TIMEOUT_MS` / `MIN_PROGRESS_BYTES` / `WATCHDOG_TICK_MS` /
+  `MAX_ATTEMPTS`).
+
+`UpdateChecker` becomes a thin shell: read bytes → ask this class → act on the verdict. It must not
+carry any equivalent `if` or threshold of its own, or we get "tests exercise A, production runs B" —
+a mistake this repo has already made with the glass manifests, `SKIP_SEL` and the version copies.
+
+**What the 32 tests cover** (`tests/java/DownloadLogicTest.java`):
+
+| Group | Count | Key criteria |
+|---|---|---|
+| Stall criterion | 5 | A fresh window must not be flagged / a pure hang must be / **a trickle of 1–2 bytes over 45 s must be** (this is precisely what 1.5.2 missed) / a healthy download must not be killed / boundaries |
+| Failure classification | 4 | **By exception type, not by message text** — the case deliberately puts "download stalled" in a `VerifyFailed` message and asserts the result is still VERIFY |
+| Watchdog really interrupts | 2 | Source-level (comments stripped): the thread body must contain `.disconnect()`; guards against "the comment says it disconnects but the call is gone" |
+| Constants sanity | 4 | Tick must be far below the window, window must exceed a single readTimeout, etc. |
+
+**Mutation checks** (all measured red): reverting the rate criterion to `delta === 0` (the 1.5.2
+trickle blind spot) → 3 red; sniffing `getMessage()` again → 3 red; deleting `disconnect()` (the
+1.5.2 D-1 shape) → 2 red; **replacing `disconnect()` with a comment claiming it was interrupted plus
+a harmless log line** → still 2 red.
+
+That last one was added deliberately: the 1.5.2 fake fix had **comments that read more like a fix
+than the code did** (three comment lines across the file all saying "actively abort the current
+connection", with zero real calls). Searching for keywords without stripping comments lets those
+comments turn the guard green.
+
+**How it is wired in**: `tests/java/run-java-tests.sh` is called by `tests/run.sh` after the node
+section. If no JDK is found it **warns and skips** (so people who only want the JS suite are not
+blocked), but it says so out loud — a silent skip is another form of "a guard that looks present but
+does nothing". It also does a **full-package compile check** (needs `android.jar`) so a Java-layer
+breakage cannot slip through.
+
+### ④ All three i18n false greens (1.5.2 T-1) rewritten
+
+**Problem**: the product fix for 1.5.0 H-1 ("reply @Deep") was correct, but all **three** tests
+guarding it were false greens — revert the fix to the old writing style and `e2e` + the meta-test +
+the source-level test went **green together**. This was one of the direct reasons 1.5.2 was rejected.
+
+1.5.4 rewrites all three:
+
+**① e2e now runs the real product function.** The old version fabricated its own data
+(`who.setAttribute('data-i18n-skip','')` then asserted "it was not translated") — that proves "the
+i18n observer honours the skip attribute", **not** "the product code attaches skip automatically when
+it writes the nickname". Delete the product line and the test notices nothing.
+
+The new version extracts the full source of `setCmtReplyTarget` from `app.js` by **brace matching**
+(skipping strings and comments, or the object literals in the body and the braces inside comments
+will throw the count off), installs the same `$` / `TT` / `setMaybeRemoteText` in jsdom, runs it via
+`new Function`, and asserts it **automatically** sets `data-i18n-skip` on `#cmtReplyUser`. The
+criterion moves from "does the observer behave" to "does the product call site declare its source".
+
+**② The meta-test's variable form must really go through the check.** The old version only pushed
+`el.textContent = ...` style targets into a Set and **counted them**
+(`assert.ok(varTargets.size >= 15)`), never feeding them to `_wouldTranslate()`. Reverting the H-1
+fix to `if (who) who.textContent = ...` turned the source-level test red while the **meta-test stayed
+green** — the regex only recognised `$('#id')` literals.
+
+The new version does **nearest-scope resolution**: for each `X.textContent = ...`, look back up to
+12,000 characters for a `const X = $('#id')` binding, then run exactly the same `_wouldTranslate()`
+check as the direct form. (Why not a global unique mapping: the name `box` is bound to six different
+containers in `app.js`, so a global map would necessarily mis-attribute.)
+
+Anything unresolvable (loop variables, parameters) may not pass silently — it must be registered in
+`UNRESOLVED_OK` with a reason, which is far stricter than the old "fifteen is enough".
+
+This upgrade also **surfaced 27 containers that had never been monitored at all** (`volHint`,
+`speedHint`, `updateVal` and other settings status values, all local strings). Each was verified and
+moved into `LOCAL_CONTAINERS`.
+
+**③ The source-level criterion must strip comments first.** The old version opened a 400–2400
+character window over source *including* comments and accepted it if the window **contained**
+`setMaybeRemoteText` — and those very call sites are preceded by long comments explaining that
+`setMaybeRemoteText` attaches `data-i18n-skip` automatically. Delete the product call, keep the
+comment, and the test stays green.
+
+The new version strips comments with `stripJs()` before judging, and narrows the window to ±600 (once
+comments are gone, a call and its target name are on the same screen anyway).
+
+**Mutation check**: reverting the H-1 fix to bare `textContent` turns the source-level test, the e2e
+and the meta-test **red together** — which is exactly the acceptance criterion stated in T-1.
+
+### ⑤ Behaviour tests for U-2 / U-3 / U-5 / U-7 / S-6 / S-7
+
+All of these were marked "weak" in the 1.5.3 review — the code was changed correctly and the
+mechanism pointed the right way, but **nothing would go red**. This release adds the guards, and
+wherever possible they **run the real product code** rather than grepping source strings:
+
+| Item | How it is tested | Mutation check |
+|---|---|---|
+| U-3 `pointercancel` teardown | Extract `accGlassDrag`'s source, drive real pointer events in jsdom, assert `pointerup` and `pointercancel` reach **exactly the same final state** | Revert `onCancel` to the early return → red |
+| U-5 `will-change` not permanent | Read computed styles: the main rule must not have it, `.is-drag` must; also assert the JS really adds/removes the class | Move it back to the main rule → red |
+| U-2 keyframe recompute on rotation | Really run `ensureAccBallResizeWatch`'s listener, assert `accBallSyncWidth` is called after `resize`, with debounce | Drop the `orientationchange` listener → red |
+| U-7 count excludes hidden rows | Take the real selector from source, evaluate it on a real DOM, and contrast with "bare `.set-row` counts 4" | Remove `:not([hidden])` → red |
+| U-4 `_accDragReset` has a call site | Source check (definition vs call), recognising the assignment form | — |
+| S-6 read-side cap of 200 | Really run `store.js`, feed 5000 snapshots, assert only 200 come back; pin both ends (199/200/201) | Delete `.slice(0,200)` → red |
+| S-7 two read paths agree | Read the same data through the full KEY and through the progress key, assert `deepEqual`; plus a structural check that `typeof x.id === 'string'` appears exactly once repo-wide | Revert to an inline hand-copied filter → structural check red |
+
+**Why S-7 needs the structural check**: two identical inline filters would also keep the behaviour
+tests green, and the next field addition would miss one side — which is exactly what S-7 said. The
+behaviour test proves "the results agree today"; the structural check proves "there is only one
+implementation". Both are needed.
+
+### ⑥ T-8: existing false greens replaced on a "rewrite only what you touch" basis
+
+Of the 39 tests in the 1.5.2 batch only 3 were behaviour tests; the rest were `read() + assert.match`
+source-string assertions, which are immune to "an equivalent rewrite" and to "the call moved into a
+branch that never executes".
+
+1.5.4 does not attempt a one-shot rewrite (highest risk, lowest return). It converts only the ones it
+actually touches. This release changed:
+
+- **Accordion semantics**: the old criterion was "the source contains `_grpOpen` /
+  `setGrpOpen(page, prev, false)` / `aria-expanded`". The new one clicks twice in jsdom and asserts
+  "after clicking B, A closes automatically", "clicking B again closes B", and "`aria-expanded` and
+  the class stay in sync" — **the semantic difference between an accordion and multi-open drawers is
+  simply not observable through three string assertions**. Mutation: removing "close the previous one
+  before opening the new one" → red.
+
+It also fixed one stale assertion caused by the constant relocation in ③ (`MAX_ATTEMPTS` is now an
+alias to `DownloadLogic`, so a regex expecting a literal number no longer matched).
+
+### ⑦ The numbers this round
+
+- JS tests 593 → 610 (+17: `glass-manifest` 6 + `u-group` 5 + `store-s6-s7` 6)
+- Rust unit tests: 38, unchanged
+- Java tests: **32** (brand new; previously zero)
+- Mutation table: **17 rows**, all measured red, zero false greens
+- Full run: `tests=610 skipped=0` plus `java pass 32`, exit 0
+
+---
+
 ## 1.5.3 — Twenty-seventh Version
 
 - **Track changes no longer retry in a loop when playback stalls**: in some situations the player used to retry every 120 ms and never give up; now it retries at most once and then moves on, so it no longer drains battery or makes the state jump around

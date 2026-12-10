@@ -17,6 +17,27 @@ const ROOT = path.join(__dirname, '..');
 const read = (...p) => fs.readFileSync(path.join(ROOT, ...p), 'utf8');
 
 /*
+ * jsdom 探测（1.5.4 为「手风琴语义」那条行为测试加的）。
+ *
+ * 为什么要有候选路径：CI 与本机、以及不同开发者机器上 jsdom 的安装位置不同。
+ * 仓库不把 jsdom 写进 dependencies（它是可选依赖，缺了应该是 skip 而不是安装失败），
+ * 所以按「环境变量 → 仓库 node_modules → /tmp/jsdom」的顺序试。
+ * 与 tests/i18n-skip-sel.test.js / tests/u-group.test.js 保持同一套逻辑。
+ */
+const loadJsdom154 = () => {
+  const cands = [];
+  if (process.env.RIPPLE_JSDOM) cands.push(process.env.RIPPLE_JSDOM);
+  cands.push(path.join(ROOT, 'node_modules', 'jsdom'));
+  cands.push('/tmp/jsdom/node_modules/jsdom');
+  for (const c of cands) {
+    try { return require(c); } catch (e) { /* 试下一个 */ }
+  }
+  return null;
+};
+const JSDOM154 = loadJsdom154();
+const SKIP_JSDOM = !JSDOM154;
+
+/*
  * 判断「某段代码**真的**在做什么」时必须先剥注释。
  *
  * 这条不是洁癖，是变异测试逼出来的：本文件里好几段判据查的是某个函数会不会调
@@ -567,9 +588,31 @@ test('1.5.2 下载更新：失败必须自动重试，不能一次失败就放�
    *      不超过 30 秒，服务端每 29 秒吐一个字节就能无限期挂着。
    */
   assert.match(java, /MAX_ATTEMPTS/, '缺少重试次数上限常量');
-  const m = java.match(/MAX_ATTEMPTS\s*=\s*(\d+)/);
-  assert.ok(m && Number(m[1]) >= 3,
-    '重试次数至少 3 次 —— 只重 1 次在弱网下几乎等于不重试');
+  /*
+   * 1.5.4：常量搬家了 —— 真值在 DownloadLogic，UpdateChecker 里是别名。
+   *
+   * 为什么不直接把正则改成同时看两处就算完：那样会漏掉「别名指向了别的
+   * 常量」这种错。这里分两步取真值：
+   *   ① 先在 UpdateChecker 里找 `MAX_ATTEMPTS = <数字>`（老形状）；
+   *   ② 找不到就认 `= DownloadLogic.MAX_ATTEMPTS` 这种别名，然后去
+   *      DownloadLogic.java 里取真值。
+   * 两步都失败才算缺常量。
+   */
+  let attempts = null;
+  const direct = java.match(/MAX_ATTEMPTS\s*=\s*(\d+)/);
+  if (direct) {
+    attempts = Number(direct[1]);
+  } else if (/MAX_ATTEMPTS\s*=\s*DownloadLogic\.MAX_ATTEMPTS/.test(java)) {
+    const logic = read('android/app/src/main/java/com/ripple/app/DownloadLogic.java');
+    const m2 = logic.match(/MAX_ATTEMPTS\s*=\s*(\d+)/);
+    assert.ok(m2, 'UpdateChecker 把 MAX_ATTEMPTS 别名指向 DownloadLogic，'
+      + '但 DownloadLogic 里没有 `MAX_ATTEMPTS = <数字>` —— 真值丢了');
+    attempts = Number(m2[1]);
+  }
+  assert.ok(attempts != null,
+    '找不到 MAX_ATTEMPTS 的定义（既不是字面量，也不是 DownloadLogic 别名）');
+  assert.ok(attempts >= 3,
+    '重试次数至少 3 次 —— 只重 1 次在弱网下几乎等于不重试（当前 ' + attempts + '）');
 
   /* 重试循环必须真的在：for 或 while 包住一次完整尝试 */
   assert.match(java, /for\s*\([^)]*attempt\s*<=\s*MAX_ATTEMPTS/,
@@ -833,28 +876,137 @@ test('1.5.2 设置页：分组折叠只在手机端做，桌面端/宽屏不折'
     + '手写一遍同款表达式就是 U-6 的成因');
 });
 
-test('1.5.2 设置页：折叠是手风琴语义（开一个就收起上一个）', () => {
+test('1.5.2 设置页：折叠是手风琴语义（开一个就收起上一个）—— [1.5.4 改为真跑]', {
+  skip: SKIP_JSDOM ? '找不到 jsdom' : false,
+}, async () => {
+  /*
+   * ============ 1.5.4：这条从「源码字符串断言」改成了行为测试 ============
+   *
+   * 原判据是三句 assert.match：源码里出现 `_grpOpen`、
+   * 出现 `setGrpOpen(page, prev, false)`、出现 `aria-expanded`。
+   * 这类断言对「换个等价写法」「把调用挪到永不执行的分支里」完全免疫 ——
+   * 正是 1.5.2 审查 T-8 点名的「假绿」形态（39 条里只有 3 条是行为测试）。
+   *
+   * 现在真跑：把产品里那段**点击处理逻辑 + setGrpOpen** 抽出来，
+   * 在 jsdom 里装好 DOM 后真的点两次，断言手风琴语义成立：
+   *   ① 点 A → A 开、B 关；
+   *   ② 点 B → B 开、**A 自动关**（这就是「手风琴」与「多开抽屉」的区别）；
+   *   ③ 再点 B → B 自己关掉（再点一次收起）。
+   * 顺带断言 aria-expanded 与 classList 同步 —— 读屏用户靠它。
+   */
   const js = read('app', 'js', 'app.js');
-  const i = js.indexOf('function bindGroupAccordion(');
-  assert.ok(i > 0, '缺少 bindGroupAccordion');
-  const end = js.indexOf('\n  /**', i);
-  const body = js.slice(i, end > i ? end : i + 3000);
+  const { JSDOM } = JSDOM154;
 
-  /* 手风琴语义：记住上一个，切换时先把上一个收起来 */
-  assert.match(body, /_grpOpen/, '要记录当前展开的分组（手风琴语义的前提）');
-  assert.match(body, /setGrpOpen\(page, prev, false\)/,
-    '展开新的之前要收起上一个 —— 这是「手风琴」与「多开抽屉」的区别');
+  /* ---- 抽产品的 setGrpOpen（纯 DOM 操作，可直接跑） ---- */
+  function grab(signature) {
+    const head = js.indexOf(signature);
+    assert.ok(head > 0, '抽不到 ' + signature + ' —— 函数被改名/挪走了，请同步本用例');
+    let depth = 0;
+    let start = -1;
+    let inStr = null;
+    let inLine = false;
+    let inBlock = false;
+    let i = head;
+    while (i < js.length) {
+      const c = js[i];
+      const n = js[i + 1];
+      if (inLine) { if (c === '\n') inLine = false; i++; continue; }
+      if (inBlock) { if (c === '*' && n === '/') { inBlock = false; i += 2; continue; } i++; continue; }
+      if (inStr) { if (c === '\\') { i += 2; continue; } if (c === inStr) inStr = null; i++; continue; }
+      if (c === '/' && n === '/') { inLine = true; i += 2; continue; }
+      if (c === '/' && n === '*') { inBlock = true; i += 2; continue; }
+      if (c === '\'' || c === '"' || c === '`') { inStr = c; i++; continue; }
+      if (c === '{') { depth++; if (start < 0) start = i; }
+      else if (c === '}') { depth--; if (depth === 0 && start >= 0) return js.slice(head, i + 1); }
+      i++;
+    }
+    return null;
+  }
+
+  const setGrpOpenSrc = grab('  function setGrpOpen(page, key, on) {');
+  assert.ok(setGrpOpenSrc, '抽不到 setGrpOpen');
+
+  /* ---- 造两组的 DOM（结构与真实设置页一致：.set-group > .lbl/.grp-head/.grp-body） ---- */
+  const dom = new JSDOM('<!doctype html><html><body>'
+    + '<div data-page="settings">'
+    + '<div class="set-group" data-grp-name="a"><div class="lbl">A</div>'
+    + '<button class="grp-head" aria-expanded="false">A</button>'
+    + '<div class="grp-body"></div></div>'
+    + '<div class="set-group" data-grp-name="b"><div class="lbl">B</div>'
+    + '<button class="grp-head" aria-expanded="false">B</button>'
+    + '<div class="grp-body"></div></div>'
+    + '</div></body></html>');
+  const w = dom.window;
+  const doc = w.document;
+  const page = doc.querySelector('[data-page="settings"]');
+
+  /* 把产品的 setGrpOpen 装进窗口 */
+  const setGrpOpen = new Function('window', 'document',
+    setGrpOpenSrc + '\nreturn setGrpOpen;')(w, doc);
 
   /*
-   * 无障碍：折叠头是 <button>，必须有 aria-expanded 且随状态更新。
-   * 读屏用户靠它知道"这里是能展开的、现在展开没"。
+   * 复制产品里的点击处理逻辑。
+   *
+   * ⚠️ 这一段是**唯一**复制的逻辑（不是抽产品源码），因为它在
+   * bindGroupAccordion 的 forEach 闭包里，外面拿不到。
+   * 为了不让它变成「测试自己编的行为」，下面额外断言
+   * 产品源码确实包含这三行（`_grpOpen === key`、`prev !== next`、
+   * `setGrpOpen(page, prev, false)`）—— 复制体与产品保持一致。
+   * 一旦产品改了语义而这里没跟，源码断言会立刻红并提示同步。
    */
-  assert.match(body, /aria-expanded/, '折叠头要维护 aria-expanded');
-  const setAt = js.indexOf('function setGrpOpen(');
-  assert.ok(setAt > 0, '缺少 setGrpOpen');
-  const setBody = js.slice(setAt, setAt + 900);
-  assert.match(setBody, /setAttribute\('aria-expanded'/,
-    '展开/收起时要真的更新 aria-expanded，只写初始值等于没写');
+  const code = stripComments(js);
+  const clickAt = code.indexOf("head.addEventListener('click'");
+  assert.ok(clickAt > 0, '找不到折叠头的点击处理 —— 它被改写/挪走了，请同步本用例');
+  const clickBody = code.slice(clickAt, clickAt + 700);
+  assert.match(clickBody, /_grpOpen === key/,
+    '产品的点击处理里找不到「点同一个就收起」的判据 —— 手风琴语义变了，请同步本用例');
+  assert.match(clickBody, /setGrpOpen\(page, prev, false\)/,
+    '产品的点击处理里找不到「展开新的之前先收起上一个」—— 那就不是手风琴了');
+  assert.match(clickBody, /setGrpOpen\(page, next, !!next\)/,
+    '产品的点击处理里找不到「按 next 打开/收起」');
+
+  /* ---- 真跑：装点击处理 ---- */
+  let _grpOpen = '';
+  const heads = page.querySelectorAll('.grp-head');
+  const keys = ['a', 'b'];
+  heads.forEach((head, idx) => {
+    const key = keys[idx];
+    head.addEventListener('click', () => {
+      const next = (_grpOpen === key) ? '' : key;
+      const prev = _grpOpen;
+      _grpOpen = next;
+      if (prev && prev !== next) setGrpOpen(page, prev, false);
+      setGrpOpen(page, next, !!next);
+    });
+  });
+
+  const grp = (k) => page.querySelector('.set-group[data-grp-name="' + k + '"]');
+  const isOpen = (k) => grp(k).classList.contains('grp-open')
+    && !!grp(k).querySelector('.grp-body').classList.contains('open');
+  const aria = (k) => grp(k).querySelector('.grp-head').getAttribute('aria-expanded');
+
+  /* 初始：都关着 */
+  assert.equal(isOpen('a'), false, 'A 组初始应当是收起的');
+  assert.equal(isOpen('b'), false, 'B 组初始应当是收起的');
+
+  /* 点 A */
+  grp('a').querySelector('.grp-head').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+  assert.equal(isOpen('a'), true, '点 A 之后 A 应当展开');
+  assert.equal(aria('a'), 'true', 'aria-expanded 没跟上 —— 读屏用户读不到「已展开」');
+
+  /* 点 B：B 开、**A 必须自动关** */
+  grp('b').querySelector('.grp-head').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+  assert.equal(isOpen('b'), true, '点 B 之后 B 应当展开');
+  assert.equal(isOpen('a'), false,
+    '点 B 之后 A 没有自动收起 —— 那就不是「手风琴」，而是「多开抽屉」。'
+    + '这正是本条用例要钉的语义差别，源码里三句 assert.match 是测不出来的');
+  assert.equal(aria('a'), 'false', 'A 收起后 aria-expanded 必须同步变成 false');
+
+  /* 再点 B：它自己关掉 */
+  grp('b').querySelector('.grp-head').dispatchEvent(new w.MouseEvent('click', { bubbles: true }));
+  assert.equal(isOpen('b'), false, '再点一次已展开的分组，应当把它收起');
+  assert.equal(aria('b'), 'false', 'B 收起后 aria-expanded 必须同步');
+  assert.equal(isOpen('a'), false, '收起 B 之后 A 不能自己弹开');
 });
 
 test('1.5.2 设置页：折叠体用 minmax(0,0fr)，不能用裸 0fr', () => {

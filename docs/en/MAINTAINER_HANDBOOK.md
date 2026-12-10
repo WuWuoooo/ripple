@@ -500,6 +500,9 @@ versions try to `import` a directory.
 | `release-1.5.0.test.js` | 61 | Comment threads/replies, detail skeleton, clear-on-scroll lyrics, settings preview, online equalizer, lexer nested templates (1.5.0) |
 | `release-1.5.2.test.js` | 40 | The 1.5.2 five/six-round repairs (silent-playback causes, accordion headers, glass drag, AudioContext resume, download retry shell) + the 1.5.2 review guards (1.5.2) |
 | `release-1.5.3.test.js` | 31 | Identification cancel (runs the real `recognize.js`), A-1 retries exactly once + its own mutation self-proof, A-5 track-switch window, A-7 `interrupted` resume (1.5.3) |
+| `glass-manifest.test.js` | 6 | Two-way reconciliation of the **six** glass manifests (`SURFACES` ↔ base.css main chain / `@supports` / `will-change` / `lg-off` / `perf-low`); one missing entry turns it red (1.5.4) |
+| `u-group.test.js` | 5 | Behaviour guards for U-2/U-3/U-4/U-5/U-7, all **running the real product functions** (function body extracted, real pointer events driven in jsdom) (1.5.4) |
+| `store-s6-s7.test.js` | 6 | S-6 read-side cap of 200 and S-7's two read paths agreeing (runs the real `store.js` plus a single-source structural check) (1.5.4) |
 | **`accordion-collapse-height.test.js`** | **2** | **Real browser checks that accordions collapse to exactly 0 and never freeze mid-way** (1.5.0, needs Chrome) |
 | `lazy-identify-engine.test.js` | 11 | Lazy identify engine: the three scripts stay but become type=text/plain, loader sits after the tags, async=false, 12 s fallback, and startup must not depend on window.Recognize (1.5.1) |
 | **`desktop-ui-700.test.js`** | **3** | **Real browser measures the hero heading vs. cover geometry** (1.4.6, needs Chrome) |
@@ -508,6 +511,18 @@ versions try to `import` a directory.
 
 > The **counts** in this table are now machine-checked: `node scripts/test-count.js --check`
 > compares every row against `^test(` in `tests/*.test.js` and fails on drift. The **order**
+**There is also a separate set of Java tests (not in the table above, and not counted in the JS totals)**:
+
+| File | Count | What it covers |
+|---|---|---|
+| `tests/java/DownloadLogicTest.java` | 32 | The D-1–D-7 Java-layer guards: stall criterion (including trickle), failure classification by type, and the watchdog really calling `disconnect()` (1.5.4, needs JDK 17+) |
+
+It is run by `tests/java/run-java-tests.sh`, which `tests/run.sh` calls after the node section
+(no JDK → warn and skip, without failing the node suite). It exercises the very criteria the product
+runs — which is why 1.5.4 extracted the stall criterion and failure classification out of
+`UpdateChecker` (it extends `android.app.Activity`, so a plain JVM cannot instantiate it) into the
+dependency-free `DownloadLogic`. The tests therefore exercise the product code, not stubs.
+
 > and the "What it guards" text are still maintained by hand — the script only owns numbers.
 > That happened because 1.5.2's review caught the same table drifting twice over: it still
 > said 58 for `release-1.5.0.test.js` (actually 60) and had no row at all for
@@ -849,7 +864,7 @@ It now fails explicitly with `kind='no-data'`.
     during the 1.4.0 retro: mechanically moving one 104-line section into its own file dropped
     `RippleApp`'s members from 24 to **0** and left the page half-dead, while all 256 tests of that
     time stayed **green** — removing the guardrails is far more dangerous than removing the code.)
-11. **No coverage measurement**: 593 + 38 tests (the **live** count during 1.5.3 development; `node scripts/test-count.js --fix` recomputes it. Historical: 555 + 38 at 1.5.2 release, 514 + 38 at 1.5.1, 503 + 38 at 1.5.0, 439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1), but no line-coverage metric; it is held up by the culture
+11. **No coverage measurement**: 610 + 38 tests, **plus 32 Java tests** (`tests/java/`, requires a JDK, run by the Java section of `tests/run.sh`). This is the **live** count during 1.5.4 development; `node scripts/test-count.js --fix` recomputes it. Historical: 593 + 38 at 1.5.3 release, 555 + 38 at 1.5.2, 514 + 38 at 1.5.1, 503 + 38 at 1.5.0, 439 + 38 at 1.4.6, 422 + 38 at 1.4.5, 327 + 38 at 1.4.1, but no line-coverage metric; it is held up by the culture
     of "every fix ships with a case that would go red".
 12. **Windows desktop loopback is unverified on hardware** (1.4.0): `audio_capture.rs` explicitly returns
     `Unsupported` on Windows and the frontend's `listen()` falls back to the web-layer microphone by kind

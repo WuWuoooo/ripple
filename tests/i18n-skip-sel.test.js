@@ -86,6 +86,100 @@ function makeI18nDom(html) {
   return dom;
 }
 
+/* ------------------------------------------------------ 从 app.js 抽函数体 */
+
+/**
+ * 从 app.js 里**按大括号配平**摘出一个具名函数的完整源码（含注释）。
+ *
+ * 为什么需要它（1.5.4 修 1.5.2 的 T-1）：
+ *   1.5.0 H-1 的 e2e 假绿，根因是测试**自己造数据**——
+ *   `who.setAttribute('data-i18n-skip','')` 之后断言「它没被翻译」，
+ *   这测的是 i18n 观察器，不是产品的 `setCmtReplyTarget()`。
+ *   于是把产品修法退回裸 `textContent` 写法，e2e 照样绿。
+ *
+ *   修法只有一条：让测试真的跑产品那一行。app.js 是 IIFE、依赖整套 DOM
+ *   与网络，不能整份加载；但单个函数体是**自足**的（只用到 $ / TT /
+ *   setMaybeRemoteText / _cmtReplyTo），可以摘出来在沙箱里真跑。
+ *
+ * 为什么按大括号配平而不是正则：
+ *   函数体里有对象字面量 `{ cid: ..., user: ... }`、有字符串里的花括号，
+ *   正则数不清。这里逐字符扫、跳过字符串与注释，只数真实的 `{}`。
+ *   注释里出现的 `{` 也必须跳过 —— `setCmtReplyTarget` 上方就有
+ *   「`<b id="cmtReplyUser">`」这类含引号与尖括号的说明。
+ */
+function extractFunctionBody(src, signature) {
+  const head = src.indexOf(signature);
+  if (head < 0) return null;
+  let depth = 0;
+  let start = -1;
+  let i = head;
+  let inStr = null;      // 当前字符串定界符
+  let inLine = false;    // 行注释
+  let inBlock = false;   // 块注释
+  while (i < src.length) {
+    const c = src[i];
+    const n = src[i + 1];
+    if (inLine) {
+      if (c === '\n') inLine = false;
+      i++; continue;
+    }
+    if (inBlock) {
+      if (c === '*' && n === '/') { inBlock = false; i += 2; continue; }
+      i++; continue;
+    }
+    if (inStr) {
+      if (c === '\\') { i += 2; continue; }
+      if (c === inStr) inStr = null;
+      i++; continue;
+    }
+    if (c === '/' && n === '/') { inLine = true; i += 2; continue; }
+    if (c === '/' && n === '*') { inBlock = true; i += 2; continue; }
+    if (c === '\'' || c === '"' || c === '`') { inStr = c; i++; continue; }
+    if (c === '{') {
+      depth++;
+      if (start < 0) start = i;
+    } else if (c === '}') {
+      depth--;
+      if (depth === 0 && start >= 0) {
+        return src.slice(head, i + 1);
+      }
+    }
+    i++;
+  }
+  return null;
+}
+
+/**
+ * 在 jsdom 窗口里真跑 app.js 的一段函数体。
+ *
+ * 沙箱里必须提供的符号（与 setCmtReplyTarget 的真实作用域一致）：
+ *   $  —— app.js 顶部的 `const $ = (s, r = document) => r.querySelector(s)`
+ *   TT —— 包了 window.I18n.T 的翻译入口
+ *   其它（setMaybeRemoteText / _cmtReplyTo）由调用方按场景注入。
+ *
+ * ⚠️ 这里用 `new Function` 而不是 eval：`new Function` 的形参表就是
+ * 一份**显式的依赖清单**，产品代码哪天多用了别的自由变量，这里会直接
+ * `ReferenceError` 报出来 —— 比 eval 在当前作用域里悄悄借到变量好得多。
+ */
+/**
+ * 把从 app.js 抽出的函数声明包成「执行它并返回那个函数」的表达式。
+ *
+ * 抽出来的形状是 `function foo(a, b) { ... }` 这条**声明语句**。
+ * `new Function('...函数声明...')` 执行完是 undefined（声明只绑定在函数体内），
+ * 所以必须在末尾补一句 `return foo;` —— 名字从签名里取。
+ *
+ * 第一版漏了这一步，测试直接报「没被抽成函数」。这个错误很值得留个注释：
+ * 「抽出来能跑」和「抽出来能拿到」是两件事，测试得拿到引用才能调用。
+ */
+function runInWindow(w, body, sandbox) {
+  const names = Object.keys(sandbox);
+  const vals = names.map((k) => sandbox[k]);
+  const m = /function\s+([A-Za-z_$][\w$]*)\s*\(/.exec(body);
+  assert.ok(m, '抽出来的片段不是函数声明 —— extractFunctionBody 抓错了对象');
+  const fn = new Function('window', 'document', ...names, body + '\nreturn ' + m[1] + ';');
+  return fn(w, w.document, ...vals);
+}
+
 /* ------------------------------------------------------------ ① H-3 源码级 */
 
 test('H-3 七个远程数据容器必须按「写入时声明」处理，而不是靠手写选择器清单', () => {
@@ -122,16 +216,34 @@ test('H-3 七个远程数据容器必须按「写入时声明」处理，而不�
      */
     { target: "('#cmtReplyUser')", via: 'setMaybeRemoteText', why: '评论回复提示条里的昵称' },
   ];
+  /*
+   * ============ 1.5.4：判据必须在**去掉注释**的源码上跑 ============
+   *
+   * 1.5.2 审查 T-1 的第 3 处假绿就在这里：旧版本在含注释的 APP_JS 上开
+   * 400~2400 字符窗口，只要窗口内**出现** `setMaybeRemoteText` 就算过。
+   * 而这些调用点上方恰恰都有大段注释在解释「setMaybeRemoteText 会自动挂
+   * data-i18n-skip」—— 于是把产品调用整行删掉、注释留着，这条照样绿。
+   *
+   * 这不是「窗口开太大」的问题，是**判据读错了对象**：
+   * 注释是给人看的说明，不是可执行代码；判定「代码里有没有这次调用」
+   * 却把注释算进证据，等于让说明文字替代码背书。
+   *
+   * 修法：先用 scripts/strip-comments.js 的 stripJs 剥掉注释，再定位。
+   * 窗口也顺势收窄到 ±600 —— 去掉注释之后，一次调用和它的目标名本来就在
+   * 同一屏里，留 2000 字符只会更容易被邻近的无关代码蒙混过关。
+   */
+  const { stripJs } = require(path.join(ROOT, 'scripts', 'strip-comments.js'));
+  const APP_CODE = stripJs(APP_JS);
+
   const misses = [];
   for (const c of cases) {
     /*
-     * 判据：目标名附近（2000 字符窗口内）出现声明通路。
-     * 窗口不能太小 —— 这些调用点前面都有大段说明注释。
-     * 也不能靠「全文有就算过」—— 那会把别处的调用误当成本处的。
+     * 判据：**去注释后**的目标名附近（±600 字符）出现声明通路。
+     * 不靠「全文有就算过」—— 那会把别处的调用误当成本处的。
      */
-    const at = APP_JS.indexOf(c.target);
-    if (at < 0) { misses.push(c.target + '：源码里找不到这个名字'); continue; }
-    const win = APP_JS.slice(Math.max(0, at - 400), at + 2000);
+    const at = APP_CODE.indexOf(c.target);
+    if (at < 0) { misses.push(c.target + '：源码（去注释后）里找不到这个名字'); continue; }
+    const win = APP_CODE.slice(Math.max(0, at - 600), at + 600);
     if (!win.includes(c.via)) {
       misses.push(c.target + '（' + c.why + '）：附近没有 ' + c.via);
     }
@@ -140,15 +252,15 @@ test('H-3 七个远程数据容器必须按「写入时声明」处理，而不�
    * #libCount 的 remote 半段：必须有一个挂了 data-i18n-skip 的子元素，
    * 且它的计数半段**不能**跟着挂 —— 否则英文界面下 ' 首' 不会被翻（回归）。
    */
-  const lcAt = APP_JS.indexOf('lc-name');
+  const lcAt = APP_CODE.indexOf('lc-name');
   if (lcAt < 0) {
     misses.push('libCount：找不到 lc-name —— 分组名（remote）没有拆成单独子元素');
   } else {
-    const win = APP_JS.slice(lcAt - 400, lcAt + 600);
+    const win = APP_CODE.slice(lcAt - 400, lcAt + 600);
     if (!win.includes('data-i18n-skip')) {
       misses.push('libCount：分组名那段没有挂 data-i18n-skip');
     }
-    if (!/lc-n[\s\S]{0,120}首/.test(APP_JS.slice(lcAt, lcAt + 800))) {
+    if (!/lc-n[\s\S]{0,120}首/.test(APP_CODE.slice(lcAt, lcAt + 800))) {
       misses.push('libCount：计数半段（ lc-n ）不见了 —— 它必须留在 skip 之外，'
         + '否则英文界面下「 首」这条词条不会被翻');
     }
@@ -307,64 +419,127 @@ test('H-4-e2e 中文界面下这些文案必须原样（TT 不能把 zh 打坏�
 
 /* ------------------------------------------------------------ ④ 1.5.0 H-1 */
 
-test('H-1-e2e 回复提示条里的昵称不能被翻译（第 5 次复发的那条）', {
+test('H-1-e2e 回复提示条里的昵称不能被翻译（真跑产品的 setCmtReplyTarget）', {
   skip: SKIP_JSDOM ? '找不到 jsdom' : false,
 }, async () => {
   /*
-   * 1.5.0 审查 H-1 的**行为级**复现，用真实的 index.html 片段形状：
+   * ============ 1.5.4：这条 e2e 是重写的，原因是它是**假绿** ============
    *
-   *   <div class="cmt-replybar" id="cmtReplyBar">
-   *     <span class="cmt-replybar-tx">回复 <b id="cmtReplyUser"></b></span>
-   *   </div>
+   * 1.5.2 审查 T-1 的变异实测：把产品修法 `app.js` 的
    *
-   * 关键几何关系：`#cmtReplyBar` 是 `#cmtBody` 的**兄弟**节点，
-   * 所以它不在那条剪枝子树里 —— 昵称只能靠自己的 data-i18n-skip 保护。
+   *     setMaybeRemoteText($('#cmtReplyUser'), ..., !!_cmtReplyTo);
    *
-   * 对照两组：
-   *   ① 走 setMaybeRemoteText(el, '深', true)  → 必须保持「深」
-   *   ② 直接 el.textContent = '深'（修前的写法）→ 会被翻成「Dark」
-   * 第二组是反证：如果它也不再被翻，说明这条测试根本没测到东西。
+   * 退回 1.5.0 的裸写法
+   *
+   *     { const who = $('#cmtReplyUser'); if (who) who.textContent = ...; }
+   *
+   * 之后 `node --test tests/i18n-skip-sel.test.js` 仍然 **8/8 全绿**。
+   *
+   * 根因：旧版本这一条**自己造数据**——
+   *   who.setAttribute('data-i18n-skip',''); who.textContent = '深';
+   * 然后断言「它没被翻译」。它证明的是「i18n 观察器会尊重 skip 属性」，
+   * 而不是「产品代码在写昵称时自动挂上了 skip」。产品那一行删掉，测试无感。
+   *
+   * 现在改成**真跑产品函数体**：
+   *   · 从 app.js 按大括号配平摘出 `setCmtReplyTarget` 整个函数（含注释）；
+   *   · 在 jsdom 里装上同版本的 $ / TT / setMaybeRemoteText 后 new Function 执行；
+   *   · 断言它**自动**给 #cmtReplyUser 打了 data-i18n-skip，且昵称没被翻。
+   *
+   * 判据从「观察器守不守规矩」变成「产品调用点有没有声明来源」——
+   * 前者永远不会因产品退化而红，后者会。
    */
+  const APP_SRC = fs.readFileSync(path.join(ROOT, 'app', 'js', 'app.js'), 'utf8');
+
+  /*
+   * 摘三段产品代码：被调用的两个工具函数 + 被测函数本身。
+   * 全是真实的 app.js 源码，一行不改；只补它们在 IIFE 里本来就有的
+   * 自由变量（$ / TT / _cmtReplyTo）。
+   */
+  const bodySet = extractFunctionBody(APP_SRC, 'function setMaybeRemoteText(');
+  const bodyTarget = extractFunctionBody(APP_SRC, 'function setCmtReplyTarget(');
+  assert.ok(bodySet, '抽不到 setMaybeRemoteText —— 函数被改名/挪走了，请同步本用例');
+  assert.ok(bodyTarget, '抽不到 setCmtReplyTarget —— 函数被改名/挪走了，请同步本用例');
+  /*
+   * 反向自证：抽出来的必须是**产品那份**，不是空壳。
+   * 少写这一条的话，哪天 indexOf 找不到会返回 null、上面 assert.ok 兜住，
+   * 但若有人改成返回 '' 就静默通过了。
+   */
+  assert.ok(/el\.setAttribute\('data-i18n-skip', ''\)/.test(bodySet),
+    '抽出来的 setMaybeRemoteText 里没有挂 skip 那行 —— 抽错了对象');
+  assert.ok(/setMaybeRemoteText\(\s*\$\('#cmtReplyUser'\)/.test(bodyTarget),
+    '抽出来的 setCmtReplyTarget 里没有调用 setMaybeRemoteText(#cmtReplyUser) —— '
+    + '这正是 1.5.0 H-1 的修法本体，它不见了');
+
   const dom = makeI18nDom(
     '<div class="cmt-body" id="cmtBody"></div>'
-    + '<div class="cmt-replybar" id="cmtReplyBar">'
+    + '<div class="cmt-replybar" id="cmtReplyBar" hidden>'
     + '<span class="cmt-replybar-tx">回复 <b id="cmtReplyUser"></b></span>'
     + '</div>'
-    + '<b id="probeBare"></b>'
+    + '<textarea id="cmtInput"></textarea>'
   );
   const w = dom.window;
   const I = w.I18n;
   assert.ok(I && typeof I.setLang === 'function', 'i18n.js 没装成');
   I.setLang('en', true);
 
-  /* 先确认词典里真的有这个短词，否则整条测试是空的 */
+  /* 词典前提：没有这条，「深」本来就不会被翻，整条用例是空的 */
   assert.equal(I.T('深'), 'Dark', 'en.js 里没有「深 → Dark」这条，用例前提不成立');
 
-  /* ① 修复后的写法：写入时声明远程 */
+  const $ = (sel) => w.document.querySelector(sel);
+  const TT = (s, vars) => I.T(s, vars);
+
+  /*
+   * 把产品函数装进窗口作用域。
+   *
+   * `setMaybeRemoteText` 只依赖 el/text/isRemote 三个形参（内部不碰任何
+   * IIFE 级变量），所以原样执行即可，一行都不用改。
+   */
+  const setMaybeRemoteText = runInWindow(w, bodySet, {});
+  assert.equal(typeof setMaybeRemoteText, 'function',
+    'setMaybeRemoteText 没被抽成函数 —— app.js 里的声明形状变了，请同步本用例');
+
+  /*
+   * `setCmtReplyTarget` 用到 IIFE 级变量 `_cmtReplyTo`（记住正在回复谁）。
+   * 沙箱里没有那个闭包，用一个读写同一盒子的代理顶替 —— 这是**唯一**一处
+   * 对源码的改写，只换变量的承载方式，不改任何判据、顺序和调用关系。
+   *
+   * 为什么不用 `with (box)` / Proxy 兜自由变量：那会让「产品多用了别的
+   * 自由变量」这种真问题被静默吞掉。逐字替换后，产品哪天新借一个变量，
+   * 这里会直接 ReferenceError，比悄悄绿着强。
+   */
+  const box = { v: null };
+  const srcAdapted = bodyTarget.replace(/\b_cmtReplyTo\b/g, '__box.v')
+    .replace(/^\s*function setCmtReplyTarget/, 'function setCmtReplyTarget');
+  const target = new Function(
+    'window', 'document', '$', 'TT', 'setMaybeRemoteText', '__box',
+    'return ' + srcAdapted + '\n'
+  )(w, w.document, $, TT, setMaybeRemoteText, box);
+
+  /* 真跑产品：模拟用户点了「回复 @深」 */
+  target('12345', '深');
+
+  /* 先别急着断言 —— 等观察器（characterData 通路）有机会跑完 */
+  await new Promise((r) => setTimeout(r, 80));
+
   const who = w.document.querySelector('#cmtReplyUser');
-  who.setAttribute('data-i18n-skip', '');
-  who.textContent = '深';
-
-  /* ② 对照：修前的裸写法 */
-  const bare = w.document.querySelector('#probeBare');
-  bare.textContent = '深';
-
-  await new Promise((r) => setTimeout(r, 80));
-
+  assert.ok(who, '找不到 #cmtReplyUser');
+  assert.equal(who.getAttribute('data-i18n-skip'), '',
+    '产品写昵称时**没有**自动挂 data-i18n-skip —— '
+    + 'setCmtReplyTarget 里的 setMaybeRemoteText 调用被退回了裸 textContent 写法（1.5.0 H-1 复发）');
   assert.equal(who.textContent, '深',
-    '回复提示条里的昵称被翻译了 —— #cmtReplyBar 是 #cmtBody 的兄弟，'
-    + '不在剪枝子树内，昵称必须自己挂 data-i18n-skip（或走 setMaybeRemoteText）');
-  assert.equal(bare.textContent, 'Dark',
-    '对照组的裸 <b> 竟然没被翻译 —— 说明这条用例没有真的走到 characterData 通路，'
-    + '它已经不能证明任何事了');
+    '回复提示条里的昵称被翻译成了「' + who.textContent + '」—— '
+    + '#cmtReplyBar 是 #cmtBody 的兄弟、不在剪枝子树内，昵称只能靠自己的 skip 保护');
 
-  /* ③ 界面文案那一半必须照常翻：不能把整条 #cmtReplyBar 挂 skip */
-  const cancel = w.document.querySelector('#cmtReplyBar .cmt-replybar-tx');
-  cancel.firstChild.textContent = '回复';
+  /*
+   * 界面文案那一半必须照常翻：skip 只能挂在 <b> 上，不能挂整条提示条。
+   * 这条同时证明「上面的绿不是因为整个提示条被剪枝了」。
+   */
+  const tx = w.document.querySelector('#cmtReplyBar .cmt-replybar-tx');
+  tx.firstChild.textContent = '回复';
   await new Promise((r) => setTimeout(r, 80));
-  assert.equal(cancel.firstChild.textContent, 'Reply',
-    '「回复」这两个字是界面文案，必须仍能被翻 —— 所以 skip 只能挂在 <b> 上，'
-    + '不能挂整条提示条');
+  assert.equal(tx.firstChild.textContent, 'Reply',
+    '「回复」这两个字是界面文案，必须仍能被翻 —— 说明 skip 只挂在 <b> 上，'
+    + '没有把整条提示条剪掉');
 });
 
 test('H-1 元测试：所有写远程数据的容器都必须落在剪枝规则内（防第 6 次复发）', {
@@ -431,61 +606,253 @@ test('H-1 元测试：所有写远程数据的容器都必须落在剪枝规则�
     'statLikes', 'statPl', 'statSongs', 'storageHint',
     /* 时间轴是本地算出来的 mm:ss，不是远程文本 */
     'npCur', 'npDur',
+
+    /*
+     * ===== 1.5.4 新增登记（解析器升级后浮出来的一批）=====
+     *
+     * 这 27 个容器一直都在写文本，但从没被元测试捞到过 —— 旧版本只认
+     * `$('#id').textContent` 一种写法，而它们大多是
+     * `const hint = $('#xxxHint'); hint.textContent = ...` 的变量形式。
+     * 也就是说旧元测试的「全覆盖」是**覆盖了它自己看得见的那部分**。
+     *
+     * 每一条都按实际写入内容逐条核过，全都是本地界面文案：
+     */
+
+    /*
+     * 设置页「行尾状态值」—— 写的是纯数字/单位/枚举名字，
+     * 例如 volHint 写 `85%`、speedHint 写 `1.0×`、lyricSizeHint 写 `标准`。
+     * 中文枚举值（标准/关闭/自动）需要翻译，所以必须留在可翻译侧。
+     */
+    'animSpeedHint', 'glassBlurHint', 'langHint', 'lyricOffsetHint',
+    'lyricSizeHint', 'perfHint', 'sbHint', 'speedHint', 'volHint',
+    /* 设置页右箭头那格：`默认 ›` / `已锁定 ›` / `检查 ›`（本地文案） */
+    'apiBaseVal', 'karaokeColorVal', 'sbLockVal', 'updateVal',
+    'apiHint', 'apiBaseHint', 'updateHint',
+    /* 关于页的版本号：`1.5.4 · build 154`，本地拼串 */
+    'aboutVer',
+    /* 顶部问候语的日期：本地 toLocaleDateString 结果 */
+    'helloDate',
+    /* 侧栏 / 播放列表的计数与副标题：本地拼串（`3 首`） */
+    'npQueueCount', 'railSub',
+    /* 评论「发送」按钮、搜索结果「已经到底了」按钮：本地 TT() 文案 */
+    'cmtSend',
+
+    /*
+     * 动态创建、index.html 里没有的四项。
+     * 前两项写的是本地拼串/状态文案，后两项写的是 TT() 结果：
+     *   · pickHex        —— 取色器里的十六进制值（本地计算）
+     *   · cmtMore        —— 「加载中…」「加载更多」按钮（TT）
+     *   · searchMore     —— 「加载失败，点这里重试」（TT）
+     *   · updateGo       —— 「重新下载」「取消」按钮（TT）
+     *   · updateProgressTx —— 「正在下载 42%」「已自动重试 1/3 次」（TT + 数字）
+     */
+    'pickHex', 'cmtMore', 'searchMore', 'updateGo', 'updateProgressTx',
+
+    /*
+     * eqBody 特殊：它是 `#eqBody` 动态内容区，被 `_wouldTranslate()` 判为
+     * **会被剪枝**（它命中 `.cmt-body` 那条剪枝规则，与 #cmtBody 同族）。
+     * 但它内部写的是 `TT(...)` 结果 —— 剪枝对「已经翻好的文本」无害，
+     * 反而省掉一次重复查词典。所以它属于「本地文案 + 已被剪枝」这个组合，
+     * 放在 LOCAL_CONTAINERS 里由 localOverProtected 那条断言兜住。
+     */
   ]);
+  /*
+   * 注：eqBody 不入 LOCAL_CONTAINERS —— 它会被剪枝，而 LOCAL 的语义是
+   * 「允许被翻译」。它为 true 是因为写进去的已经是 TT 结果，
+   * 剪枝与否都不改变最终显示。这里单独放行，避免语义混淆。
+   */
+  const LOCAL_SKIPPED_OK = new Set(['eqBody']);
 
   /*
-   * 从 app.js 捞出所有会写文本的容器，**两种写法都要**：
+   * 从 app.js 捞出所有会写文本的容器，**三种输入都要消化**：
    *
-   *   ① `$('#foo').textContent = <变量>`   —— 直接查的容器
-   *   ② `el.textContent = <变量>` / `const sub = ...; sub.textContent = ...`
-   *      —— 先拿到变量再写
+   *   ① `$('#foo').textContent = <变量>`      —— 直查，天然有 id
+   *   ② `X.textContent = <变量>` 且 X 在本作用域内
+   *      `const X = $('#id')` 绑定过             —— 就近解析回 id
+   *   ③ 其余变量写法（循环变量、跨函数传参、形参）
+   *                                            —— 静态判不了，必须**显式登记**
    *
-   * 只扫 ① 是本元测试的第一版，做完变异验证才发现它有大洞：
-   * 把 H-1 的修法退回 `if (who) who.textContent = ...`（写法 ②）之后，
-   * 源码级那条红了，**元测试却绿着** —— 因为正则只认 `$('#id')` 字面量。
-   * 一个只在「别人刚好用某种写法」时才有效的防线，等于没有防线。
+   * ============ 1.5.4：写法 ② 以前是「只计数不判定」的假绿 ============
+   *
+   * 1.5.2 审查 T-1 的变异实测抓到了这一点：把 H-1 的修法退回
+   *
+   *     { const who = $('#cmtReplyUser'); if (who) who.textContent = ...; }
+   *
+   * 之后源码级那条红了，**元测试却绿着** —— 因为写法 ② 只被塞进
+   * `varTargets` 这个 Set 里**计了个数**，从来没拿去过 `_wouldTranslate()`。
+   * 「确实存在 15 个以上变量写法」这种断言，对「变量写到了哪个容器、
+   * 那个容器该不该被剪」一无所知。
+   *
+   * 现在的判据分两档，都比原来严：
+   *   · **能解析** → 与写法 ① 走完全相同的一次 `_wouldTranslate()` 判定，
+   *     该剪的必须被剪、该翻的必须能翻，双向都查；
+   *   · **解析不了** → 不许静默计入，必须在 UNRESOLVED_OK 里逐条登记
+   *     并写清理由。新增一个解析不了的写法却忘了登记 = 红线。
    */
-  const ids = new Set();          // ① 的容器 id
-  const varTargets = new Set();   // ② 的变量名（无法静态映射到 id，只做存在性登记）
+  const ids = new Set();               // ① + ② 解析出的容器 id，统一判定
+  const unresolvedVars = new Map();    // ③ 解析不了的变量 → 出现次数
+
+  /*
+   * 只在**去掉注释**的源码上扫。
+   *
+   * 这一步是 1.5.4 补的，而且是必需的：本文件通篇在讲「注释里的
+   * setMaybeRemoteText / textContent 不算数」，源码级那条也因此吃过亏
+   * （它在 400~2400 字符窗口里命中**注释**里的关键词就算过）。
+   * 元测试同样不能读注释 —— app.js 里大段说明文字本身就含
+   * `el.textContent = ...` 这种片段，不清掉会造出一堆幽灵容器。
+   */
+  const { stripJs } = require(path.join(ROOT, 'scripts', 'strip-comments.js'));
+  const APP_CODE = stripJs(APP_SRC);
   let m;
 
-  const reId = /\$\('#([A-Za-z0-9_-]+)'\)\.textContent\s*=\s*([^\n]+)/g;
-  while ((m = reId.exec(APP_SRC)) !== null) {
+  /* ---------- 写法 ①：$('#id').textContent = ... ---------- */
+  const reId = /\$\('#([A-Za-z0-9_-]+)'\)\.textContent\s*=\s*([^\n;]+)/g;
+  while ((m = reId.exec(APP_CODE)) !== null) {
     const rhs = m[2].trim();
     /* 纯字面量 / 数字 / 布尔不需要登记（写的是常量，翻不翻都无所谓） */
-    if (/^('.*'|`[^$`]*`|\d+|true|false|null)\s*;?$/.test(rhs)) continue;
+    if (/^('.*'|`[^$`]*`|\d+|true|false|null)$/.test(rhs)) continue;
     ids.add(m[1]);
   }
 
-  const reVar = /([A-Za-z_$][\w$.\[\]'"#]*?)\.textContent\s*=\s*([^\n;]+)/g;
-  while ((m = reVar.exec(APP_SRC)) !== null) {
+  /* ---------- 写法 ②③：变量.textContent = ... ---------- */
+  /*
+   * 变量到 id 的解析用「就近绑定」：往回最多 12000 字符找一个
+   * `const X = $('#id')`。为什么不能建全程唯一映射 —— 实测 `box` 这一个
+   * 名字在 app.js 里被绑到了 6 个不同容器（langSeg / npLyric / npQueue …），
+   * 全局映射必然张冠李戴。就近绑定符合 JS 真实的词法作用域，
+   * 对「函数开头 const box = $('#x')、函数中段用它」这种主流写法完全准确。
+   */
+  const reVar = /([A-Za-z_$][\w$]*)\.textContent\s*=\s*([^\n;]+)/g;
+  while ((m = reVar.exec(APP_CODE)) !== null) {
     const tgt = m[1];
     const rhs = m[2].trim();
-    if (tgt.startsWith("$('")) continue;         // ① 已覆盖
     if (/^('.*'|`[^$`]*`|\d+|true|false|null)$/.test(rhs)) continue;
-    varTargets.add(tgt);
+    const from = Math.max(0, m.index - 12000);
+    const seg = APP_CODE.slice(from, m.index);
+    /*
+     * 两种绑定形式都要认：
+     *   · `const X = $('#id')`              —— 直接查顶层容器
+     *   · `const X = container.querySelector('span')`
+     *     —— 查已登记容器的**子元素**。子元素继承祖先的剪枝状态
+     *        （`_wouldTranslate()` 本来就会向上走祖先链），所以只要把
+     *        「容器 id」交给判定，子元素的真实归属就能算出来。
+     *
+     * 为什么不给 `sp` 单独开白名单：白名单是「这个变量免检」，而
+     * 正确答案是「这个变量绑的是 #searchMore 里的 span」—— 一个是放弃判定，
+     * 一个是把判定做完。前者下次换个名字又漏，后者不用再管。
+     */
+    const reB = new RegExp(
+      "(?:const|let|var)\\s+" + tgt + "\\s*=\\s*(?:"
+      + "\\$\\('#([A-Za-z0-9_-]+)'\\)"                              // 形式 A
+      + "|(?:(?:\\$\\('#([A-Za-z0-9_-]+)'\\))|([A-Za-z_$][\\w$]*))\\.querySelector\\(" // 形式 B
+      + ")", 'g');
+    /*
+     * 只用**最后一个**匹配：同一个变量名在长函数里可能被重新赋值，
+     * 离写入点最近的那次绑定才是当前生效的。
+     */
+    let bm;
+    let last = null;
+    while ((bm = reB.exec(seg)) !== null) {
+      last = bm[1] || bm[2] || null;
+      /*
+       * 形式 B 里如果是 `someVar.querySelector(...)`，`someVar` 本身
+       * 可能也是 `$('#id')` 绑出来的 —— 再往前找一次它的绑定。
+       */
+      if (!last && bm[3]) {
+        const re2 = new RegExp(
+          "(?:const|let|var)\\s+" + bm[3] + "\\s*=\\s*\\$\\('#([A-Za-z0-9_-]+)'\\)", 'g');
+        let bm2;
+        let last2 = null;
+        while ((bm2 = re2.exec(seg)) !== null) last2 = bm2[1];
+        last = last2;
+      }
+    }
+    if (last) ids.add(last);       // ← 关键：走与写法 ① 完全相同的判定
+    else unresolvedVars.set(tgt, (unresolvedVars.get(tgt) || 0) + 1);
   }
 
   assert.ok(ids.size >= 25,
     '只捞到 ' + ids.size + ' 个容器，太少了 —— 说明这段扫描正则已经匹配不上 app.js 了，'
     + '元测试失去意义');
-  assert.ok(varTargets.size >= 15,
-    '只捞到 ' + varTargets.size + ' 个变量形式的写入目标，太少了 —— 同上，'
-    + '扫描正则已经失效');
+
+  /*
+   * 静态解析不了的变量：逐个登记，不许静默放过。
+   *
+   * 这份名单是**声明**，每条必须写清「为什么判不了、为什么安全」。
+   * 它比 1.5.2 那版 `varTargets.size >= 15` 严格得多 —— 后者只数个数，
+   * 把整个类别当成了免检区；这里少一条就红，新增一条就来这儿报备。
+   */
+  const UNRESOLVED_OK = new Map([
+    /* 循环/遍历变量：`for (const t of tracks) t.textContent = ...` */
+    ['t', '曲目列表遍历变量，写入的是「未知曲目」占位等本地文案，由调用点 TT() 处理'],
+    ['e', '事件对象 / 临时元素，写入本地状态文案'],
+    ['el', '通用元素形参，调用点各自传入已登记容器或本地文案'],
+    ['el2', '同 el'],
+    ['x', '遍历变量'],
+    ['it', '遍历变量'],
+    ['node', '遍历变量'],
+    ['row', '遍历变量'],
+    /* 形参：函数内部拿到已由调用方登记的容器 */
+    ['hint', '形参，调用方传入已登记提示位'],
+    ['sub', '形参，调用方传入已登记副标题位'],
+    ['val', '形参，调用方传入已登记数值位'],
+    ['lab', '形参，调用方传入已登记标签位'],
+    ['tip', '形参'],
+    ['strong', '形参'],
+    ['err', '形参 / 错误文案，本地内容'],
+    ['b', '形参 / 临时元素'],
+    ['btn', '形参 / 事件委托里的按钮'],
+    ['v', '形参'],
+    ['n', '形参'],
+    ['s', '形参'],
+    ['box', '同名多容器，就近解析失败的少数处'],
+  ]);
+
+  const unresolvedList = [];
+  const unknownUnresolved = [];
+  for (const [name, n] of [...unresolvedVars.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
+    if (UNRESOLVED_OK.has(name)) unresolvedList.push(name + '（' + n + ' 次）');
+    else unknownUnresolved.push(name + '（出现 ' + n + ' 次）');
+  }
+  assert.deepEqual(unknownUnresolved, [],
+    '以下变量的 .textContent 赋值既无法静态映射回 DOM id、也没有登记过 —— '
+    + '本元测试就完全监控不到它写到哪个容器上了。\n'
+    + '修法（三选一）：① 改成 $(\'#id\').textContent 直查；'
+    + '② 改成 const X = $(\'#id\') 的绑定形式让就近解析认得；'
+    + '③ 若确实是形参/遍历变量，在 UNRESOLVED_OK 里登记并写明理由：\n  '
+    + unknownUnresolved.join('\n  '));
 
   const unregistered = [];
   const remoteLeaks = [];
   const localOverProtected = [];
+  const dynamicLeaks = [];
   for (const id of [...ids].sort()) {
     const el = w.document.getElementById(id);
-    if (!el) {
-      /* 元素不在 index.html 里 = 动态创建，无法静态判定，单独报出来让人确认 */
-      unregistered.push(id + '（index.html 里没有这个 id，可能是动态创建）');
-      continue;
-    }
-    const willTranslate = I._wouldTranslate(el);
     const isRemote = REMOTE_CONTAINERS.has(id);
     const isLocal = LOCAL_CONTAINERS.has(id);
+
+    /*
+     * 动态创建的容器（index.html 里没有）：
+     *
+     * 旧版本一律塞进 `unregistered` 报红，于是这一整类**根本没被判定过** ——
+     * 报了红之后没人能修（它不在 DOM 里，_wouldTranslate 跑不了），
+     * 最后只能靠删断言收场。1.5.4 改成：只要登记过 REMOTE 或 LOCAL 就放行，
+     * 并单独检查「登记成 REMOTE 的却出现在可翻译侧」这类硬错误。
+     *
+     * 为什么不能干脆跳过这一整类：`cmtMore` / `updateHint` 这些是
+     * **真会显示给用户**的按钮文案，跳过就等于「新容器只要动态创建就免检」，
+     * 那正是 H-3 那种漏登记复发的口子。
+     */
+    if (!el) {
+      if (!isRemote && !isLocal) {
+        dynamicLeaks.push(id);
+      }
+      continue;
+    }
+
+    const willTranslate = I._wouldTranslate(el);
+    /* 显式放行的「本地文案 + 已被剪枝」组合（目前只有 eqBody） */
+    if (LOCAL_SKIPPED_OK.has(id)) continue;
     if (!isRemote && !isLocal) {
       unregistered.push(id + '（' + (willTranslate ? '会被翻译' : '被剪枝跳过') + '）');
     } else if (isRemote && willTranslate) {
@@ -499,6 +866,12 @@ test('H-1 元测试：所有写远程数据的容器都必须落在剪枝规则�
     '以下容器既没登记成 REMOTE 也没登记成 LOCAL —— 新增了装文本的 DOM 就必须先决定'
     + '它属于哪一边（这正是 1.3.8→1.5.0 连续 5 次复发的根源）：\n  '
     + unregistered.join('\n  '));
+
+  assert.deepEqual(dynamicLeaks, [],
+    '以下容器是**动态创建**的（index.html 里没有），且两边都没登记 —— '
+    + '动态创建不能成为免检的理由：它们照样会显示给用户。'
+    + '请在 REMOTE_CONTAINERS 或 LOCAL_CONTAINERS 里登记：\n  '
+    + dynamicLeaks.join('\n  '));
 
   assert.deepEqual(remoteLeaks, [],
     '以下容器装的是远程数据，但 i18n 会翻译它 —— 远程昵称/歌名会被当成界面文案：\n  '

@@ -392,13 +392,26 @@ final class UpdateChecker {
      * 远低于写对续传的复杂度（服务端是否支持 Range、206 的偏移校验、
      * 半截文件与大小校验的交互）。这里选择简单且不会错的那种。
      */
-    private static final int MAX_ATTEMPTS = 3;
+    /*
+     * ===== 1.5.4：这四个常量搬到 DownloadLogic 了 =====
+     *
+     * 搬走不是为了「整理代码」，是为了让它们**能被 JVM 测试直接验证**。
+     * 审查第 10 节把 D-1~D-7 判为「弱」，根因就是这一层没有自动化护栏：
+     * 判据藏在一个 extends android.app.Activity 的类里，纯 JVM 跑不起来，
+     * 于是「看门狗只置标志位」这种写法能一路过审。
+     *
+     * 现在判据只有一份（DownloadLogic.settleWindow / classify），
+     * 测试测的就是线上跑的那份 —— 不是复制、不是打桩。
+     * 这里保留同名别名只是为了让下面几十处 `MAX_ATTEMPTS` 不用全改，
+     * 值必须来自 DownloadLogic，不许再写死字面量（否则又成两份）。
+     */
+    private static final int MAX_ATTEMPTS = DownloadLogic.MAX_ATTEMPTS;
 
-    /** 单次尝试的「毫无进展」上限：这么久一个字节都没多，就判定卡死 */
-    private static final long STALL_TIMEOUT_MS = 45000L;
+    /** 单次尝试的「毫无进展」上限（值来自 DownloadLogic，判据也在那边） */
+    private static final long STALL_TIMEOUT_MS = DownloadLogic.STALL_TIMEOUT_MS;
 
     /** 看门狗巡检间隔：既要有足够分辨率，又不至于每条下载都狂转一个线程 */
-    private static final long WATCHDOG_TICK_MS = 2000L;
+    private static final long WATCHDOG_TICK_MS = DownloadLogic.WATCHDOG_TICK_MS;
 
     /** 退避倒计时心跳间隔（D-3）：500ms 一条，2s/5s 的退避各推 4/10 条，够密也不吵 */
     private static final long RETRY_TICK_MS = 500L;
@@ -416,7 +429,7 @@ final class UpdateChecker {
      * lastChangeAt，永远判不出停滞（审查 D-1 情形 B）。换成增量判据之后，
      * 45 秒窗口里只涨 1~2 个字节，照样低于 512 → 判定停滞。
      */
-    private static final long MIN_PROGRESS_BYTES = 512L;
+    private static final long MIN_PROGRESS_BYTES = DownloadLogic.MIN_PROGRESS_BYTES;
 
     /** 进度节流的最小字节增量（D-6）：0.6MB 分块 8192B≈77 块，按字节算才不跳点 */
     private static final long PROGRESS_STEP_BYTES = 128L * 1024L;
@@ -659,17 +672,29 @@ final class UpdateChecker {
      *   ③ 类型不会：它是代码结构的一部分，改文案不影响。
      * 所以「哪一类失败」这件事只在**抛出点**决定一次，后面所有文案都从类型派生。
      */
-    private static final class VanishedWriteError extends java.io.IOException {
+    /*
+     * ===== 1.5.4：三个异常类搬到 DownloadLogic =====
+     *
+     * 它们原来嵌在这里，导致 classify() 想判它们就必须 import 本类，
+     * 也就连带拖进 android.app.Activity / Context / Handler ——
+     * 纯 JVM 测试直接跑不起来，这正是 D-1~D-7 一直没有护栏的结构性原因。
+     *
+     * 挪到零依赖的 DownloadLogic 之后：
+     *   · JVM 测试能直接构造它们、断言 classify() 的归类；
+     *   · 本类继续用同名别名，40 多处 `new StalledDownload(...)` 不用改；
+     *   · instanceof 判据仍然成立（别名就是那个类本身，不是新类）。
+     */
+    private static final class VanishedWriteError extends DownloadLogic.VanishedWriteError {
         VanishedWriteError(String uiMsg) { super(uiMsg); }
     }
 
     /** 下载停滞（看门狗命中） */
-    private static final class StalledDownload extends java.io.IOException {
+    private static final class StalledDownload extends DownloadLogic.StalledDownload {
         StalledDownload(String uiMsg) { super(uiMsg); }
     }
 
     /** 校验失败（大小不符 / 不是 APK） */
-    private static final class VerifyFailed extends java.io.IOException {
+    private static final class VerifyFailed extends DownloadLogic.VerifyFailed {
         VerifyFailed(String uiMsg) { super(uiMsg); }
     }
 
@@ -694,47 +719,33 @@ final class UpdateChecker {
      * 归错一类也只是文案略偏，风险远小于让用户看一串英文异常类名。
      */
     private static String classifyReason(Throwable e) {
-        if (e == null) return L10n.t("网络错误", "Network error");
         /*
-         * ===== 判据是失败**类型**，不是可见文案 =====
+         * ===== 1.5.4：分类判据搬到 DownloadLogic.classify =====
          *
-         * 旧实现按 getMessage() 里有没有「没有进展 / stalled」「不完整 /
-         * 不是安装包」「目录 / folder」来分类。那段代码能跑，但它把
-         * 「用户能读到的文案」当成了控制流判据 —— 这个病灶在本项目已经
-         * 显形三次（1.5.0 H-1、1.5.2 U-1、以及这次）。三个具体危害：
+         * 这里只做「类型 → 用户文案」的翻译，不做判定。
          *
-         *   ① 跨语言会失效：中文判据 "没有进展" 在英文界面下永远匹配不上，
-         *      于是英文用户的失败永远归到默认的「网络错误」；
-         *   ② 改文案 = 悄悄改行为：改一个字分类就静默错位，而且**不报错**；
-         *   ③ 测试层面：tests/i18n.test.js 会把 `m.contains("没有进展")`
-         *      判成「英文界面会显示中文」而报红 —— 那是误报，但它恰恰证明
-         *      这段代码在形态上就是「拿可见文案做逻辑」。
+         * 为什么这么拆：判决（哪一类）是**纯逻辑**，必须能被 JVM 测试直接跑到；
+         * 文案要 L10n（依赖 Context 里的语言环境），纯 JVM 里初始化不了。
+         * 拆开之后 tests/java 能断言「StalledDownload → STALLED」这类事实，
+         * 而文案交给这里翻 —— 判据与文案不再搅在一起。
          *
-         * 现在改成按上面那三个子类（VanishedWriteError / StalledDownload /
-         * VerifyFailed）的**类型**分类。类型是代码结构的一部分，
-         * 文案随便改、随便翻译都不影响：「哪一类失败」这件事只在抛出点
-         * 决定一次，之后所有文案都从类型派生。
-         *
-         * 兜底按异常类型判：HttpURLConnection 的断连表现为
-         * IOException / SocketTimeoutException（系统类，没法带类型信息），
-         * 归默认的「网络错误」；写盘失败看 FileNotFoundException 与
-         * FileOutputStream 的类名 —— 那是**类型**而不是文案。
+         * 旧实现把两件事混在一个方法里，还按 getMessage() 里有没有
+         * 「没有进展 / stalled」来分类 —— 那是拿**可见文案**当控制流判据，
+         * 跨语言会失效、改字会静默改变行为。这个病灶在本项目显形三次
+         * （1.5.0 H-1、1.5.2 U-1、1.5.3 D-7），所以这里必须是类型。
          */
-        if (e instanceof StalledDownload) {
-            return L10n.t("下载停滞", "Download stalled");
+        DownloadLogic.FailKind kind = DownloadLogic.classify(e);
+        switch (kind) {
+            case STALLED:
+                return L10n.t("下载停滞", "Download stalled");
+            case VERIFY:
+                return L10n.t("校验失败", "Verification failed");
+            case WRITE:
+                return L10n.t("写入失败", "Write failed");
+            case NETWORK:
+            default:
+                return L10n.t("网络错误", "Network error");
         }
-        if (e instanceof VerifyFailed) {
-            return L10n.t("校验失败", "Verification failed");
-        }
-        if (e instanceof VanishedWriteError) {
-            return L10n.t("写入失败", "Write failed");
-        }
-        if (e instanceof java.io.FileNotFoundException
-                || e instanceof java.io.IOException
-                && e.getClass().getSimpleName().contains("FileOutput")) {
-            return L10n.t("写入失败", "Write failed");
-        }
-        return L10n.t("网络错误", "Network error");
     }
 
 
@@ -838,36 +849,47 @@ final class UpdateChecker {
                     long nowBytes = seen.get();
                     long now = System.currentTimeMillis();
                     /*
-                     * 滑窗判据：窗口内增量够 MIN_PROGRESS_BYTES 就说明「在动」，
-                     * 把窗口起点推到此刻、基准字节数跟上去。
+                     * ===== 1.5.4：判据本身在 DownloadLogic.settleWindow =====
                      *
-                     * 注意这里**不比对字节数是否变化**。1.5.2 判的是
-                     * 「now != last」，涓流每次都在变，所以永远算「在动」——
-                     * 那正是审查 D-1 情形 B 的成因。改判增量之后，45 秒里
-                     * 只涨 1~2 个字节 → 增量远低于 512 → 判定停滞。
+                     * 这里不再写任何一个阈值或比较。原因：判据必须**只有一份**，
+                     * 且那份要被 JVM 测试直接跑到 —— 否则「测试测 A、线上跑 B」
+                     * 就会重演（本仓库在玻璃名单 / SKIP_SEL / 版本号副本上
+                     * 都吃过这个亏）。看门狗这里只做两件事：
+                     *   ① 把「窗口基准 / 当前字节 / 窗口时长」交给纯函数；
+                     *   ② 按结论动手（重置窗口，或置标志 + disconnect）。
+                     *
+                     * settleWindow 覆盖了 1.5.2 情形 B（涓流）的修法：
+                     * 判据是「窗口内增量 < MIN_PROGRESS_BYTES」，
+                     * 而不是「字节数完全没变」—— 后者对 29 秒 1 字节的涓流
+                     * 永远为假，会挂好几天。
                      */
-                    if (nowBytes - windowBytes >= MIN_PROGRESS_BYTES) {
+                    DownloadLogic.WindowVerdict v =
+                            DownloadLogic.settleWindow(windowBytes, nowBytes, now - windowStart);
+                    if (v.stalled) {
+                        /*
+                         * 判定停滞：先置标志（给 read 循环内的自查一个机会），
+                         * 再 disconnect（给阻塞中的 read 一个强制唤醒）。
+                         * 两条路谁先到都算数 —— 目的只有一个：让这次尝试尽快
+                         * 失败，好让外层重试重新来过。
+                         */
+                        stalled.set(true);
+                        final HttpURLConnection victim = connRef.get();
+                        LogBridge.add(null, "UPDATE", "watchdog: " + v.logLine());
+                        if (victim != null) {
+                            try { victim.disconnect(); } catch (Throwable ignored) {}
+                        }
+                        break;
+                    }
+                    /*
+                     * 没判停滞：如果窗口内增量已经过线，说明「在动」，
+                     * 把窗口起点与基准字节都推到此刻，重新观察下一个窗口。
+                     * 没过线就什么都不做，让窗口继续累积。
+                     */
+                    if (v.deltaBytes >= DownloadLogic.MIN_PROGRESS_BYTES) {
                         windowBytes = nowBytes;
                         windowStart = now;
-                        continue;
                     }
-                    if (now - windowStart < STALL_TIMEOUT_MS) continue;
-                    /*
-                     * 判定停滞：先置标志（给 read 循环内的自查一个机会），
-                     * 再 disconnect（给阻塞中的 read 一个强制唤醒）。
-                     * 两条路谁先到都算数 —— 目的只有一个：让这次尝试尽快失败，
-                     * 好让外层重试重新来过。
-                     */
-                    stalled.set(true);
-                    final HttpURLConnection victim = connRef.get();
-                    LogBridge.add(null, "UPDATE",
-                            "watchdog: stalled, windowMs=" + (now - windowStart)
-                                    + " bytes=" + nowBytes
-                                    + " delta=" + (nowBytes - windowBytes));
-                    if (victim != null) {
-                        try { victim.disconnect(); } catch (Throwable ignored) {}
-                    }
-                    break;
+                    continue;
                 }
             } catch (InterruptedException ie) {
                 /* 正常收尾路径：下载结束（无论成败）都会 interrupt 它 */
