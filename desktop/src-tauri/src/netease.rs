@@ -1383,9 +1383,7 @@ fn or_default(v: &str, d: &str) -> String {
 /// 纯数字 id；不合法就报错。长度上限 18 是防 long 溢出（网易云 id 远小于此）。
 fn require_id(raw: &str) -> Result<String, String> {
     let t = raw.trim();
-    let ok = !t.is_empty()
-        && t.len() <= 18
-        && t.bytes().all(|b| b.is_ascii_digit());
+    let ok = !t.is_empty() && t.len() <= 18 && t.bytes().all(|b| b.is_ascii_digit());
     if !ok {
         return Err(i18n::t("id 不合法", "Invalid id").to_string());
     }

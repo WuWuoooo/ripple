@@ -401,16 +401,27 @@ test('§7-② 另两个死接口按报告「先不动」—— top_playlist / to
 });
 
 /* ============================================================
-   M-8 消息清单：/tmp/backend-msg-keys.txt 与源码必须同步
+   M-8 后端校验消息必须全部有英文译文
    ============================================================
-   这份清单是给 en.js 补词用的（en.js 由组长改，本文件不碰）。
-   它会过时 —— 所以判据不是「清单存在」，而是**清单里的每一条都能由
-   当前源码重新推导出来**，且条数一致。改了 what 前缀却忘了更新清单 → 红。
+   ★ 1.6.0 发版时这条判据被改过一次，原因值得记住 ★
 
-   变异方向：给某个 reqNumericId 调用点改 what 前缀 → 红。
+   最初这两条用例断言的是「/tmp/backend-msg-keys.txt 与源码推导结果一致」，
+   而那个文件是我在本地手工导出的中间产物 —— 它**不在仓库里，也不会被
+   提交**。本机跑全绿，推上 CI 第一次就红了（两条 not ok，10:28:57）。
+
+   这是本仓库**头号缺陷模式**的又一个变体：一份名单存了两处，一处是源码、
+   一处是手抄的临时文件，然后靠「两边一致」来保证正确。而真正要守的事实
+   从来不是「清单和源码一样」，而是「**后端每一条会弹给用户的校验消息，
+   英文界面下都有译文**」—— 前者只是达成后者的手段，且这个手段本身
+   （落一个 /tmp 文件）根本不该进测试。
+
+   现在直接断后者：从 server.js 机械推导出可达消息全集，逐条要求 en.js
+   里有对应键。推导逻辑没变（仍是三个校验器 × 所有调用点），只是把
+   「去和手抄清单比对」换成了「去和 en.js 比对」—— 后者才是真交付物。
+
+   变异方向：① 改某个 reqNumericId 调用点的 what 前缀 → en.js 缺条目 → 红；
+             ② 删掉 en.js 里任意一条后端消息 → 红。
    ============================================================ */
-
-const MSG_KEYS_FILE = '/tmp/backend-msg-keys.txt';
 
 /* 从 server.js 机械推导「三个校验器 × 所有调用点」的完整消息集合 */
 function deriveMessages() {
@@ -456,24 +467,30 @@ function deriveMessages() {
   return [...set].sort();
 }
 
-test('M-8 /tmp/backend-msg-keys.txt 与源码推导结果一致（一行一条完整消息）', () => {
+test('M-8 后端每条可达的校验消息都必须在 en.js 里有英文译文', () => {
   const derived = deriveMessages();
   assert.ok(derived.length > 0, '推导出的消息集合是空的 —— 提取正则失效了');
 
-  assert.ok(fs.existsSync(MSG_KEYS_FILE),
-    '缺少 ' + MSG_KEYS_FILE + '（M-8 的交付物：给 en.js 补词用的完整消息清单）');
-  const listed = fs.readFileSync(MSG_KEYS_FILE, 'utf8')
-    .split('\n').map((s) => s.trim()).filter(Boolean);
+  const enSrc = read('app', 'js', 'lang', 'en.js');
+  /* 键是中文原文（JSON 字符串），所以按 JSON.stringify 后的形式找 */
+  const missing = derived.filter((msg) => !enSrc.includes(JSON.stringify(msg)));
 
-  assert.deepEqual(listed, derived,
-    '清单与源码推导不一致 —— 改了校验器文案 / 调用点前缀却忘了更新清单。\n'
-    + '源码推导出 ' + derived.length + ' 条，清单里有 ' + listed.length + ' 条。');
+  assert.deepEqual(missing, [],
+    '这些后端校验消息在英文界面下会原样露出中文 —— en.js 里没有对应条目：\n  '
+    + missing.join('\n  ')
+    + '\n（源码共推导出 ' + derived.length + ' 条可达消息）');
 });
 
-test('M-8 清单里的每条都是完整消息（带命令前缀，不是裸片段）', () => {
-  const listed = fs.readFileSync(MSG_KEYS_FILE, 'utf8')
-    .split('\n').map((s) => s.trim()).filter(Boolean);
-  const bad = listed.filter((s) => !/^[a-z_]+: /.test(s));
+test('M-8 推导出的消息格式合法（带「命令名: 」前缀，不是裸片段）', () => {
+  /*
+   * 这一条守的是**推导器本身**：如果正则退化（比如只匹配到 what 而没拼上
+   * 后缀），推导结果会变成一堆裸前缀，上一条就会因为「en.js 里找不到」而红
+   * —— 但那时红的位置是「文案缺失」，会把人引去改 en.js，而真正坏的是这里。
+   * 所以单独钉一遍形状：每条都长成 'cmd: 文案'。
+   */
+  const derived = deriveMessages();
+  const bad = derived.filter((s) => !/^[a-z_]+: \S/.test(s));
   assert.deepEqual(bad, [],
-    '这些条目缺「命令名: 」前缀，不是前端 toast 里真正出现的完整字符串：\n' + bad.join('\n'));
+    '推导出的消息缺「命令名: 」前缀 —— 要么调用点少了 what 前缀，'
+    + '要么推导正则把后缀丢了：\n  ' + bad.join('\n  '));
 });

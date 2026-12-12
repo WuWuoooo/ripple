@@ -10,28 +10,15 @@ The single source of truth for the version number is `version.json` in the root 
 
 ## 1.6.0 — Thirtieth Version
 
-- **Artist pages**: tap an artist name in any track row or search result to open one. Three sections — top 50 / all songs / albums — plus a segmented biography and similar artists. The back button returns to wherever you came from
-- **Playlist management**: create, rename, edit description, add songs, remove songs, reorder, public/private and delete — eight actions in total. The "Manage" entry only appears on your own playlists, so other people's playlists never show a button that is bound to fail
-- **Genre browsing**: Discover gets a horizontally scrollable genre strip (ordered by popularity); tapping one opens the full genre catalogue together with that genre's playlists
-- **Curated playlists and chart summaries**: "Charts → All" now uses the chart summary returned by a single request (cover / name / update frequency / track count) instead of pulling each chart's tracks one at a time
-- **Hero card carousel**: the hero section went from one card to three draggable cards — roam picks, relax picks and radar playlists. Dots show the current page and it advances every 7 seconds; the last two can be switched off in Settings (on by default)
+- **Artist pages**: tap an artist name in any track row or search result to open one. Three sections — top 50 / all songs / albums — plus a segmented biography and similar artists. The back button returns to wherever you came from. Search also gained an Artists section
+- **Playlist management**: create, rename, edit description, add songs, remove songs, reorder, public/private and delete — eight actions in total. The "Manage" entry only appears on your own playlists
+- **Genre browsing**: a horizontally scrollable strip of popular genres sits right under the All / Lossless / Local / Online chips in the library; tapping one opens the full genre catalogue
+- **Hero card carousel**: the hero section went from one card to three draggable cards — roam picks, relax picks and radar playlists. Dots show the current page and it advances every 7 seconds; the last two can be switched off in Settings
 - **Two already-dead endpoints fixed**: hot searches (`search/hot/detail` had long returned 404; now `hotsearchlist/get`) and VIP info (`vip/info/v2` also 404; now `music-vip-membership/client/vip/info`). The latter is why the VIP badge, level and expiry date in your profile were always empty
-
-- **Artist pages are now actually reachable**: search gained an Artists section (searching for a name returns the matching artists; tap a card to open the artist page), and the artist name under the title on the player page is tappable too. The previous release only left an entry inside the small second line of a track row, which was nearly impossible to find on a phone
-- **Hot searches are real now**: the previous release only rewired the endpoint; the six words on screen were still hard-coded constants. This release connects them, so the list is live
-- **Genre browsing moved to the library**, right under the All / Lossless / Local / Online chips — both are filters, and putting them together is what makes that recognisable
-- **The three hero cards are no longer jammed together**, and the odd grey band underneath is gone (the horizontal clipping was cutting the card shadow into a straight edge)
-- **The membership badge no longer drags a long tail**: the gold background behind "Vinyl VIP V3" used to fill the whole row; now it wraps the text
-- **The New playlist button is aligned with the count on its right**
-- **The home header no longer jumps while the app loads**: the hero changed height three times during the first screen, bouncing everything below it. Three separate causes: the subtitle's line count, the dot row appearing, and one small line of text whose font metrics differ between Latin and Chinese
-- **The genre strip in the library can no longer be dragged up and down**: the chip's 44px touch target is a pseudo-element that overflows the container by 9px at each end, and `overflow-x:auto` turns `overflow-y` into `auto` implicitly, so the container gained vertically scrollable content
-- **"Try these" is no longer empty**: it used to read the library, which is blank on a fresh install with nothing played. It now reads chart hits (falling back to play history, then the library when offline)
-- **Artist cards no longer run off the right edge**: `1fr` grid columns let the card's minimum content width push the column open, so the two columns together exceeded the container
-- **The switcher under the hero displays correctly**: the dot template was missing a `>` at the end of its opening tag, so the browser parsed three dots into one
-- **The hero buttons on all three cards sit on one line**: the titles differ in line count (some two lines, some one), which moved the buttons up and down by 29px
+- **"Charts → All" now uses the chart summary**: one request brings back cover / name / update frequency / track count instead of pulling each chart's tracks one at a time
+- **Hot searches are no longer six hard-coded words**: the previous release only rewired the endpoint; this one connects the live list
+- **The first screen no longer jumps, and several misalignments are fixed**: the hero changed height three times while the app loaded (subtitle line count, dot row appearing, font metrics); the hero buttons differed by 29px between cards; a missing `>` in the dot template parsed three dots into one; artist cards ran off the right edge; the membership badge's gold background filled the whole row; the New playlist button was not aligned with the count on its right; the genre strip in the library could be dragged up and down
 - **The artist name on the player page is now actually tappable**: the rendering code in the previous release was right, but the cache stripped `artistIds` from any track that had been played — the input was wrong. The cache no longer loses those fields, and older tracks backfill them automatically
-- **"Sign in with the app" was removed from the QR sign-in dialog**: on-device testing showed the NetEase client does not accept an externally supplied login link (an https link gets handed to the browser; `orpheus://` only reaches the main screen). The feature is not shown for now rather than promising something the client cannot do
-- 37 new guards in this release (`tests/release-1.6.0.test.js`, three blocks by the file's own sectioning: 16 new capability + 14 on-device fixes + 7 third-round regressions)
 
 ## 1.6.0 details (technical record)
 
