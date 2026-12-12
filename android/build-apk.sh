@@ -53,7 +53,7 @@ OUT="$HERE/build-manual"
 APP="$HERE/../app"
 
 [ -x "$BT/aapt2" ] || { echo "找不到 $BT/aapt2，请先安装 build-tools;34.0.0"; exit 1; }
-[ -f "$JAR" ] || { echo "找不到 $JAR，请先安装 platforms;android-34"; exit 1; }
+[ -f "$JAR" ] || { echo "找不到 ${JAR}，请先安装 platforms;android-34"; exit 1; }
 
 # ---------- 版本号：读 version.json，同步到所有副本 ----------
 # 版本解析 + 同步逻辑整段抽到了 android/sync-version.sh：
@@ -62,7 +62,7 @@ APP="$HERE/../app"
 # 这里仍然自己读一遍，因为本次构建要用 VC/VN 去 aapt2 传参。
 VER_FILE="$ROOT/version.json"
 if [ ! -f "$VER_FILE" ]; then
-  echo "❌ 找不到 $VER_FILE（版本号的唯一来源）" >&2
+  echo "❌ 找不到 ${VER_FILE}（版本号的唯一来源）" >&2
   exit 1
 fi
 VC="$(sed -n 's/.*"versionCode"[[:space:]]*:[[:space:]]*\([0-9]\+\).*/\1/p' "$VER_FILE" | head -1)"
@@ -99,7 +99,7 @@ rm -rf "$HERE/app/src/main/assets/www"
 # 而本仓库刻意保持零依赖（见 CONTRIBUTING），且代码要可读。
 STRIP_JS="$ROOT/scripts/strip-comments.js"
 if [ ! -f "$STRIP_JS" ]; then
-  echo "❌ 找不到 $STRIP_JS（构建期注释剥离脚本）" >&2
+  echo "❌ 找不到 ${STRIP_JS}（构建期注释剥离脚本）" >&2
   exit 1
 fi
 if ! command -v node >/dev/null 2>&1; then
@@ -232,11 +232,11 @@ fi
 # 所以必须从**产物**里读回来比，而不是相信我们传对了。
 BADGING="$("$BT/aapt2" dump badging "Ripple-$VN-debug.apk" 2>/dev/null | head -1)"
 if ! printf '%s' "$BADGING" | grep -q "versionCode='$VC'"; then
-  echo "❌ 产物 versionCode 不是 $VC（实际：$BADGING）" >&2
+  echo "❌ 产物 versionCode 不是 ${VC}（实际：${BADGING}）" >&2
   exit 1
 fi
 if ! printf '%s' "$BADGING" | grep -q "versionName='$VN'"; then
-  echo "❌ 产物 versionName 不是 $VN（实际：$BADGING）" >&2
+  echo "❌ 产物 versionName 不是 ${VN}（实际：${BADGING}）" >&2
   exit 1
 fi
 echo "[ok] 产物版本校验通过：versionCode=$VC versionName=$VN"

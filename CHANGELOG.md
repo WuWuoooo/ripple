@@ -32,7 +32,7 @@ Gradle / Java / 网页 / Service Worker 缓存名（`app/sw.js` 的 `CACHE`）�
 
 ### ⓪ 代码审查（1.6.0 定稿）—— 31 条报告的修复
 
-1.6.0 在发版前做了一次全量代码审查，报告在 `docs/code_review_record/zh/代码审查_1.6.0.md`（英文版 `docs/code_review_record/en/Code_review_1.6.0.md`）。四名独立上下文审查员并行深读 + 组长回源码复核 + 23 次变异实验，共 31 条：**3 blocker / 6 high / 9 medium / 10 low / 3 文档测试**。本轮全部修完，护栏从 653 增至 **692** 条。
+1.6.0 在发版前做了一次全量代码审查，报告在 `docs/code_review_record/zh/代码审查_1.6.0.md`（英文版 `docs/code_review_record/en/Code_review_1.6.0.md`）。四名独立上下文审查员并行深读 + 组长回源码复核 + 23 次变异实验，共 31 条：**3 blocker / 6 high / 9 medium / 10 low / 3 文档测试**。本轮全部修完，护栏从 653 增至 **694** 条。
 
 **三条 blocker 的根因摘要**
 
@@ -208,7 +208,7 @@ D-1 护栏条数从 36/37/39 三种口径统一为实测 **37 条 = 16 + 14 + 7*
 
 ### 版本与测试
 
-- JS 测试 616 → **692** 条
+- JS 测试 616 → **694** 条
 - Rust 单测 **38** 条不变
 - 本版 36 条新护栏（`tests/release-1.6.0.test.js`：新能力 15 条 + 真机问题修复 21 条）
   > 注：这行是当时的记录，分项已过时。1.6.0 定稿时的实测值是 **37** 条（新能力 16 + 真机修复 14 + 第三轮回归 7），以文件开头的摘要与 `scripts/test-count.js` 为准。
@@ -344,6 +344,38 @@ xattr -dr com.apple.quarantine /Applications/Ripple.app
 收拢的 `find` 必须捞 `*.dmg`；**产物数门槛必须从 5 涨到 6** —— 最后这条才是
 「静默少一个平台」的真正防线：门槛还是 5 的话，即使 dmg 完全没产出，
 `apk + linux tar.gz + windows zip + deb + AppImage + exe` 正好 5 个也能过关。
+
+**首次真机 macOS 打包就红了一次，根因值得单独记。**
+
+打包步骤根本没开始，报的是「找不到 .app」。往上翻几十行才看到真因：
+
+```
+run-before-build.sh: line 42: f?: unbound variable
+```
+
+出事的那一行是纯中文提示语：
+
+```bash
+echo "[before-build] 找到 $f（cwd=$(pwd)）"
+```
+
+问题在 `$f（` —— **macOS 自带的 bash 是 3.2**（2007 年的版本，Apple 因 GPLv3
+一直不升级）。在 bash 3.2 里，全角括号「（」的首字节 0xEF 属于高位字节，
+变量名扫描会把它**并进变量名**，于是变量名变成 `f` + 0xEF；`set -uo pipefail`
+下这个变量不存在，直接 unbound variable 退出。
+
+同样一行在 bash 4/5 上（Linux、Windows 的 Git Bash）**完全正常**，所以这个问题
+在 Linux 与 Windows 的 CI 上永远是绿的 —— 只有当 macOS 第一次进入矩阵才暴露。
+报错里的 `f?` 也完全看不出与后面的中文有关。
+
+修法是最朴素的那种：变量名加花括号，`${f}（` 在哪个 bash 版本上都无歧义。
+顺手把全仓 6 个 `.sh` 里同形状的 24 处一起改了（它们是同一套中文提示语风格，
+都踩得到）。
+
+两条护栏：`⑭` 扫全仓 `.sh`，变量名后紧跟全角标点时必须是 `${VAR}`；
+`⑮` 守 `beforeBuildCommand` 用到的两个脚本不许用 bash 4+ 语法
+（关联数组、`${x^^}`、`mapfile`）—— 它们由系统 bash 3.2 执行，
+用了的话报错发生在打包**之前**，表现为「找不到 .app」。
 
 > **iOS（IPA）推迟到 1.6.1。** 这一版评估过，卡在硬前提上：
 > Tauri 的 iOS 包必须用 Apple SDK 交叉编译（本机实测 `cargo check

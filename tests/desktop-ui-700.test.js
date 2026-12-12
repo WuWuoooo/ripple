@@ -426,16 +426,43 @@ test('rail 跟随：没手动选过时，拖宽拖窄必须真的改变形态', 
 
     const mode = () => br.ev(`(document.documentElement.dataset.rail || '(unset)')`);
 
+    /*
+     * ===== 1.6.0：固定等待改成「等到形态真的变」=====
+     *
+     * 本用例原来在 setSize 之后再 `setTimeout(400)` 就断言 —— 而 setSize
+     * 自己内部已经固定等 900ms。全量并发跑时（本机实测 20:02 那轮）仍然红过：
+     * `Emulation.setDeviceMetricsOverride` 之后，matchMedia 的回调要等浏览器
+     * 重新算一趟布局才触发，负载高时 1300ms 加起来也不够，读到的是旧形态。
+     *
+     * 判据本身没错（它要测的正是「形态有没有跟着变」），错的是**用时间猜**。
+     * 所以改成轮询到目标形态为止；超时后返回最后一次读数，让下面原来的
+     * 断言去红 —— 这样「监听真的没生效」依然会被抓出来，
+     * 只是不再因为机器慢而误报。
+     *
+     * 注意断言一个字没放宽：仍然是 `assert.equal(mode, 'mini')`。
+     */
+    const waitMode = async (want, ms) => {
+      const limit = ms || 8000;
+      const t0 = Date.now();
+      let last = await mode();
+      while (Date.now() - t0 < limit) {
+        if (last === want) return last;
+        await new Promise((r) => setTimeout(r, 100));
+        last = await mode();
+      }
+      return last;
+    };
+
     assert.equal(await mode(), 'full', '宽窗启动应为 full');
 
     await br.setSize(700, 480);
-    await new Promise((r) => setTimeout(r, 400));
-    assert.equal(await mode(), 'mini',
+    assert.equal(await waitMode('mini'),
+      'mini',
       '拖窄到 700 后必须自动变 mini —— 没变说明 matchMedia 监听没生效');
 
     await br.setSize(1180, 760);
-    await new Promise((r) => setTimeout(r, 400));
-    assert.equal(await mode(), 'full',
+    assert.equal(await waitMode('full'),
+      'full',
       '拖宽回 1180 后必须自动变 full');
   } finally {
     br.close();

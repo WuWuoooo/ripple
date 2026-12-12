@@ -77,7 +77,7 @@ if [ -z "$ANDROID_JAR" ] || [ ! -f "$ANDROID_JAR" ]; then
   exit 0
 fi
 
-echo "── Java · 整包编译（android.jar: $ANDROID_JAR）"
+echo "── Java · 整包编译（android.jar: ${ANDROID_JAR}）"
 
 # ---------------------------------------------------------------------------
 # R.java 必须**现生成**，不能复用 android/build-manual/gen 里的那份。
@@ -143,7 +143,7 @@ if [ ! -f "$MANIFEST" ] || [ ! -d "$RESDIR" ]; then
   exit 0
 fi
 
-echo "   → aapt2 compile + link 生成 R.java（$BT）"
+echo "   → aapt2 compile + link 生成 R.java（${BT}）"
 mkdir -p "$OUT/gen" "$OUT/res"
 if ! "$BT/aapt2" compile --dir "$RESDIR" -o "$OUT/res/compiled.zip" 2>"$OUT/aapt2.log"; then
   echo "✖ aapt2 compile 失败："
@@ -182,7 +182,7 @@ if ! "$BT/aapt2" link -o "$OUT/gen/base.apk" -I "$ANDROID_JAR" \
 fi
 R_JAVA="$OUT/gen/com/ripple/app/R.java"
 if [ ! -f "$R_JAVA" ]; then
-  echo "✖ aapt2 link 之后没有生成 R.java（期望 $R_JAVA）"
+  echo "✖ aapt2 link 之后没有生成 R.java（期望 ${R_JAVA}）"
   exit 1
 fi
 

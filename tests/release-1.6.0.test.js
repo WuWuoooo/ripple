@@ -1446,3 +1446,108 @@ test('⑬ macOS 包：矩阵有 macos、targets 不写进共用 conf、dmg 被�
     '产物数门槛还是 ' + m[1] + ' —— macOS 的 dmg 缺失时这条检查无法发现'
     + '（apk + linux tar.gz + windows zip + deb + AppImage + exe 正好 5 个就能过）');
 });
+
+/* ===========================================================================
+ * ⑭ 变量名后面不许直接跟多字节字符（macOS 的 bash 3.2 会把它并进变量名）
+ * ===========================================================================
+ *
+ * 首次 macОS 打包就红在这条上，日志只有一行：
+ *
+ *     run-before-build.sh: line 42: f?: unbound variable
+ *
+ * 出事的写法是：
+ *
+ *     echo "[before-build] 找到 $f（cwd=$(pwd)）"
+ *
+ * 在 bash 4/5（Linux、Windows 上的 Git Bash）里完全正常。但在 **macOS 自带的
+ * bash 3.2**（2007 年的版本，Apple 因为 GPLv3 一直不升级）里，全角括号「（」
+ * 的首字节 0xEF 属于高位字节，3.2 的变量名扫描会把它当成变量名的一部分，
+ * 于是变量名变成 `f` + 0xEF —— 而 `set -u` 下这个变量不存在，直接
+ * `unbound variable` 退出。
+ *
+ * 也就是说：**一句中文提示语里的全角括号，让整个 macOS 打包挂掉**，
+ * 而且报错信息里那个 `f?` 看起来完全不像与其后的中文有关。
+ *
+ * 这个坑所有桌面端脚本都踩得到（它们是同一套中文提示语风格），所以这条
+ * 判据扫的是仓库里**全部 .sh**，不只出事的那个文件。
+ *
+ * 修法是最朴素的一种：给变量名加花括号 —— `${f}（` 在哪个 bash 版本上都无歧义。
+ *
+ * 变异方向：把任意一处 `${VAR}` 还原成 `$VAR` 且后面紧跟全角标点 → 红。
+ */
+test('⑭ shell 脚本里变量名后紧跟多字节字符必须写成 ${VAR}（macOS bash 3.2）', () => {
+  const files = [];
+  const walk = (dir) => {
+    for (const name of fs.readdirSync(path.join(ROOT, dir))) {
+      if (name === 'node_modules' || name === '.git' || name === 'target') continue;
+      const rel = dir ? dir + '/' + name : name;
+      const st = fs.statSync(path.join(ROOT, rel));
+      if (st.isDirectory()) walk(rel);
+      else if (name.endsWith('.sh')) files.push(rel);
+    }
+  };
+  walk('');
+  assert.ok(files.length >= 5, '没扫到几个 .sh —— 遍历逻辑可能失效了，实际 ' + files.length);
+
+  /* 变量名后面紧跟「多字节字符」：这里只点名本仓库实际会用到的那些全角标点与汉字。
+   * 不写成「所有非 ASCII」是刻意的：`$f中` 这种写法本来就极少见，而
+   * 把判据放宽到全部非 ASCII 会让「$_ 后面跟中文」这类正常代码误报。 */
+  const MB = '（），、：；！？「」【】《》·…—';
+  const bad = [];
+  for (const f of files) {
+    const src = fs.readFileSync(path.join(ROOT, f), 'utf8');
+    const lines = src.split(/\r?\n/);
+    lines.forEach((line, i) => {
+      /*
+       * 只看**未加花括号**的变量引用：`$NAME` 后面紧接一个多字节字符。
+       * `\$\{` 天然不匹配（花括号在变量名之后、多字节字符之前）。
+       * 跳过整行注释：注释不会被 shell 执行，写 `$x（` 也无害 ——
+       * 这条判据要抓的是**真的会被展开**的地方，不是文档。
+       */
+      if (/^\s*#/.test(line)) return;
+      const re = new RegExp('\\$([A-Za-z_][A-Za-z0-9_]*)(?=[' + MB + '])');
+      const m = re.exec(line);
+      if (m) bad.push(f + ':' + (i + 1) + '  $' + m[1] + '（应为 ${' + m[1] + '}）');
+    });
+  }
+
+  assert.deepEqual(bad, [],
+    '这些地方在 macOS 自带的 bash 3.2 上会把全角字符的首字节并进变量名，'
+    + '在 set -u 下直接 unbound variable（首次 macOS 打包就是这样红的）：\n  '
+    + bad.join('\n  '));
+});
+
+/* ===========================================================================
+ * ⑮ beforeBuildCommand 的入口脚本不许用只有 bash 4+ 才有的语法
+ * ===========================================================================
+ *
+ * ⑭ 是「某个具体写法被 bash 3.2 解析坏」；这一条守的是**同一个文件**里
+ * 更要紧的一类：macOS runner 上 `bash run-before-build.sh` 用的是系统
+ * bash 3.2，所以这个脚本（以及它 exec 的 build-frontend.sh）不能用
+ * bash 4 才有的东西 —— 用了的话报错发生在打包**之前**，
+ * 表现为「找不到 .app」，而真因藏在几十行之上。
+ *
+ * 明确禁掉三样（都是 bash 4+）：
+ *   · 关联数组 declare -A / typeset -A
+ *   · ${var,,} / ${var^^} 大小写转换
+ *   · mapfile / readarray
+ */
+test('⑮ macOS 会用 bash 3.2 执行 beforeBuildCommand —— 入口脚本不许用 bash 4+ 语法', () => {
+  const entry = read('desktop', 'run-before-build.sh');
+  const front = read('desktop', 'build-frontend.sh');
+
+  const banned = [
+    { re: /\bdeclare\s+-A\b|\btypeset\s+-A\b/, why: '关联数组是 bash 4+（bash 3.2 没有）' },
+    { re: /\$\{[A-Za-z_][A-Za-z0-9_]*(\^\^|,,)\}/, why: '大小写转换 ${x^^}/${x,,} 是 bash 4+' },
+    { re: /\b(mapfile|readarray)\b/, why: 'mapfile / readarray 是 bash 4+' },
+  ];
+  const bad = [];
+  for (const [name, src] of [['desktop/run-before-build.sh', entry], ['desktop/build-frontend.sh', front]]) {
+    for (const b of banned) {
+      if (b.re.test(src)) bad.push(name + ' 用了 ' + b.why);
+    }
+  }
+  assert.deepEqual(bad, [],
+    'macOS 的 beforeBuildCommand 由**系统 bash 3.2** 执行（Apple 因 GPLv3 一直没升级）：\n  '
+    + bad.join('\n  '));
+});

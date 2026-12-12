@@ -31,7 +31,7 @@ mkdir -p "$DIST"
 # 三端产物因此也保持一致。
 STRIP_JS="$ROOT/scripts/strip-comments.js"
 if [ ! -f "$STRIP_JS" ]; then
-  echo "[desktop] ❌ 找不到 $STRIP_JS（构建期注释剥离脚本）" >&2
+  echo "[desktop] ❌ 找不到 ${STRIP_JS}（构建期注释剥离脚本）" >&2
   exit 1
 fi
 if ! command -v node >/dev/null 2>&1; then

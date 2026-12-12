@@ -39,7 +39,7 @@ set -uo pipefail
 
 for f in build-frontend.sh ../build-frontend.sh desktop/build-frontend.sh; do
   if [ -f "$f" ]; then
-    echo "[before-build] 找到 $f（cwd=$(pwd)）"
+    echo "[before-build] 找到 ${f}（cwd=$(pwd)）"
     exec bash "$f"
   fi
 done

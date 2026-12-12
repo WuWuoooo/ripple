@@ -57,7 +57,7 @@ SYNC_TARGETS=(
 # ---------- 读 version.json ----------
 VER_FILE="$ROOT/version.json"
 if [ ! -f "$VER_FILE" ]; then
-  echo "❌ 找不到 $VER_FILE（版本号的唯一来源）" >&2
+  echo "❌ 找不到 ${VER_FILE}（版本号的唯一来源）" >&2
   exit 1
 fi
 
@@ -136,7 +136,7 @@ if [ -f "$HERE/app/build.gradle" ]; then
   _new="$(printf '%s\n' "$_old" \
     | sed "s/versionCode [0-9]\+/versionCode $VC/; s/versionName '[^']*'/versionName '$VN'/")"
   if ! printf '%s\n' "$_new" | grep -qE "versionCode[[:space:]]*=?[[:space:]]*$VC\b"; then
-    echo "❌ build.gradle: versionCode 注入失败（期望 $VC），sed 表达式可能已失配" >&2
+    echo "❌ build.gradle: versionCode 注入失败（期望 ${VC}），sed 表达式可能已失配" >&2
     echo "   文件格式变了？请检查 android/sync-version.sh。" >&2
     exit 1
   fi
@@ -184,7 +184,7 @@ if [ -f "$APP/sw.js" ]; then
   _new="$(printf '%s\n' "$_old" | sed "s|^const CACHE = .*|const CACHE = 'ripple-$VC';|")"
   # U-06：同样要有替换后断言 —— SW 缓存名不跟着变会导致旧壳永久留存
   if ! printf '%s\n' "$_new" | grep -qF "const CACHE = 'ripple-$VC';"; then
-    echo "❌ sw.js: CACHE 名注入失败（期望 ripple-$VC），sed 表达式可能已失配" >&2
+    echo "❌ sw.js: CACHE 名注入失败（期望 ripple-${VC}），sed 表达式可能已失配" >&2
     echo "   文件格式变了？请检查 android/sync-version.sh。" >&2
     exit 1
   fi
@@ -234,7 +234,7 @@ open(path, 'w', encoding='utf-8').write(
     json.dumps(data, ensure_ascii=False, indent=2) + '\n')
 print('      tauri.conf.json: 已同步')
 " "$TauriConf" "$VN"
-  # 替换后断言：读回来必须真的等于 $VN（防 json 结构变动导致写丢了）
+  # 替换后断言：读回来必须真的等于 ${VN}（防 json 结构变动导致写丢了）
   _tv="$(python3 -c "
 import json,sys
 print(json.load(open(sys.argv[1],encoding='utf-8')).get('version',''))
@@ -371,7 +371,7 @@ for _rel in "${SYNC_TARGETS[@]}"; do
   #
   # 为什么不是自己 grep：不同副本承载的字段不同 —— app/sw.js 只有
   # versionCode（CACHE = 'ripple-<code>'），其余是 versionName。
-  # 这里一刀切地 grep $VN（原写法）会把 sw.js 判错，详见上方注释。
+  # 这里一刀切地 grep ${VN}（原写法）会把 sw.js 判错，详见上方注释。
   # 字段声明在 scripts/version-facts.js 的 COPIES 里，判据只该有那一份。
   _rc=0
   node "$ROOT/scripts/version-facts.js" --verify-path "$_rel" >/dev/null 2>&1 || _rc=$?
@@ -390,7 +390,7 @@ done
 if [ "$_missing_sync" != "0" ]; then
   exit 1
 fi
-# 措辞刻意不写「都含 $VN」：副本承载的字段不同（sw.js 是 versionCode），
+# 措辞刻意不写「都含 ${VN}」：副本承载的字段不同（sw.js 是 versionCode），
 # 说「都含版本号」才是准确的那句话。旧文案会让读日志的人以为 sw.js 里有 1.4.1。
 echo "      SYNC_TARGETS 的 ${#SYNC_TARGETS[@]} 项都已同步到 $VN / $VC"
 

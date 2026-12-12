@@ -29,7 +29,7 @@ Before release, 1.6.0 went through a full code review. The report lives at
 `docs/code_review_record/zh/代码审查_1.6.0.md` (English: `docs/code_review_record/en/Code_review_1.6.0.md`).
 Four independent reviewers read the diff in parallel, the lead re-checked every item against the
 source, and 23 mutation experiments were run. 31 findings total: **3 blocker / 6 high / 9 medium /
-10 low / 3 docs-and-tests**. All are fixed in this release; guards went from 653 to **692**.
+10 low / 3 docs-and-tests**. All are fixed in this release; guards went from 653 to **694**.
 
 **The three blockers**
 
@@ -343,7 +343,7 @@ The guards are three separate tests (⑩-①②③), each mutation-verified: rem
 
 ### Version and tests
 
-- JS tests 616 → **692**
+- JS tests 616 → **694**
 - Rust unit tests **38**, unchanged
 - 36 new guards in this release (`tests/release-1.6.0.test.js`: 15 for the new features, 21 for the on-device fixes)
   > Note: this line is the count as recorded at the time. The measured value at 1.6.0 freeze is **37** (16 + 14 + 7); the summary at the top of this file and `scripts/test-count.js` are authoritative.
@@ -511,6 +511,42 @@ the matrix must contain `macos-latest`; `dmg`/`app` must **not** appear in the s
 count threshold must rise from 5 to 6**. That last one is the real defence against
 "silently losing a platform": with the threshold still at 5, even a completely missing
 dmg passes, because `apk + linux tar.gz + windows zip + deb + AppImage + exe` is exactly 5.
+
+**The first real macOS packaging run went red, and the root cause is worth its own note.**
+
+The packing step never even started — it reported a missing `.app`. The real cause was
+dozens of lines further up:
+
+```
+run-before-build.sh: line 42: f?: unbound variable
+```
+
+The offending line was a plain Chinese status message:
+
+```bash
+echo "[before-build] 找到 $f（cwd=$(pwd)）"
+```
+
+The problem is `$f（` — **the bash shipped with macOS is 3.2** (a 2007 release that Apple
+has never upgraded because of GPLv3). In bash 3.2 the first byte of the full-width
+parenthesis「（」is 0xEF, a high-bit byte, and the variable-name scanner **swallows it into
+the name**, so the variable becomes `f` + 0xEF; under `set -uo pipefail` that variable does
+not exist and the script aborts with unbound variable.
+
+The same line is **perfectly fine on bash 4/5** (Linux, Git Bash on Windows), which is why
+this stayed green on the Linux and Windows CI legs — it only surfaced once macOS entered the
+matrix. The `f?` in the error message also gives no hint that the following Chinese text is
+involved.
+
+The fix is the plainest one available: brace the variable. `${f}（` is unambiguous on every
+bash version. The same shape existed in 24 places across six `.sh` files (they all share one
+Chinese-notation style), all fixed together.
+
+Two guards: `⑭` scans every `.sh` in the repo and requires `${VAR}` whenever a variable is
+immediately followed by full-width punctuation; `⑮` keeps the two scripts used by
+`beforeBuildCommand` free of bash 4+ syntax (associative arrays, `${x^^}`, `mapfile`) —
+those run under the system bash 3.2, and using them fails **before** packing, showing up as
+"missing .app".
 
 > **iOS (IPA) is deferred to 1.6.1.** It was assessed for this release and blocked on a
 > hard prerequisite: a Tauri iOS build requires cross-compiling with the Apple SDK

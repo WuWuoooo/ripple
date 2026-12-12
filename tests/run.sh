@@ -201,7 +201,7 @@ if [ -z "$total" ]; then
   #
   # 【M-12 / 1.4.5】上面那行 echo 改成「先留一份再退出」。
   #
-  # 原来的写法有个 100% 复现的自相矛盾：这里 echo 出「日志：$log」，
+  # 原来的写法有个 100% 复现的自相矛盾：这里 echo 出「日志：${log}」，
   # 紧接着 `exit 1` 触发第 69 行的 `trap 'rm -f "$log"' EXIT`，
   # 那个文件**当场被删掉**。于是提示的路径永远 100% 无效 ——
   # 而「解析不到总数」恰恰是最难排查的场景（node 输出格式变了），
@@ -210,9 +210,9 @@ if [ -z "$total" ]; then
   # 现在先拷一份到固定名（覆盖不累积，不会撑爆 /tmp）再退出。
   keep="${TMPDIR:-/tmp}/ripple-tests-last.log"
   if cp "$log" "$keep" 2>/dev/null; then
-    echo "   日志：$keep（本次失败的完整输出，固定名便于反复查看）" >&2
+    echo "   日志：${keep}（本次失败的完整输出，固定名便于反复查看）" >&2
   else
-    echo "   日志：$log（拷贝失败，trap 退出时可能已被删除）" >&2
+    echo "   日志：${log}（拷贝失败，trap 退出时可能已被删除）" >&2
   fi
   exit 1
 fi
@@ -240,7 +240,7 @@ if [ -f "$JAVA_SCRIPT" ]; then
   echo "── Java 段"
   bash "$JAVA_SCRIPT" || java_status=$?
   if [ "$java_status" -ne 0 ]; then
-    echo "❌ Java 段失败（exit=$java_status）" >&2
+    echo "❌ Java 段失败（exit=${java_status}）" >&2
   fi
 fi
 
@@ -283,14 +283,14 @@ if [ "$skipped" -gt 0 ]; then
 
   if [ "$skipped" -le "$max_skip" ]; then
     echo ""
-    echo "⚠️  有 $skipped 条测试被 skip —— 未超过上限 $max_skip（RIPPLE_MAX_SKIP）" >&2
+    echo "⚠️  有 $skipped 条测试被 skip —— 未超过上限 ${max_skip}（RIPPLE_MAX_SKIP）" >&2
     echo "   注意：放行只让本次不红，被 skip 的断言**依旧没有执行**。" >&2
     if [ "$jsdom_skip" -gt 0 ]; then
       echo "   其中 i18n 段 $jsdom_skip 条（缺 jsdom，请检查 RIPPLE_JSDOM）" >&2
     fi
   else
     echo "" >&2
-    echo "❌ 有 $skipped 条测试被跳过，超过上限 $max_skip（1.4.0 审查 N-8 / 1.4.2 审查 M-4）" >&2
+    echo "❌ 有 $skipped 条测试被跳过，超过上限 ${max_skip}（1.4.0 审查 N-8 / 1.4.2 审查 M-4）" >&2
     if [ "$jsdom_skip" -gt 0 ]; then
       echo "   · i18n 段 $jsdom_skip 条：缺 jsdom，把它装到任意目录并用" >&2
       echo "     RIPPLE_JSDOM=<dir>/node_modules/jsdom 指过去（这 $jsdom_skip 条含元测试，不能豁免）" >&2
