@@ -482,6 +482,106 @@ test('含 HTML 标签的条目：译文里的标签与原文一致', () => {
   assert.deepEqual(bad, [], '这些条目的 HTML 结构与原文不一致：' + bad.join(' | '));
 });
 
+/* ---------------------------------------------------------- 词典源码自洽（重复 key） */
+
+/*
+ * ============ D-2（1.6.0 审查）：en.js 不许有重复 key ============
+ *
+ * JS 对象字面量里重复 key **静默覆盖**，不报错、不警告：
+ *   { "需要登录网易云账号": "Needs a NetEase Cloud sign-in",
+ *     ...
+ *     "需要登录网易云账号": "Sign in to your NetEase account" }
+ * 生效的是**后写的那条**，前一条是永远用不到的死人。
+ *
+ * 1.6.0 实测：总键 980 / 唯一 966 —— 13 组重复、14 次多余出现。
+ * 其中「需要登录网易云账号」两处译文**不一样**（口径漂移），
+ * 「 张专辑」出现三次，「没有要操作的歌曲」在同一段里连写两遍。
+ *
+ * 现有的 4 条词典护栏（覆盖 / 无空译文 / 键值相同 / HTML 标签一致）
+ * **一条都抓不到这个**：它们读的是 `I.dict('en')` 这个**已经去重之后**的
+ * 对象 —— 重复项在进入 dict 之前就被对象字面量吃掉了。
+ *
+ * 所以本判据必须读**源码**，不能读运行时的 dict。用 scripts/strip-comments.js
+ * 的 tokenize()（构建期同一个词法器）把字符串 token 序列取出来，
+ * 只认「register('en', …, { … }) 那一层、且后面紧跟 `:` 的字符串 token」——
+ * 不写正则扫行，因为键里含 `:`、`'"`、`<`、中文标点，
+ * 行正则必然在某个值里拐错弯（本仓库在这上面栽过不止一次）。
+ */
+test('词典源码里没有重复 key（重复会被对象字面量静默覆盖）', () => {
+  const { tokenize } = require(path.join(ROOT, 'scripts', 'strip-comments.js'));
+  const src = fs.readFileSync(path.join(ROOT, 'app', 'js', 'lang', 'en.js'), 'utf8');
+  const toks = tokenize(src).filter((t) => t.type !== 'comment' && t.type !== 'space');
+
+  /* 定位 register('en', 'English', { —— 从那个 `{` 开始按深度扫顶层键。 */
+  const regAt = toks.findIndex((t) => t.type === 'string' && t.value === "'en'");
+  assert.ok(regAt >= 0, 'en.js 里找不到 register(\'en\', …) —— 词典的注册形状变了，请同步本用例');
+  let braceAt = regAt;
+  while (braceAt < toks.length && toks[braceAt].value !== '{') braceAt += 1;
+  assert.ok(braceAt < toks.length, 'register(\'en\', …) 后面找不到词典对象字面量 {');
+
+  /*
+   * 深度 1 = 词典对象的顶层。
+   * 只有「字符串 token + 紧随其后的 `:`」才算键 —— 这样值里的字符串、
+   * 嵌套对象（目前没有，但留着）都不会被误当成键。
+   */
+  const keys = [];
+  let depth = 0;
+  for (let k = braceAt; k < toks.length; k++) {
+    const t = toks[k];
+    if (t.value === '{' || t.value === '[' || t.value === '(') { depth += 1; continue; }
+    if (t.value === '}' || t.value === ']' || t.value === ')') {
+      depth -= 1;
+      if (depth === 0) break;                 // 词典对象结束
+      continue;
+    }
+    if (depth === 1 && t.type === 'string' && toks[k + 1] && toks[k + 1].value === ':') {
+      /* token.value 是带引号的原始字面量，去掉首尾引号才是真正的 key */
+      keys.push(t.value.slice(1, -1));
+    }
+  }
+
+  /*
+   * 反向自证：源码扫出的键集合必须与「把 en.js 真的执行一遍拿到的那个
+   * 对象字面量」逐条对上。
+   *
+   * 为什么不能拿 I.dict('en') 比：register() 内部会过一遍
+   * deriveHtmlSegments()，把含 HTML 的条目**拆成若干片段**再塞进词典
+   * （980 条源码 → 1018 个运行时键），数量天然不等。拿它当基准会把
+   * 「取样正确」误判成「取样不对」—— 判据的参照物必须是同一层的东西。
+   *
+   * 这里用一个只记录实参的假 I18n 执行 en.js：拿到的就是源码里那个
+   * 对象字面量，未去重、未扩展。扫描器的键数必须与它**完全相等**，
+   * 否则说明词法器/深度判据跟 en.js 的写法脱节了 —— 那种失效是静默的
+   * （判据永远绿），比报红更糟。
+   */
+  const g = { I18n: { register: (code, name, obj) => { g.__raw = obj; } } };
+  g.window = g;
+  // eslint-disable-next-line no-new-func
+  new Function('window', src)(g);
+  const rawKeys = Object.keys(g.__raw || {});
+  /*
+   * 比的是**去重后**的键数：有重复 key 时，源码里数到的 token 比
+   * 对象字面量（后者覆盖前者）多，那不叫取样错，那正是本判据要抓的东西 ——
+   * 所以这里只要求「唯一键数相等」，重复的判定交给下面那条断言，
+   * 否则一次变异会红在错误的报错信息上（把「有重复」报成「取样范围不对」）。
+   */
+  assert.equal(new Set(keys).size, rawKeys.length,
+    '源码扫描得到 ' + new Set(keys).size + ' 个唯一键，而真的执行 en.js 得到 '
+    + rawKeys.length + ' 个 —— 重复检测的取样范围不对（两者必须完全相等）');
+
+  const count = new Map();
+  for (const k of keys) count.set(k, (count.get(k) || 0) + 1);
+  const dups = [...count.entries()]
+    .filter(([, n]) => n > 1)
+    .map(([k, n]) => JSON.stringify(k) + ' ×' + n)
+    .sort();
+
+  assert.deepEqual(dups, [],
+    'en.js 里有 ' + dups.length + ' 组重复 key：' + dups.join(' / ') + '\n'
+    + '对象字面量里后者静默覆盖前者，删掉前面那些（保留**生效的那条**，即后写的），'
+    + '否则两处译文口径漂移时，你以为改的那条可能根本没生效。');
+});
+
 /* ---------------------------------------------------------- 与 store 的白名单一致 */
 
 test('store.js 的 ENUMS.lang 与内置语言列表一致', () => {

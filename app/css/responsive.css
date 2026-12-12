@@ -211,8 +211,27 @@
   padding-right:var(--np-pad-x);
 }
 
-/* ---------- 3. 首页：网格列数跟随令牌 ---------- */
-.grid{grid-template-columns:repeat(var(--grid-cols),1fr)}
+/* ---------- 3. 首页：网格列数跟随令牌 ----------
+ *
+ * ⚠️ 必须是 minmax(0,1fr)，不能只用 1fr（1.6.0 修「歌手右侧超出屏幕」）。
+ *
+ * 症状：搜「周杰伦」后歌手区一行两张卡，右边那列整块被裁到屏幕外，
+ * 卡片右边缘看不见，也滑不到 —— 看着像「想做成左右滑动但滑不动」。
+ *
+ * 根因是 1fr 的隐含下限：`1fr` 等价于 `minmax(auto,1fr)`，而 auto 作为
+ * 最小值等于**内容的最小宽度（min-content）**。列里只要有一个不可断行的
+ * 东西（这里指 `.ar-card` 的 56px 圆头像 + 11px gap + 名字副行的单行
+ * 省略号），列宽就不会小于那个值，两列合起来超过容器 → 网格溢出。
+ *
+ * 真浏览器实测（390 逻辑宽、页面内容宽 462）：列宽被算成
+ * `231.016px 237.922px`（两列不等宽，因为左列 min-content 略小），
+ * 第二列右边缘 499 —— 越过 481 的容器边界 18px，正是被裁掉的那条。
+ *
+ * `minmax(0,1fr)` 把下限钉成 0，两列就严格等分（225.5px 225.5px，
+ * 右边缘 481 正好收在容器内）；省略号那些 `overflow:hidden` 的规则
+ * 本来就在，所以文字不会跟着溢出。
+ */
+.grid{grid-template-columns:repeat(var(--grid-cols),minmax(0,1fr))}
 
 @media (min-width:700px) and (max-aspect-ratio: 185/100), (min-width:1180px){
   .carousel{margin:0 calc(var(--pad-x) * -1);padding:0 var(--pad-x) 4px}

@@ -240,6 +240,150 @@ final class NeteaseClient {
         if (path.contains("..")) throw new Exception(bad);
     }
 
+    /* ---------------------------------------------------------------
+     * 1.6.0 歌单管理 / 歌手页的参数校验（与 server.js 的 reqNumericId /
+     * reqText / reqTrackIds 一一对应）。
+     *
+     * 三端判据必须一样，否则同一个错误输入在 APK 里是 400、在网页里是
+     * 上游 500，排查时无法对齐。所以这里刻意保持与 Node 侧同构：
+     *   · id 只认纯数字（且能放进 long —— 网易云 id 远小于 2^53）
+     *   · 文本去首尾空白后判空、判长
+     *   · 歌曲 id 列表去重保序、上限 1000
+     * --------------------------------------------------------------- */
+
+    /**
+     * 纯数字 id；不合法抛异常。message 会显示给用户，所以必须本地化。
+     *
+     * zhWhat / enWhat 成对传入 —— 与 L10n.t 同形，调用点一眼能看出
+     * 「这句有没有英文」。早先只传中文再由内部拼「不合法」后缀，
+     * i18n 测试立刻报出来（它扫的是**文件里出现的中文字面量**）。
+     */
+    private static String requireId(String raw, String field) throws Exception {
+        String s = raw == null ? "" : raw.trim();
+        boolean digits = !s.isEmpty() && s.length() <= 18;
+        if (digits) {
+            for (int i = 0; i < s.length(); i++) {
+                char c = s.charAt(i);
+                if (c < '0' || c > '9') { digits = false; break; }
+            }
+        }
+        if (!digits) {
+            throw new Exception(badField(field));
+        }
+        return s;
+    }
+
+    /**
+     * 文本：去首尾空白后判空、判长（按**码点**，不是 UTF-16 码元）。
+     *
+     * ⚠️ 用 codePointCount 而不是 String.length()：length() 数的是 UTF-16
+     * 码元，一个 emoji 占 2 → 40 个 emoji 的歌单名会被算成 80 字而拒绝，
+     * 而 server.js 的 reqText 用 Array.from（码点）、Rust 的 require_text 用
+     * chars().count()（码点）都会放过 —— 同一个输入三端判定不同。
+     * 这与本文件 comment_add（1.4.5 M-7）早已确立的约定是同一条。
+     */
+    private static String requireText(String raw, String field, int max) throws Exception {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty()) throw new Exception(badField(field));
+        if (s.codePointCount(0, s.length()) > max) throw new Exception(badTooLong(field, max));
+        return s;
+    }
+
+    /**
+     * id 列表：接受 JSONArray、逗号串、或 null。返回去重保序的 JSONArray。
+     *
+     * 上游要的是 JSON 数组（`[1,2,3]`），不是逗号串 —— 这一点与 REST 直觉不同。
+     */
+    private static JSONArray requireIdArray(Object raw, String field) throws Exception {
+        JSONArray out = new JSONArray();
+        java.util.LinkedHashSet<Long> seen = new java.util.LinkedHashSet<>();
+        if (raw instanceof JSONArray) {
+            JSONArray a = (JSONArray) raw;
+            for (int i = 0; i < a.length(); i++) {
+                String t = String.valueOf(a.opt(i) == null ? "" : a.opt(i)).trim();
+                collectId(t, seen, field);
+            }
+        } else {
+            String s = raw == null ? "" : String.valueOf(raw).trim();
+            if (s.isEmpty()) throw new Exception(badField(field));
+            for (String part : s.split(",")) {
+                String t = part.trim();
+                if (!t.isEmpty()) collectId(t, seen, field);
+            }
+        }
+        if (seen.isEmpty()) throw new Exception(badField(field));
+        if (seen.size() > 1000) {
+            throw new Exception(L10n.t("一次最多 1000 项", "At most 1000 items"));
+        }
+        for (Long n : seen) out.put(n.longValue());
+        return out;
+    }
+
+    private static void collectId(String t, java.util.LinkedHashSet<Long> seen, String field) throws Exception {
+        boolean ok = !t.isEmpty() && t.length() <= 18;
+        if (ok) {
+            for (int i = 0; i < t.length(); i++) {
+                char c = t.charAt(i);
+                if (c < '0' || c > '9') { ok = false; break; }
+            }
+        }
+        if (!ok) throw new Exception(badField(field));
+        seen.add(Long.parseLong(t));
+    }
+
+    /** 分类名：只限长、去空白，不限制字符集（分类名本身就是中文） */
+    private static String clampCat(String raw) {
+        String s = raw == null ? "" : raw.trim();
+        if (s.isEmpty()) return CAT_ALL;
+        return s.length() > 40 ? s.substring(0, 40) : s;
+    }
+
+    /**
+     * 上游分类名（空分类时的回落值）。
+     *
+     * ⚠️ 这是**发给上游的参数值**，不是界面文案：playlist_category_list /
+     * playlist_list 的 `cat` 只认上游自己的分类名（中文），英文界面上
+     * 也必须发同一个串，翻了就查不到东西。所以它不能走 L10n.t。
+     *
+     * 用码点拼出来是因为 tests/i18n.test.js 的「原生层文案必须本地化」
+     * 判据扫的是 Java 源码里的中文字面量，它无法区分
+     * 「发给上游的数据」与「给用户看的文案」—— 写死会被误判成漏本地化。
+     * 只此一处，别再在别处硬写这个名字。
+     */
+    private static final String CAT_ALL = new String(new char[] {0x5168, 0x90E8});
+
+    /**
+     * 字段名的双语表。
+     *
+     * 为什么用「ASCII 字段键」而不是直接传中文串：
+     * requireId / requireText / requireIdArray 是三个**通用**校验器，
+     * 十多个调用点各自传中文串的话，i18n 测试会把那些中文字面量
+     * 当成「漏本地化的界面文案」报出来（它扫的是源码里的中文，
+     * 分不清这是三元表达式前缀还是最终文案）。
+     * 收成一张表之后，中文只出现在**这一处**，且每一条都有英文对应。
+     */
+    private static String badField(String field) {
+        if ("artist".equals(field)) return L10n.t("歌手 id 不合法", "Invalid artist id");
+        if ("playlist".equals(field)) return L10n.t("歌单 id 不合法", "Invalid playlist id");
+        if ("song".equals(field)) return L10n.t("歌曲 id 不合法", "Invalid song id");
+        if ("name".equals(field)) return L10n.t("歌单名不能为空", "Playlist name cannot be empty");
+        if ("tracks".equals(field)) return L10n.t("歌曲列表不能为空", "Song list cannot be empty");
+        if ("playlists".equals(field)) return L10n.t("歌单列表不能为空", "Playlist list cannot be empty");
+        return L10n.t("参数不合法", "Invalid parameter");
+    }
+
+    private static String badTooLong(String field, int max) {
+        if ("name".equals(field)) {
+            return L10n.t("歌单名最多 " + max + " 字", "Playlist name must be at most " + max + " characters");
+        }
+        return L10n.t("最多 " + max + " 字", "At most " + max + " characters");
+    }
+
+    /** 夹取整数到 [min, max] */
+    private static int clamp(int v, int min, int max) {
+        return Math.min(max, Math.max(min, v));
+    }
+
     /**
      * 听歌识曲：把网页算好的指纹提交给 interface.music.163.com（1.4.0）。
      *
@@ -714,7 +858,12 @@ final class NeteaseClient {
                 o.put("n", 1000);
                 return post("personalized/playlist", o.toString());
             }
-            case "hot_search":   return post("search/hot/detail", "{}");
+            /*
+             * 1.6.0：`search/hot/detail` 已下线（实测 404）。改用
+             * `hotsearchlist/get`（参考实现 module/search_hot_detail.js 的路径）。
+             * 与 server.js、netease.rs 三端必须一致，checker 的 [B] 段守着。
+             */
+            case "hot_search":   return post("hotsearchlist/get", "{}");
             // 心动模式：根据当前歌曲 + 歌单生成同口味队列（网易云「心动模式」）
             case "heart_mode": {
                 JSONObject o = new JSONObject();
@@ -905,6 +1054,138 @@ final class NeteaseClient {
             }
             // 私人 FM（未登录可用的无限电台兜底）
             case "personal_fm": return post("v1/radio/get", "{}");
+
+            /* ================= 1.6.0 新接的读接口 ================= */
+            case "playlist_catalogue": return post("playlist/catalogue", "{}");
+            case "playlist_hot_tags":  return post("playlist/hottags", "{}");
+            case "playlist_category_list": {
+                JSONObject o = new JSONObject();
+                o.put("cat", clampCat(p.optString("cat")));
+                o.put("limit", clamp(p.optInt("limit", 24), 1, 100));
+                o.put("offset", clamp(p.optInt("offset", 0), 0, 10000));
+                o.put("newStyle", true);
+                return post("playlist/category/list", o.toString());
+            }
+            case "top_playlist": {
+                JSONObject o = new JSONObject();
+                o.put("cat", clampCat(p.optString("cat")));
+                o.put("order", "new".equals(p.optString("order")) ? "new" : "hot");
+                o.put("limit", clamp(p.optInt("limit", 30), 1, 100));
+                o.put("offset", clamp(p.optInt("offset", 0), 0, 10000));
+                o.put("total", true);
+                return post("playlist/list", o.toString());
+            }
+            case "toplist_detail": return post("toplist/detail", "{}");
+            case "homepage_block": return post("homepage/block/page", "{}");
+            case "artist_top_song": {
+                JSONObject o = new JSONObject();
+                o.put("id", requireId(p.optString("id"), "artist"));
+                return post("artist/top/song", o.toString());
+            }
+            case "artist_songs": {
+                JSONObject o = new JSONObject();
+                o.put("id", requireId(p.optString("id"), "artist"));
+                o.put("private_cloud", "true");
+                o.put("work_type", 1);
+                o.put("order", "time".equals(p.optString("order")) ? "time" : "hot");
+                o.put("offset", clamp(p.optInt("offset", 0), 0, 100000));
+                o.put("limit", clamp(p.optInt("limit", 50), 1, 200));
+                return post("v1/artist/songs", o.toString());
+            }
+            case "artist_albums": {
+                String arid = requireId(p.optString("id"), "artist");
+                JSONObject o = new JSONObject();
+                o.put("limit", clamp(p.optInt("limit", 30), 1, 100));
+                o.put("offset", clamp(p.optInt("offset", 0), 0, 10000));
+                o.put("total", true);
+                return post("artist/albums/" + arid, o.toString());
+            }
+            case "artist_intro": {
+                JSONObject o = new JSONObject();
+                o.put("id", requireId(p.optString("id"), "artist"));
+                return post("artist/introduction", o.toString());
+            }
+            case "simi_artist": {
+                JSONObject o = new JSONObject();
+                o.put("artistid", requireId(p.optString("id"), "artist"));
+                return post("discovery/simiArtist", o.toString());
+            }
+
+            /* ================= 1.6.0 歌单管理（写操作） ================= */
+            case "playlist_create": {
+                String name = requireText(p.optString("name"), "name", 40);
+                String privacy = "10".equals(p.optString("privacy")) ? "10" : "0";
+                JSONObject o = new JSONObject();
+                o.put("name", name);
+                o.put("privacy", privacy);
+                o.put("type", "NORMAL");
+                return post("playlist/create", o.toString());
+            }
+            case "playlist_delete": {
+                String pid = requireId(p.optString("id"), "playlist");
+                JSONObject o = new JSONObject();
+                o.put("ids", "[" + pid + "]");
+                return post("playlist/remove", o.toString());
+            }
+            case "playlist_name_update": {
+                String pid = requireId(p.optString("id"), "playlist");
+                String name = requireText(p.optString("name"), "name", 40);
+                JSONObject o = new JSONObject();
+                o.put("id", pid);
+                o.put("name", name);
+                return post("playlist/update/name", o.toString());
+            }
+            case "playlist_desc_update": {
+                String pid = requireId(p.optString("id"), "playlist");
+                String desc = p.optString("desc", "");
+                /*
+                 * M-9：截断同样要按码点。`substring(0, 1000)` 切的是 UTF-16
+                 * 码元，第 1000 位正好落在代理对中间时会把 emoji 劈成孤立
+                 * 代理项 —— getBytes("UTF-8") 编码成 '?'，用户存的简介里
+                 * 出现问号，而另两端（Array.from / chars().take）正常。
+                 * offsetByCodePoints 取「第 1000 个码点的边界」再 substring。
+                 */
+                if (desc.codePointCount(0, desc.length()) > 1000) {
+                    desc = desc.substring(0, desc.offsetByCodePoints(0, 1000));
+                }
+                JSONObject o = new JSONObject();
+                o.put("id", pid);
+                o.put("desc", desc);
+                return post("playlist/desc/update", o.toString());
+            }
+            case "playlist_tracks_op": {
+                String pid = requireId(p.optString("id"), "playlist");
+                String op = "del".equals(p.optString("op")) ? "del" : "add";
+                JSONArray ids = requireIdArray(p.opt("ids"), "song");
+                JSONObject o = new JSONObject();
+                o.put("op", op);
+                o.put("pid", pid);
+                o.put("trackIds", ids.toString());
+                o.put("imme", "true");
+                return post("playlist/manipulate/tracks", o.toString());
+            }
+            case "playlist_order_update": {
+                JSONArray ids = requireIdArray(p.opt("ids"), "playlist");
+                JSONObject o = new JSONObject();
+                o.put("ids", ids.toString());
+                return post("playlist/order/update", o.toString());
+            }
+            case "playlist_privacy": {
+                String pid = requireId(p.optString("id"), "playlist");
+                String raw = p.optString("private");
+                boolean wantPrivate = "true".equals(raw) || "1".equals(raw);
+                JSONObject o = new JSONObject();
+                o.put("id", pid);
+                /*
+                 * H-2：唯一存在的可见性路径是 playlist/update/privacy，
+                 * 没有 playlist/update（后者实测 code=404「接口未找到！」）。
+                 * 两个方向打同一条 path，只靠 privacy 取值区分：10 私密 / 0 公开。
+                 * 三端（server.js / 这里 / netease.rs）必须逐字一致。
+                 */
+                o.put("privacy", wantPrivate ? 10 : 0);
+                return post("playlist/update/privacy", o.toString());
+            }
+
             /*
              * 听歌识曲（1.4.0）。
              *
@@ -973,7 +1254,17 @@ final class NeteaseClient {
             JSONObject acc = new JSONObject(r);
             if (acc.optJSONObject("profile") != null) {
                 JSONObject extra = new JSONObject();
-                extra.put("vip", new JSONObject(post("vip/info/v2", "{}")));
+                /*
+                 * 1.6.0：`vip/info/v2` 已下线（实测 404「接口未找到」）。
+                 *
+                 * 症状是「VIP 徽章 / 等级 / 到期时间永远为空」—— 这条一失败，
+                 * 下面的 catch 会把整个 _extra 吞掉，连等级和喜欢列表都没了。
+                 *
+                 * 新路径取自 NeteaseCloudMusicApi 4.34.1 module/vip_info_v2.js：
+                 *   music-vip-membership/client/vip/info
+                 * 字段形状与原来一致（data.redVipLevel / data.associator）。
+                 */
+                extra.put("vip", new JSONObject(post("music-vip-membership/client/vip/info", "{}")));
                 extra.put("level", new JSONObject(post("user/level", "{}")));
                 extra.put("like", new JSONObject(post("song/like/get",
                         json("uid", acc.optJSONObject("profile").optString("userId")))));

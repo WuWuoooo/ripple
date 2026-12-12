@@ -1016,6 +1016,80 @@ function validateCommentLike(p) {
   return { threadId: tid, commentId: cid, like: raw === 'true' };
 }
 
+/* ---------------------------------------------------------------
+ * 1.6.0 歌单管理：参数校验
+ *
+ * 这七条命令是**写操作**，而且都是「改用户自己的数据」——删歌单、删歌
+ * 更是不可逆。所以校验比读接口严一档：
+ *   ① 歌单 id / 歌曲 id 必须是纯数字（拼进上游是字符串，但拼错就是别人的歌单）
+ *   ② 文本类（歌单名、描述）限长，且拒绝纯空白
+ *   ③ op 只认 add / del —— 上游还有个 'del'..'add' 之外的值会被当成什么，
+ *      没有实测证据，不猜
+ *
+ * 校验失败一律 throw badRequest → HTTP 400。前端能靠状态码区分
+ * 「参数不对」和「上游挂了」，而不是都显示一句「操作失败」。
+ * --------------------------------------------------------------- */
+
+/** 歌单 id：纯数字。返回字符串（上游吃字符串） */
+function reqNumericId(v, what) {
+  const s = String(v == null ? '' : v).trim();
+  if (!/^\d+$/.test(s) || !Number.isSafeInteger(Number(s))) {
+    throw badRequest(what + ' 必须是数字');
+  }
+  return s;
+}
+
+/**
+ * 文本：去首尾空白后判长，拒空。
+ *
+ * ⚠️ 长度按**码点**（Array.from 走迭代器，按 Unicode 码点切）而不是
+ * `s.length`（UTF-16 码元）。同一个字符串里 emoji 等增补平面字符
+ * 在码元口径下算 2 —— 40 个 emoji 的歌单名会被误判成 80 字而拒绝，
+ * 而 Rust 侧用的是 `chars().count()`（码点），三端判定就不一致了。
+ * 这是 1.5.0 审查 M-1 已经确立的约定（见 NeteaseClient 的 comment_add 注释），
+ * 1.6.0 新增的这批校验没有继承，这里补上。
+ */
+function reqText(v, what, max) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) throw badRequest(what + ' 不能为空');
+  /* Array.from 走字符串迭代器 → 按码点切（与 codePointLength 同一口径） */
+  if (Array.from(s).length > max) throw badRequest(what + ' 最多 ' + max + ' 字');
+  return s;
+}
+
+/**
+ * 歌曲 id 列表：'1,2,3' 或数字数组都收，统一成数字数组。
+ *
+ * 上游要的是 JSON 数组字符串（`[1,2,3]`）。这里只认数字、去重、保序，
+ * 并且**不限制条数上限以外的任何东西** —— 但确实给了个上限：
+ * 一次操作 1000 首足够了，再多不可能是人手点的。
+ */
+function reqTrackIds(v, what) {
+  let arr;
+  if (Array.isArray(v)) arr = v;
+  else {
+    const s = String(v == null ? '' : v).trim();
+    if (!s) throw badRequest(what + ' 不能为空');
+    arr = s.split(',');
+  }
+  const out = [];
+  const seen = new Set();
+  for (const raw of arr) {
+    const t = String(raw == null ? '' : raw).trim();
+    if (!t) continue;
+    if (!/^\d+$/.test(t) || !Number.isSafeInteger(Number(t))) {
+      throw badRequest(what + ' 里有不合法的歌曲 id');
+    }
+    const n = Number(t);
+    if (seen.has(n)) continue;
+    seen.add(n);
+    out.push(n);
+  }
+  if (!out.length) throw badRequest(what + ' 不能为空');
+  if (out.length > 1000) throw badRequest(what + ' 一次最多 1000 首');
+  return out;
+}
+
 /** 与 NeteaseClient.call 的命令表一一对应 */
 async function ncmCall(cmd, p = {}) {
   switch (cmd) {
@@ -1026,7 +1100,20 @@ async function ncmCall(cmd, p = {}) {
         const acc = JSON.parse(r);
         if (acc.profile) {
           acc._extra = {
-            vip: JSON.parse(await ncmPost('vip/info/v2', {})),
+            /*
+             * 1.6.0：vip/info/v2 这条上游**已经下线**（实测 404「接口未找到」）。
+             *
+             * 症状是「用户资料里 VIP 徽章、等级、到期时间永远是空的」——
+             * 因为 status() 的三条串发里这一条一直失败，JSON.parse 抛错，
+             * 被下面的 catch 吞掉，整个 _extra 都不填。
+             *
+             * 现在的路径取自 NeteaseCloudMusicApi 4.34.1 的 module/vip_info_v2.js：
+             *   /api/music-vip-membership/client/vip/info
+             * 实测该路径匿名访问回 301「用户未登录」—— 接口存在，只是要登录态。
+             * （另有一个 front/vip/info 变体，同样 301；用 client 版是因为它对应
+             * App 端口径，字段与原来的 v2 一致：data.redVipLevel 等。）
+             */
+            vip: JSON.parse(await ncmPost('music-vip-membership/client/vip/info', {})),
             level: JSON.parse(await ncmPost('user/level', {})),
             like: JSON.parse(await ncmPost('song/like/get', { uid: String(acc.profile.userId) })),
           };
@@ -1163,7 +1250,21 @@ async function ncmCall(cmd, p = {}) {
     case 'personalized':
       return ncmPost('personalized/playlist', { limit: p.limit || 12, total: true, n: 1000 });
     case 'hot_search':
-      return ncmPost('search/hot/detail', {});
+      /*
+       * 1.6.0：`search/hot/detail` 这条上游**已经下线**（实测 404「接口未找到」）。
+       *
+       * 症状是「搜索页的热搜永远是空的」。前端 hotSearch() 本来就有 try/catch
+       * 并记日志，所以它不会炸界面 —— 用户只会看到「热搜暂时取不到」，
+       * 而没人知道是接口没了。
+       *
+       * 现在的路径取自 NeteaseCloudMusicApi 4.34.1 的 module/search_hot_detail.js：
+       *   /api/hotsearchlist/get
+       * 实测匿名访问回 200，响应体是 { code:200, trp:{ rules:[...] } }，
+       * 每条是 `HOT_SEARCH_SONG#@#::关键词::attribute$...` 这种拼串，
+       * 不是原来 data[].searchWord 的形状 —— 所以前端的解析也要跟着改
+       * （见 app/js/netease.js 的 hotSearch）。
+       */
+      return ncmPost('hotsearchlist/get', {});
     case 'heart_mode':
       return ncmPost('playmode/intelligence/list', {
         songId: p.songId, type: 'fromPlayOne', playlistId: p.playlistId || '0',
@@ -1179,7 +1280,13 @@ async function ncmCall(cmd, p = {}) {
       if (!/^\d+$/.test(cid2)) throw badRequest('comment_add: id 必须是数字');
       const txt = String(p.content == null ? '' : p.content).trim();
       if (!txt) throw badRequest('comment_add: 内容不能为空');
-      if (txt.length > 140) throw badRequest('comment_add: 最多 140 字');
+      /*
+       * M-9：按**码点**算 140 字，与 Java 的 codePointCount /
+       * Rust 的 chars().count() 同口径。用 txt.length（UTF-16 码元）时
+       * 140 个 emoji 会算成 280 被拦下，用户只能发 70 个 —— 而另两端能发 140。
+       * 本文件里 comment_reply 早就用的是 codePointLength，这条是遗留分叉。
+       */
+      if (codePointLength(txt) > 140) throw badRequest('comment_add: 最多 140 字');
       return ncmPost('v1/resource/comments/add', {
         threadId: 'R_SO_4_' + cid2, content: txt,
       });
@@ -1273,6 +1380,195 @@ async function ncmCall(cmd, p = {}) {
     }
     case 'personal_fm':
       return ncmPost('v1/radio/get', {});
+    /* ================= 1.6.0 新接的读接口 ================= */
+    /*
+     * 歌单分类目录。返回 { all:{...}, sub:[{name, category, hot, ...}] }，
+     * 是一棵两级的分类树（大类 + 子类）。发现页的分类入口条用它。
+     * 上游两种加密都试过：weapi 可用（实测 200、9KB 响应体）。
+     */
+    case 'playlist_catalogue':
+      return ncmPost('playlist/catalogue', {});
+    /* 热门歌单分类（带 usedCount，可按热度排序）。实测 200、3KB。 */
+    case 'playlist_hot_tags':
+      return ncmPost('playlist/hottags', {});
+    /*
+     * 按分类取歌单。
+     *
+     * `cat` 是分类名（中文，如「流行」「电子」），来自 playlist_catalogue。
+     * 它会被当作表单字段发给上游，不拼进 URL 路径 —— 所以这里不做字符集
+     * 白名单，只限长度：分类名不该有 40 字以上。
+     *
+     * newStyle:true 是上游新版排版开关，实测带与不带都能出数据，
+     * 带上是因为参考实现也带（module/playlist_category_list.js）。
+     */
+    case 'playlist_category_list': {
+      const cat = String(p.cat == null ? '全部' : p.cat).trim().slice(0, 40) || '全部';
+      return ncmPost('playlist/category/list', {
+        cat: cat,
+        limit: clampInt(p.limit, 1, 100, 24),
+        offset: clampInt(p.offset, 0, 10000, 0),
+        newStyle: true,
+      });
+    }
+    /* 网友精选碟。cat 同上；order 只认 hot / new（其余值上游行为未实测，不传）。 */
+    case 'top_playlist': {
+      const cat = String(p.cat == null ? '全部' : p.cat).trim().slice(0, 40) || '全部';
+      const order = p.order === 'new' ? 'new' : 'hot';
+      return ncmPost('playlist/list', {
+        cat: cat, order: order,
+        limit: clampInt(p.limit, 1, 100, 30),
+        offset: clampInt(p.offset, 0, 10000, 0),
+        total: true,
+      });
+    }
+    /*
+     * 所有榜单的摘要（86KB）。与 `toplist` 的区别：
+     *   toplist        每个榜单的**完整曲目**，一次几十万字节，只能挑着看
+     *   toplist_detail 每个榜单的**封面 + 标题 + 更新频率**，不含曲目
+     * 所以「排行榜 → 全部榜单」这个列表页用它，点进某个榜单再用 toplist。
+     */
+    case 'toplist_detail':
+      return ncmPost('toplist/detail', {});
+    /*
+     * 网易云首页整页数据（400KB，15 个区块）。
+     *
+     * 1.6.0 只用其中两块（「专属你的放松精选」与「雷达歌单」），
+     * 摆在首页 hero 的轮播里 —— 不整页照搬官方版式，见
+     * app/js/app.js 的 heroRotator。
+     *
+     * 为什么整条拉回来再挑：上游没有「只给我某一块」的参数，
+     * 分块要客户端自己按 blockCode 过滤。400KB 只发一次、缓存到下次启动。
+     */
+    case 'homepage_block':
+      return ncmPost('homepage/block/page', {});
+    /* ================= 1.6.0 歌手页 ================= */
+    /* 歌手热门 50 首（110KB）。歌手页的第一个 tab。 */
+    case 'artist_top_song': {
+      const arid = reqNumericId(p.id, 'artist_top_song: id');
+      return ncmPost('artist/top/song', { id: arid });
+    }
+    /*
+     * 歌手全部歌曲，可按 hot/time 排序，分页。
+     *
+     * order 只认 hot / time —— 上游其余取值的行为没有实测证据，
+     * 猜一个「也能用」的值等于把不确定性留给用户，所以非法值一律回落 hot。
+     */
+    case 'artist_songs': {
+      const arid = reqNumericId(p.id, 'artist_songs: id');
+      const order = p.order === 'time' ? 'time' : 'hot';
+      return ncmPost('v1/artist/songs', {
+        id: arid, private_cloud: 'true', work_type: 1, order: order,
+        offset: clampInt(p.offset, 0, 100000, 0),
+        limit: clampInt(p.limit, 1, 200, 50),
+      });
+    }
+    /* 歌手专辑列表。id 拼进上游 URL 路径 → 必须纯数字（与 album_detail 同理）。 */
+    case 'artist_albums': {
+      const arid = reqNumericId(p.id, 'artist_albums: id');
+      return ncmPost('artist/albums/' + arid, {
+        limit: clampInt(p.limit, 1, 100, 30),
+        offset: clampInt(p.offset, 0, 10000, 0),
+        total: true,
+      });
+    }
+    /* 歌手介绍（分段数组 introduction）。比 artist_detail 的 briefDesc 详细得多。 */
+    case 'artist_intro': {
+      const arid = reqNumericId(p.id, 'artist_intro: id');
+      return ncmPost('artist/introduction', { id: arid });
+    }
+    /*
+     * 相似歌手。
+     *
+     * ⚠️ 实测匿名访问回 301「未登录」—— 这条**需要登录态**。
+     * 前端必须能吃 301 而不炸（歌手页里按「取不到就不显示」处理）。
+     */
+    case 'simi_artist': {
+      const arid = reqNumericId(p.id, 'simi_artist: id');
+      return ncmPost('discovery/simiArtist', { artistid: arid });
+    }
+    /* ================= 1.6.0 歌单管理（写操作） ================= */
+    /*
+     * 下面这些命令都是**改用户自己的数据**。
+     *
+     * 上游统一回 { code:301, message:'系统错误' } 表示「未登录」——
+     * 实测匿名状态下返回的都是这同一个 87 字节响应体。
+     * 所以前端拿到 301 要按「需要登录」提示，而不是「系统错误」。
+     *
+     * 原先这里还有一条 playlist_subscribe（收藏别人的歌单）。1.6.0 审查 §7
+     * 实测它**前端零调用方**（netease.js 的 setPlaylistSubscribed 全目录无
+     * 调用点），且参考实现强制走 eapi + checkToken 而 Ripple 只有 weapi，
+     * 订阅是否真生效无法验证。按「前端零调用就删」的既有口径（同 1.5.x
+     * 删内嵌登录页）三端一起撤掉；将来做收藏 UI 时按 eapi 重新实现。
+     */
+    case 'playlist_create': {
+      const name = reqText(p.name, 'playlist_create: 歌单名', 40);
+      const privacy = p.privacy === '10' || p.privacy === 10 ? '10' : '0';
+      return ncmPost('playlist/create', { name: name, privacy: privacy, type: 'NORMAL' });
+    }
+    case 'playlist_delete': {
+      const pid = reqNumericId(p.id, 'playlist_delete: id');
+      return ncmPost('playlist/remove', { ids: '[' + pid + ']' });
+    }
+    case 'playlist_name_update': {
+      const pid = reqNumericId(p.id, 'playlist_name_update: id');
+      const name = reqText(p.name, 'playlist_name_update: 歌单名', 40);
+      return ncmPost('playlist/update/name', { id: pid, name: name });
+    }
+    case 'playlist_desc_update': {
+      const pid = reqNumericId(p.id, 'playlist_desc_update: id');
+      /*
+       * 描述允许清空（空串是合法的「删掉描述」），所以这里不用 reqText。
+       *
+       * M-9：截断也必须按码点。`String.prototype.slice(0, 1000)` 切的是
+       * UTF-16 码元，第 1000 个位置正好落在代理对中间时，会把那个 emoji
+       * 劈成孤立代理项 → JSON 序列化后变成替换字符/问号，用户存的简介里
+       * 出现乱码。Array.from 先按码点切成数组再 slice，天然不会劈开。
+       */
+      const desc = Array.from(String(p.desc == null ? '' : p.desc)).slice(0, 1000).join('');
+      return ncmPost('playlist/desc/update', { id: pid, desc: desc });
+    }
+    /*
+     * 往歌单里加歌 / 从歌单里删歌。
+     *
+     * op 只认 add / del。上游 `imme:'true'` 是「立即生效」开关，
+     * 参考实现也带（module/playlist_tracks.js），实测该 path 存在。
+     *
+     * trackIds 传的是 JSON 数组字符串 `[1,2,3]` —— 不是逗号串，
+     * 这一点与 REST 直觉不同，写错了上游会静默失败（不报错也不加歌）。
+     */
+    case 'playlist_tracks_op': {
+      const pid = reqNumericId(p.id, 'playlist_tracks_op: id');
+      const op = p.op === 'del' ? 'del' : 'add';
+      const ids = reqTrackIds(p.ids, 'playlist_tracks_op: 歌曲 id');
+      return ncmPost('playlist/manipulate/tracks', {
+        op: op, pid: pid, trackIds: JSON.stringify(ids), imme: 'true',
+      });
+    }
+    /* 调整「我的歌单」顺序。ids 是歌单 id 列表，按目标顺序给。 */
+    case 'playlist_order_update': {
+      const ids = reqTrackIds(p.ids, 'playlist_order_update: 歌单 id');
+      return ncmPost('playlist/order/update', { ids: JSON.stringify(ids) });
+    }
+    /*
+     * 改歌单公开/私密。
+     *
+     * 唯一存在的可见性路径是 `playlist/update/privacy`，**没有**
+     * `playlist/update` 这条 —— 后者实测 HTTP 200 + code=404「接口未找到！」。
+     * 参考实现 NeteaseCloudMusicApi 的 module/playlist_privacy.js 里
+     * 那条 `privacy: 0` 是「只做单向公开」的业务选择，不是「0 是标记、
+     * 变私密得换路径」。上游对 privacy 值有校验（传 1 / 999 回 400
+     * 「错误的歌单隐私类型」），0 与 10 都通过。
+     *
+     * 所以两个方向打同一条 path，只靠 privacy 取值区分：
+     *   private=true  → privacy: 10
+     *   private=false → privacy: 0
+     * 三端必须逐字一致（Java / Rust 同改）。
+     */
+    case 'playlist_privacy': {
+      const pid = reqNumericId(p.id, 'playlist_privacy: id');
+      const wantPrivate = p.private === true || p.private === 'true' || p.private === 1 || p.private === '1';
+      return ncmPost('playlist/update/privacy', { id: pid, privacy: wantPrivate ? 10 : 0 });
+    }
     /*
      * 1.4.0 听歌识曲（前端顶栏的识曲按钮 → 录音 → 指纹 → 这里）。
      *

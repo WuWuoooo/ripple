@@ -131,13 +131,11 @@
     "更多": "More",
     "排行榜": "Charts",
     "歌曲": "Songs",
-    "专辑": "Albums",
     "艺人": "Artists",
     "下载": "Downloads",
     "无损": "Lossless",
     "本地": "Local",
     "在线": "Online",
-    "全部歌曲": "All songs",
     "0 首": "0 songs",
     "我的歌单": "My playlists",
     "导入": "Import",
@@ -261,7 +259,6 @@
     "列表": "List",
     "评论": "Comments",
     "歌曲详情": "Song details",
-    "收起": "Collapse",
     "发送": "Send",
     "播放列表": "Up next",
     "5 段": "5 bands",
@@ -346,7 +343,6 @@
     "{n} 项设置": "{n} settings",
     "未知": "Unknown",
     "<div class=\"empty\"><b>还没有专辑</b><p>导入本地音乐或播放网易云曲目后会出现在这里</p></div>": "<div class='empty'><b>No albums yet</b><p>Import local music or play a NetEase Cloud track and it will show up here</p></div>",
-    " 张专辑": " albums",
     "<div class=\"empty\"><b>还没有艺人</b><p>导入本地音乐或播放网易云曲目后会出现在这里</p></div>": "<div class='empty'><b>No artists yet</b><p>Import local music or play a NetEase Cloud track and it will show up here</p></div>",
     " 位艺人": " artists",
     "<div class=\"empty\"><b>本机还没有下载</b><p>「从手机导入音乐」保留的就是本机文件</p></div>": "<div class='empty'><b>No downloads on this device</b><p>Files kept through Import music from phone live here</p></div>",
@@ -501,12 +497,10 @@
     "漫游取不到歌": "Couldn't get songs for Roam",
     "本地曲目没有评论": "Local tracks have no comments",
     "评论需要联网": "Comments need a connection",
-    "读取中…": "Loading…",
     "失败": "Failed",
     " 万": "K",
     "<div class=\"empty\" style=\"padding:26px 0\"><b>还没有评论</b></div>": "<div class='empty' style='padding:26px 0'><b>No comments yet</b></div>",
     " 条": " comments",
-    "歌手": "Artist",
     "时长": "Duration",
     "来源": "Source",
     "音质": "Quality",
@@ -518,7 +512,6 @@
     "受网易云 CDN 限制，文件不会存进 Ripple 曲库；请到浏览器下载列表里找": "The NetEase CDN won't let the file into your Ripple library; look for it in your browser's downloads",
     "下载失败": "Download failed",
     "展开导航": "Expand navigation",
-    "还没有推荐": "No recommendations yet",
     "稍后再来，或先登录": "Come back later, or sign in first",
     "每日": "Daily",
     "<div class=\"plrow\"><div class=\"tx\"><b>正在读取曲目…</b></div></div>": "<div class='plrow'><div class='tx'><b>Loading tracks…</b></div></div>",
@@ -784,7 +777,6 @@
     "接口响应格式异常（": "Unexpected API response format (",
     "错误码 ": "Error code ",
     "接口未返回 code（": "API returned no code (",
-    "需要登录网易云账号": "Needs a NetEase Cloud sign-in",
     "未知曲目": "Unknown track",
     "收藏": "Favorite",
     "只能试听片段（需要会员）": "Preview only (needs a membership)",
@@ -867,7 +859,6 @@
     "{artist} · 正在播放，通知不会打断": "{artist} · now playing, notification won't interrupt",
     "精彩评论 · {n}": "Top comments · {n}",
     "最新评论 · {n}": "Latest comments · {n}",
-    "读取失败": "Failed to load",
     "搜索中…": "Searching…",
     "搜索失败": "Search failed",
     "深色 · 已改为手动": "Dark · now manual",
@@ -918,6 +909,9 @@
     /* [Linux P1] app.js:1691 —— 歌单空状态：整段 HTML 一起登记。
        注意 en 版把双引号换成单引号（HTML 属性引号在译文里换掉不影响解析，
        但能避免与外层 JS 双引号打架），这是本文件既有条目的写法惯例。 */
+    /* 1.6.0「试试这些」：榜单热歌拿不到、本地也没有可播内容时的占位 */
+    "<div class=\"empty\" style=\"padding:26px 10px\"><b>暂时没有可推荐的歌</b><p>联网后这里会显示榜单热歌</p></div>":
+      "<div class='empty' style='padding:26px 10px'><b>Nothing to recommend yet</b><p>Chart hits will show up here once you are online</p></div>",
     "<div class=\"empty\" style=\"padding:26px 10px\"><b>还没有绑定网易云账号</b><p>在「我的」里登录，就能看到你的歌单与收藏</p></div>":
       "<div class='empty' style='padding:26px 10px'><b>Not signed in to NetEase Cloud</b><p>Sign in under Me to see your playlists and likes</p></div>",
 
@@ -951,7 +945,6 @@
     "离线状态下无法获取简介。": "Descriptions aren't available offline.",
     "这张专辑没有提供简介。": "No description was provided for this album.",
     "取专辑简介失败：": "Couldn't load the album description: ",
-    "歌手简介": "About the artist",
     "这首曲目没有带上歌手信息，取不到简介。":
       "This track carries no artist info, so no description can be loaded.",
     "这位歌手没有提供简介。": "No description was provided for this artist.",
@@ -997,7 +990,6 @@
 
     /* 评论区 */
     "评论读取失败": "Couldn't load comments",
-    "加载更多": "Load more",
 
     /* 状态栏歌词设置 */
     "颜色": "Color",
@@ -1110,5 +1102,207 @@
       "Enabled · currently active for this song",
     "这首歌的音频源不支持跨域读取，均衡器对它不生效。<br>换一首、或换成「从手机导入」的本地歌曲即可听到效果。":
       "This song's audio source does not allow cross-origin reads, so the equalizer has no effect on it.<br>Try another song, or a local track imported from your phone.",
+    /* ---------- 1.6.0：歌单管理面板 ---------- */
+    "管理": "Manage",
+    "管理歌单": "Manage playlist",
+    "新建": "New",
+    "新建歌单": "New playlist",
+    "改名": "Rename",
+    "改描述": "Edit description",
+    "添加歌曲": "Add songs",
+    "设为公开": "Make public",
+    "设为私密": "Make private",
+    "调整歌单顺序": "Reorder playlists",
+    "删除歌单": "Delete playlist",
+    "重命名歌单": "Rename playlist",
+    "新的歌单名（最多 40 字）": "New playlist name (max 40 characters)",
+    "歌单名（最多 40 字）": "Playlist name (max 40 characters)",
+    "歌单名最多 40 字": "Playlist name must be at most 40 characters",
+    "名字不能为空": "Name cannot be empty",
+    "已改名": "Renamed",
+    "修改歌单描述": "Edit playlist description",
+    "最多 1000 字，留空即删除描述": "Up to 1000 characters; leave empty to remove the description",
+    "没有可添加的歌曲": "Nothing to add",
+    "曲库里的在线歌曲都已经在这个歌单里了":
+      "Every online track in your library is already in this playlist",
+    "选择要加入的歌": "Pick songs to add",
+    "搜索歌曲或歌手": "Search songs or artists",
+    "没有匹配的歌曲": "No matching songs",
+    "设为私密歌单？": "Make this playlist private?",
+    "设为公开歌单？": "Make this playlist public?",
+    "私密歌单只有你自己能看到": "A private playlist is visible only to you",
+    "公开后其他人可以在你的主页看到": "Once public, others can see it on your profile",
+    "已修改": "Changed",
+    "现在是私密歌单": "It is now a private playlist",
+    "现在是公开歌单": "It is now a public playlist",
+    "用上下箭头调整，改完点保存": "Use the arrows to reorder, then hit Save",
+    "已调整": "Reordered",
+    "上移": "Move up",
+    "下移": "Move down",
+    "删除这个歌单？": "Delete this playlist?",
+    "「{name}」会被永久删除，歌曲本身不受影响，但这个操作不能撤销":
+      "\u201c{name}\u201d will be permanently deleted. The songs themselves are unaffected, but this cannot be undone.",
+    "已删除": "Deleted",
+    "已创建": "Created",
+    "保存": "Save",
+    "加入（": "Add (",
+    "{n} 张": "{n} playlists",
+    /* 1.6.0：首页 hero 轮播 / 分类页 / 歌手页 / 歌单管理 */
+    /* 数字后缀：中文用「N 首歌」「N 张专辑」，英文要变成「N songs」，
+       所以把「 首歌」「 张」这类单位单独收进词典（与既有的「N 首」同一形状）。 */
+    " 首歌": " songs",
+    "张": " albums",
+    " 张": " albums",
+    "张专辑": " albums",
+    /* 1.6.0：搜索结果歌手卡的副行与区块标题。
+       这两条是**插值模板**（含 {n}），与上面那批「纯后缀」不是一回事 ——
+       后缀只能拼在数字后面，模板要整句替换，两者不能互相替代。 */
+    "{n} 张专辑": "{n} albums",
+    "{n} 首歌": "{n} songs",
+    "歌手 · {n}": "Artists · {n}",
+    /* 1.6.0：分类入口条末尾那颗（原来在发现页是独立的「全部 ›」按钮） */
+    "全部分类": "All genres",
+    "歌手页分组": "Artist sections",
+    "首页放松精选卡片": "Home relax picks card",
+    "首页雷达歌单卡片": "Home radar playlists card",
+    "歌手": "Artist",
+    "分类": "Genres",
+    "歌手简介": "About the artist",
+    "相似歌手": "Similar artists",
+    "播放热门": "Play top songs",
+    "热门": "Top",
+    "全部歌曲": "All songs",
+    "专辑": "Albums",
+    "展开": "Expand",
+    "收起": "Collapse",
+    "加载更多": "Load more",
+    "加载失败": "Failed to load",
+    "读取失败": "Failed to load",
+    "读取中…": "Loading…",
+    "这位歌手还没有热门歌曲": "This artist has no top songs yet",
+    "没有歌曲": "No songs",
+    "没有专辑": "No albums",
+    "这张专辑没有可播放的曲目": "This album has no playable tracks",
+    "正在读取歌手…": "Loading artist…",
+    "<div class=\"plrow\"><div class=\"tx\"><b>正在读取歌手…</b></div></div>":
+      "<div class=\"plrow\"><div class=\"tx\"><b>Loading artist…</b></div></div>",
+    "正在读取歌单…": "Loading playlists…",
+    "<div class=\"plrow\"><div class=\"tx\"><b>正在读取歌单…</b></div></div>":
+      "<div class=\"plrow\"><div class=\"tx\"><b>Loading playlists…</b></div></div>",
+    "按分类浏览": "Browse by genre",
+    "歌单分类": "Genres",
+    "这个分类下暂时没有歌单": "No playlists in this genre yet",
+    "首歌": " songs",
+    " 张专辑": " albums",
+    /* hero 轮播的第 2、3 张卡片 */
+    "为你精选": "Picked for you",
+    "放松一下": "Take it easy",
+    "按你最近的收听挑的": "Based on what you've been playing",
+    "{n} 首为你挑选": "{n} tracks picked for you",
+    "雷达歌单": "Radar playlists",
+    "雷达": "Radar",
+    "和你的口味最接近的歌单": "Playlists that match your taste",
+    "打开歌单": "Open playlist",
+    "首页": "Home",
+    "放松精选卡片": "Relax picks card",
+    "首页头部第二张卡，按你口味推的歌": "Second hero card — songs picked for your taste",
+    "雷达歌单卡片": "Radar playlists card",
+    "首页头部第三张卡，和你口味最接近的歌单": "Third hero card — playlists closest to your taste",
+    /* 首页 hero / 分类入口条的次要文案 */
+    "稍后再来": "Try again later",
+    "还没有歌单": "No playlists yet",
+    "还没有推荐": "No recommendations yet",
+    /* 统计数字的缩写单位（netease.js 的 _shortCount） */
+    "万": "0K",
+    "亿": "00M",
+    " 次播放": " plays",
+    /* 歌单管理（写操作）的失败提示。这些 message 会被前端 toast 出来，
+       所以必须与后端抛的文案逐字对应，否则英文界面下还是中文。 */
+    "需要登录后才能修改歌单": "Sign in to edit your playlists",
+    "需要登录网易云账号": "Sign in to your NetEase account",
+    "新建失败": "Couldn't create",
+    "删除失败": "Couldn't delete",
+    "改名失败": "Couldn't rename",
+    "修改失败": "Couldn't save",
+    "移出失败": "Couldn't remove",
+    "添加失败": "Couldn't add",
+    "调整顺序失败": "Couldn't reorder",
+    "修改可见性失败": "Couldn't change visibility",
+    "收藏失败": "Couldn't subscribe",
+    "取消收藏失败": "Couldn't unsubscribe",
+    "没有可调整的歌单": "No playlists to reorder",
+    "没有要操作的歌曲": "Nothing to act on",
+    /* ===== 2026-12-12 · 审查修复（1.6.0）新增 ===== */
+    "移出歌曲": "Remove songs",
+    "没有可移出的歌曲": "No songs to remove",
+    "这个歌单还是空的": "This playlist is still empty",
+    "选择要移出的歌": "Pick songs to remove",
+    "移出": "Remove",
+    "已移出": "Removed",
+    "收藏的别人歌单不能调整顺序": "Playlists you saved from others can't be reordered",
+    "加入": "Add",
+    /*
+     * 后端（server.js）的参数校验消息。
+     *
+     * 这些串会**原样进前端 toast 的副标题**（toast 对 e.message 做 esc 直出，
+     * 不翻译），所以英文界面下必然是中文 —— 审查 M-8 记的就是这一条。
+     * 治本方案是后端改成结构化 code + args、前端按 code 查词典（涉及三端）；
+     * 这里按报告建议的低成本方案先把 20 条完整串补齐。
+     *
+     * ⚠️ 必须写**完整串**：T() 是整串匹配优先，再按 ' · ' 切段、再走片段，
+     * 只写前缀或后缀匹配不上。
+     */
+    "artist_albums: id 必须是数字": "artist_albums: id must be a number",
+    "artist_intro: id 必须是数字": "artist_intro: id must be a number",
+    "artist_songs: id 必须是数字": "artist_songs: id must be a number",
+    "artist_top_song: id 必须是数字": "artist_top_song: id must be a number",
+    "playlist_create: 歌单名 不能为空": "playlist_create: playlist name cannot be empty",
+    "playlist_create: 歌单名 最多 40 字": "playlist_create: playlist name is limited to 40 characters",
+    "playlist_delete: id 必须是数字": "playlist_delete: id must be a number",
+    "playlist_desc_update: id 必须是数字": "playlist_desc_update: id must be a number",
+    "playlist_name_update: id 必须是数字": "playlist_name_update: id must be a number",
+    "playlist_name_update: 歌单名 不能为空": "playlist_name_update: playlist name cannot be empty",
+    "playlist_name_update: 歌单名 最多 40 字": "playlist_name_update: playlist name is limited to 40 characters",
+    "playlist_order_update: 歌单 id 一次最多 1000 首": "playlist_order_update: at most 1000 playlist ids at a time",
+    "playlist_order_update: 歌单 id 不能为空": "playlist_order_update: playlist ids cannot be empty",
+    "playlist_order_update: 歌单 id 里有不合法的歌曲 id": "playlist_order_update: playlist ids contain an invalid song id",
+    "playlist_privacy: id 必须是数字": "playlist_privacy: id must be a number",
+    "playlist_tracks_op: id 必须是数字": "playlist_tracks_op: id must be a number",
+    "playlist_tracks_op: 歌曲 id 一次最多 1000 首": "playlist_tracks_op: at most 1000 songs at a time",
+    "playlist_tracks_op: 歌曲 id 不能为空": "playlist_tracks_op: song ids cannot be empty",
+    "playlist_tracks_op: 歌曲 id 里有不合法的歌曲 id": "playlist_tracks_op: song ids contain an invalid song id",
+    "simi_artist: id 必须是数字": "simi_artist: id must be a number",
+    /*
+     * 其余读接口 / 识别接口的参数校验消息（1.6.0 之前就有，但同样会进 toast）。
+     * 与上面那一批同一个理由：toast 现在对 e.message 走 TT()，词典里没有
+     * 就会在英文界面露出中文。
+     */
+    "comment_floor: threadId 不合法": "comment_floor: invalid threadId",
+    "comment_floor: parentCommentId 必须是数字": "comment_floor: parentCommentId must be a number",
+    "comment_floor: limit 必须是数字": "comment_floor: limit must be a number",
+    "comment_floor: limit 超出范围 1-100": "comment_floor: limit must be between 1 and 100",
+    "comment_reply: threadId 不合法": "comment_reply: invalid threadId",
+    "comment_reply: commentId 必须是数字": "comment_reply: commentId must be a number",
+    "comment_reply: 内容不能为空": "comment_reply: content cannot be empty",
+    "comment_reply: 最多 140 字": "comment_reply: limited to 140 characters",
+    "comment_like: threadId 不合法": "comment_like: invalid threadId",
+    "comment_like: commentId 必须是数字": "comment_like: commentId must be a number",
+    "comment_like: like 只能是 true / false": "comment_like: like must be true or false",
+    "song_detail: ids 必须是数字逗号串": "song_detail: ids must be a comma-separated list of numbers",
+    "song_detail: ids 不能为空": "song_detail: ids cannot be empty",
+    "album_detail: id 必须是数字": "album_detail: id must be a number",
+    "artist_detail: id 必须是数字": "artist_detail: id must be a number",
+    "comment_add: id 必须是数字": "comment_add: id must be a number",
+    "comment_add: 内容不能为空": "comment_add: content cannot be empty",
+    "comment_add: 最多 140 字": "comment_add: limited to 140 characters",
+    "comments: id 必须是数字": "comments: id must be a number",
+    "audio_match: rawdata 缺失或过大": "audio_match: rawdata is missing or too large",
+    "audio_match: rawdata 不是合法 base64": "audio_match: rawdata is not valid base64",
+    "audio_match: duration 必须是 6 秒（指纹固定取样长度）": "audio_match: duration must be 6 seconds (fixed fingerprint window)",
+    "audio_match: sessionId 非法": "audio_match: invalid sessionId",
+    "操作失败，请稍后重试": "Something went wrong, try again later",
+    "歌单名不能为空": "Playlist name cannot be empty",
+    "歌曲列表不能为空": "Song list cannot be empty",
+    "歌单列表不能为空": "Playlist list cannot be empty",
   });
 })(window);

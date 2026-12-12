@@ -206,23 +206,119 @@ async function withApp(fn) {
         };
       },
       isOpen(k) { const s = this.slot(k); return !!(s && s.classList.contains('open')); },
+
+      /*
+       * ===== 等「这段过渡真的跑完」（1.6.0 修本文件反复翻红）=====
+       *
+       * 本文件原来处处是 「await sleep(N)」 猜时长，实测有三个坑，全都不是产品问题：
+       *
+       *   ① **点击时监听器还没挂上**。「bindEvents()」 在 boot() 里，而 boot 是
+       *      DOMContentLoaded 之后跑的 async 函数，前面还 「await Store.restoreLocal()」。
+       *      负载高时 readyState=complete 之后再等 1.2s 仍可能没到 bindEvents，
+       *      那次 click 打在一个**没有监听器**的 <a> 上，什么都没发生 ——
+       *      报错是「没能切到设置页（home !== settings）」。
+       *   ② **展开过程有两个平台期**。实测真读数（411×914，glassBlur）：
+       *        t=0/150  h=0   busy=true      ← 强制回流那段，高度还没开始长
+       *        t=300~750 h=127.81 busy=false  ← 中间平台，持续 600ms
+       *        t=900+    h=132                ← 真正的内容高度
+       *      所以「连续两帧高度不变」也不够 —— 会停在 127.81 那个平台上。
+       *   ③ **收起刚开始时高度还是满值**。点收起后头 100ms 内高度仍 ≈132，
+       *      以「高度稳定」为条件会立刻返回 132，于是报「收起后仍占 132px」——
+       *      本文件最近两次翻红就是这一条，看起来像严重的布局 bug，其实只是
+       *      在过渡的第 0ms 读了数。
+       *
+       * 正确的等待信号**产品自己就有**：「.acc-busy」。accExpand / accCollapse
+       * 都是同步 add('acc-busy')，并在 「accDurMs() + 40」 毫秒后摘掉；CSS 里
+       * 「.acc-slot.acc-busy{will-change:grid-template-rows}」 说明它就是这个语义。
+       * 「busy 摘掉 + 之后连续若干帧高度不再变」= 这段过渡确实结束了，与机器忙闲无关。
+       *
+       * 判据本身一个字没放宽：等完之后仍然断言「展开 > 20px」「收起 = 0px」，
+       * 所以「预览展不开」「收起留 10px」这两类真缺陷照样红。
+       */
+      waitIdle(k, opts) {
+        const o = opts || {};
+        const maxMs = o.timeout || 8000;
+        const quiet = o.quiet || 12;   /* ≈200ms 高度不变才算稳 */
+        const self = this;
+        return new Promise(function (res) {
+          const s = self.slot(k);
+          if (!s) return res(-1);
+          const t0 = performance.now();
+          let last = NaN;
+          let same = 0;
+          function tick() {
+            const h = +s.getBoundingClientRect().height.toFixed(2);
+            const busy = s.classList.contains('acc-busy');
+            if (!busy && Math.abs(h - last) < 0.01) same++; else same = 0;
+            last = h;
+            /* 超时也返回当前值：让调用方按原判据断言，而不是卡死报「超时」 */
+            if (same >= quiet || performance.now() - t0 > maxMs) return res(h);
+            requestAnimationFrame(tick);
+          }
+          requestAnimationFrame(tick);
+        });
+      },
     };
     1
   `);
 
-  /* 切到设置页 */
-  await ev(`(function () {
-    const a = [].slice.call(document.querySelectorAll('[data-nav]'))
-      .filter(function (x) { return x.dataset.nav === 'settings'; })[0];
-    if (a) a.click();
-  })(); 1`);
-  await sleep(1000);
-  const page = await ev(`(document.querySelector('.page.on') || {}).dataset
-    ? document.querySelector('.page.on').dataset.page : ''`);
-  assert.equal(page, 'settings', '没能切到设置页（手风琴都在那一页里）');
+  /*
+   * ===== 1.6.0：固定 sleep 换成「等到条件成立」=====
+   *
+   * 本文件原来全是 `await sleep(N)` 猜时长。在本机全量并发跑时实测翻红过两次，
+   * 两次都不是产品问题，都是**猜的时间不够**：
+   *
+   *   ① 「没能切到设置页（home !== settings）」—— 点击那一刻导航监听还没挂上。
+   *      `bindEvents()` 在 boot() 里，而 boot 是 DOMContentLoaded 后跑的
+   *      async 函数，前面还 `await Store.restoreLocal()`。负载高时
+   *      readyState=complete 之后再等 1200ms 仍然可能没到 bindEvents，
+   *      于是那个 click 打在一个**还没有监听器**的 <a> 上，什么都不发生。
+   *   ② 「展开后高度只有 7.89px」—— 展开过渡（--dur-l=520ms）在负载下被拉长，
+   *      900ms 后量到的是**过渡中间值**，不是终点。
+   *
+   * 猜时间必然要么不够（假红）要么浪费（每次都多等）。这里改成轮询真实状态：
+   * 条件成立立刻往下走，超时才放弃。**关键是不能把判据也放宽** ——
+   * 超时之后仍然走原来的断言，所以「预览真的展不开」「收起真的留 10px」
+   * 这两类产品缺陷照样红，只是不再因为机器忙而红。
+   *
+   * 导航这一处用「点一次、等 200ms、看结果，最多 40 次」而不是单纯轮询：
+   * 监听器没挂上时点击是**空操作**，只轮询状态永远不会成立，必须重试点击。
+   * go() 在已经处于目标页时会提前 return，重复点击无副作用。
+   */
+  const pageOf = `(document.querySelector('.page.on') || {}).dataset
+    ? document.querySelector('.page.on').dataset.page : ''`;
+
+  let pageOk = false;
+  for (let i = 0; i < 40; i++) {
+    await ev(`(function () {
+      const a = [].slice.call(document.querySelectorAll('[data-nav]'))
+        .filter(function (x) { return x.dataset.nav === 'settings'; })[0];
+      if (a) a.click();
+    })(); 1`);
+    await sleep(200);
+    if (await ev(pageOf) === 'settings') { pageOk = true; break; }
+  }
+  assert.equal(await ev(pageOf), 'settings',
+    '没能切到设置页（手风琴都在那一页里）—— 已重试点击 40 次，导航监听可能没挂上');
+  assert.ok(pageOk, '导航最终到了设置页，但过程与预期不符');
+
+  /*
+   * 等到「这一项的过渡真的跑完」为止 —— 判据在页面内的 __ACC.waitIdle 里，
+   * 用的是产品自己的 .acc-busy 标记（参见那里的长注释）。
+   *
+   * 这里只做 Node 侧的超时兜底：页面若因故没返回（Chrome 卡住），
+   * 不能让整条用例挂死，超时就返回最后一个读数、让原判据去红/绿。
+   */
+  const waitSettled = async (k, opts) => {
+    const p = ev(`__ACC.waitIdle(${JSON.stringify(k)}, ${JSON.stringify(opts || {})})`);
+    const guard = new Promise((r) => setTimeout(() => r('__timeout__'), 15000));
+    const v = await Promise.race([p, guard]);
+    if (v === '__timeout__') return await ev(`__ACC.H(${JSON.stringify(k)})`).catch(() => -1);
+    return v;
+  };
 
   try {
-    await fn({ ev, sleep });
+    await fn({ ev, sleep, waitSettled });
   } finally {
     try { chrome.kill(); } catch (e) { /* 已经退了 */ }
     try { srv.server.close(); } catch (e) { /* 同上 */ }
@@ -233,7 +329,7 @@ async function withApp(fn) {
 
 test('手风琴收起后高度必须精确归零（量真几何，不看源码）',
   { skip: SKIP ? ('本机没有 ' + CHROME) : false }, async () => {
-    await withApp(async ({ ev, sleep }) => {
+    await withApp(async ({ ev, sleep, waitSettled }) => {
       const keys = await ev('window.__ACC.keys');
       assert.equal(keys.length, 5, '五项手风琴都要覆盖');
 
@@ -242,26 +338,31 @@ test('手风琴收起后高度必须精确归零（量真几何，不看源码�
         /*
          * 先归位到收起态（前一项的展开状态会互相干扰 —— 手风琴同一时刻只开一块）。
          * slot 在**第一次展开之前根本不存在**，所以这里先点开一次把结构建出来。
+         *
+         * 等待交给 __ACC.waitIdle（用产品自己的 .acc-busy 标记），
+         * 理由见那里与 withApp 的长注释。判据本身一个字没改。
          */
+        const settle = () => waitSettled(k);
+
         if (!(await ev(`!!__ACC.slot('${k}')`))) {
           await ev(`__ACC.host('${k}').click(); 1`);
-          await sleep(800);
+          await settle();
         }
         if (await ev(`__ACC.isOpen('${k}')`)) {
           await ev(`__ACC.host('${k}').click(); 1`);
-          await sleep(800);
+          await settle();
         }
 
         /* 正式展开 */
         await ev(`__ACC.host('${k}').click(); 1`);
-        await sleep(900);
+        await settle();
         const opened = await ev(`__ACC.measure('${k}')`);
         assert.ok(opened.h > 20,
           `[${k}] 展开后高度只有 ${opened.h}px —— 预览没真的展开，后面的收起断言就没有意义`);
 
         /* 收起，等过渡彻底跑完 */
         await ev(`__ACC.host('${k}').click(); 1`);
-        await sleep(1000);
+        await settle();
         const closed = await ev(`__ACC.measure('${k}')`);
 
         if (Math.abs(closed.h) > 0.5) {
@@ -290,18 +391,19 @@ test('手风琴收起后高度必须精确归零（量真几何，不看源码�
  */
 test('手风琴收拢过程中不能中途冻住（撞 min-content 下限的形态）',
   { skip: SKIP ? ('本机没有 ' + CHROME) : false }, async (t) => {
-    await withApp(async ({ ev, sleep }) => {
+    await withApp(async ({ ev, sleep, waitSettled }) => {
       const k = 'glassBlur';
+      const settle = () => waitSettled(k);
       if (!(await ev(`!!__ACC.slot('${k}')`))) {
         await ev(`__ACC.host('${k}').click(); 1`);
-        await sleep(800);
+        await settle();
       }
       if (await ev(`__ACC.isOpen('${k}')`)) {
         await ev(`__ACC.host('${k}').click(); 1`);
-        await sleep(800);
+        await settle();
       }
       await ev(`__ACC.host('${k}').click(); 1`);
-      await sleep(900);
+      await settle();
 
       /*
        * 逐帧采样收拢全过程。
@@ -367,7 +469,8 @@ test('手风琴收拢过程中不能中途冻住（撞 min-content 下限的形�
         /* 每次重测都要把槽位收回展开态，否则「收拢」没有可下降的高度 */
         if (!(await ev(`__ACC.isOpen('${k}')`))) {
           await ev(`__ACC.host('${k}').click(); 1`);
-          await sleep(800);
+          /* 等展开过渡真的跑完再采「收拢」—— 否则采到的是展开过程本身 */
+          await settle();
         }
         const out = await sampleCollapse();
         await sleep(200);

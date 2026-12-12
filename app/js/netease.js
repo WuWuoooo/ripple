@@ -523,6 +523,13 @@
         title: p.name,
         sub: (p.trackCount || p.playCount || 0) + ' 首',
         cover: cover(p.coverImgUrl || p.picUrl, 600),
+        /*
+         * 1.6.0 修 H-6：上游 `user/playlist` 返回的是「我创建的 + 我收藏的」全集。
+         * 歌单排序（`playlist/order/update`）只接受**本人创建歌单的全量 id**，
+         * 混入收藏 id 会被上游拒绝 —— 所以排序必须能区分这两类。
+         * `kind` 是给人看的展示文案（还会被翻译），不能拿它当判据。
+         */
+        subscribed: !!p.subscribed,
         kind: p.subscribed ? '收藏' : '歌单',
         playCount: p.playCount,
         tracks: null,
@@ -558,6 +565,50 @@
       return { total: (r.result && r.result.playlistCount) || pls.length, list: this.mapPlaylists(pls) };
     },
 
+    /**
+     * 搜索歌手（type=100）。
+     *
+     * ===== 为什么必须加这一条（1.6.0）=====
+     * 1.6.0 加了歌手页，但**搜索里根本搜不到歌手** —— 搜索结果只有
+     * 歌单（type=1000）和单曲（type=1）两块。于是歌手页唯一的入口
+     * 只剩「歌曲行副行里的歌手名」，用户搜「周杰伦」看到的是一堆歌，
+     * 想要「周杰伦这个人」的页面就得先播一首、或从列表里找。
+     * 那条入口在真机上几乎不可发现，等于 1.6.0 加的整个歌手页白做。
+     *
+     * 实测（本机，2026-12-12）：`search?type=100` 返回
+     *   { result: { artistCount: 6, artists: [{ id, name, picUrl,
+     *     albumSize, musicSize, alias, ... }] } }
+     * 匿名可读，不需要登录。
+     *
+     * 字段映射只取本 App 用得上的四个：id / 名字 / 头像 / 专辑数歌曲数。
+     * alias（英文名、曾用名）拼在名字后面，因为搜「Jay Chou」命中的
+     * 歌手如果只显示「周杰伦」，用户会怀疑搜错了。
+     */
+    async searchArtists(kw, limit = 10, offset = 0) {
+      const r = await this.call('search', { keywords: kw, type: 100, limit, offset });
+      const arr = (r.result && r.result.artists) || [];
+      const list = [];
+      for (const a of arr) {
+        /* 与 mapSong / mapPlaylist 同一约定：映射不出来的返回 null 并过滤掉 */
+        if (!a || typeof a !== 'object') continue;
+        if (a.id === undefined || a.id === null || a.id === '') continue;
+        const alias = Array.isArray(a.alias) ? a.alias.filter(Boolean) : [];
+        list.push({
+          id: a.id,
+          name: a.name || '',
+          /* alias 只取第一个：多的会挤爆副行，而且第二个通常是日文/韩文名 */
+          alias: alias[0] || '',
+          cover: cover(a.picUrl || a.img1v1Url || '', 300),
+          albumSize: a.albumSize || 0,
+          musicSize: a.musicSize || 0,
+        });
+      }
+      return {
+        total: (r.result && r.result.artistCount) || list.length,
+        list,
+      };
+    },
+
     async songDetail(ids) {
       if (!ids || !ids.length) return [];
       const r = await this.call('song_detail', { ids: ids.join(',') });
@@ -590,6 +641,14 @@
         company: a.company || '',
         description: (a.description || '').trim(),
         artists: (a.artists || []).map((x) => ({ id: x.id, name: x.name })).filter((x) => x.name),
+        /*
+         * 1.6.0：专辑曲目。
+         *
+         * `v1/album/{id}` 的响应里本来就带 songs（实测 9 首），以前这里
+         * 只映射简介字段、把 songs 丢了 —— 所以「歌手页 → 专辑」点进去
+         * 没有曲目可显示。加上这一项是纯增量：老调用点读不到也不受影响。
+         */
+        songs: this.mapSongs((r && r.songs) || []),
       };
     },
 
@@ -657,7 +716,36 @@
         sub: (pl.tracks ? pl.tracks.length : pl.trackCount) + ' 首',
         cover: cover(pl.coverImgUrl, 600),
         desc: (pl.description || '').slice(0, 200),
+        /*
+         * 1.6.0 修：「改描述」读的字段叫 `description`，但这里以前只映射了
+         * `desc`（还截断到 200 字）—— 于是管理面板的 `cur.description` 恒为
+         * undefined，弹窗初值永远是空串，而且用户直接点保存会用空串**覆盖掉
+         * 上游已有描述**（后端明确允许空串，语义是「删掉描述」）。
+         *
+         * 为什么另开一个字段而不是把 app.js 改读 `desc`：`desc` 被截到 200 字，
+         * 保存上限是 1000 字，用它回填会把 200 字以外的原文截断覆盖上游，
+         * 那是更糟的副作用。两份字段职责不同：`desc` 给副行展示用，
+         * `description` 给编辑面板用。
+         */
+        description: pl.description || '',
         creator: (pl.creator && pl.creator.nickname) || '',
+        /*
+         * 1.6.0：歌单管理需要知道「这张歌单是不是我的」。
+         * 上游对「改别人的歌单」与「没登录」回同一个 301，从错误码上分不开，
+         * 只能事先判 creator.userId —— 所以这里必须把这两项带出来。
+         * privacy 也一并带上，管理面板要按它决定显示「设为公开」还是「设为私密」。
+         *
+         * 审查 L-5：上游该字段的取值语义（10 = 私密 / 0 = 公开）**本地无法实测** ——
+         * 需要登录态才能拿到自己的歌单，而本机只有 android.jar，没有真机账号。
+         * 现有取值来自参考实现与上游写接口的契约（playlist/update/privacy 收
+         * 10/0 两个值，传 1/999 会回 400「错误的歌单隐私类型」）。
+         * 这里只做一件事：**解析要宽**（上游把数字写成字符串的情况也认），
+         * 免得因为一个 "10" 让按钮文案永远显示成相反状态。
+         * 真机确认语义后如果要改，只改这一处与 managePrivacy 的判据。
+         */
+        creatorId: (pl.creator && pl.creator.userId) || 0,
+        privacy: Number(pl.privacy) === 10 ? 10 : 0,
+        userId: pl.userId || 0,
         tracks: this.mapSongs(pl.tracks),
       };
     },
@@ -715,7 +803,24 @@
     async hotSearch() {
       try {
         const r = await this.call('hot_search', {});
-        return (r.data || []).slice(0, 10).map((x) => x.searchWord).filter(Boolean);
+        /*
+         * 1.6.0：解析目标换了一条上游，形状也变了。
+         *
+         * 旧路径 search/hot/detail 已下线（实测 404）；现在打 hotsearchlist/get。
+         * 好消息是**返回体里仍然有 data[].searchWord** —— 实测响应同时带
+         * `data:[{searchWord,score,iconType,...}]` 和 `trp.rules:[串]`。
+         * 所以这里不用改解析逻辑，只需保留原写法；但确实要防一手：
+         * 若哪天 data 没了，就从 trp.rules 的 `HOT_SEARCH_SONG#@#::词::...`
+         * 里抠关键词 —— 那是同一批热搜的第二份表达。
+         */
+        const fromData = (r.data || []).map((x) => x && x.searchWord).filter(Boolean);
+        if (fromData.length) return fromData.slice(0, 10);
+        const rules = (r.trp && r.trp.rules) || [];
+        const fromRules = rules.map((s) => {
+          const m = /^HOT_SEARCH_SONG#@#::([^:]*?)::/.exec(String(s));
+          return m ? m[1].trim() : '';
+        }).filter(Boolean);
+        return fromRules.slice(0, 10);
       } catch (e) {
         /*
          * 审查 3.3：以前完全不报错、静默返回空数组 ——
@@ -924,6 +1029,376 @@
       }
       return songs;
     },
+
+    /* ================= 1.6.0 新接的接口 ================= */
+
+    /**
+     * 歌单分类目录：{ all:{name,...}, sub:[{name,category,hot,usedCount}] }。
+     *
+     * 返回拍平后的 name 数组（「全部」永远排第一）。
+     * 上游 sub 里每一项都有 name，但顺序是按 category 的，热门分类
+     * 另外由 playlistHotTags() 给 —— 这里只保证「有个能点的名字列表」。
+     */
+    async playlistCatalogue() {
+      const r = await this.call('playlist_catalogue', {});
+      const out = [];
+      const all = r && r.all && r.all.name;
+      if (all) out.push(String(all));
+      else out.push('全部');
+      const sub = (r && r.sub) || [];
+      for (const s of sub) {
+        if (s && s.name && !out.includes(String(s.name))) out.push(String(s.name));
+      }
+      return out;
+    },
+
+    /**
+     * 热门歌单分类，按 usedCount 降序。
+     *
+     * 与 playlistCatalogue() 的差别：这个带使用次数，用来决定
+     * 「发现页那条分类入口条」先显示哪几个 —— 目录里几十个分类
+     * 全铺出来会把页面撑爆，所以要有个热度依据。
+     */
+    async playlistHotTags(limit = 12) {
+      const r = await this.call('playlist_hot_tags', {});
+      const tags = (r && r.tags) || [];
+      const rows = [];
+      for (const t of tags) {
+        const tag = (t && t.playlistTag) || t || {};
+        const name = tag.name || tag.tagName;
+        if (!name) continue;
+        rows.push({ name: String(name), count: Number(tag.usedCount || 0) });
+      }
+      rows.sort((a, b) => b.count - a.count);
+      return rows.slice(0, limit).map((x) => x.name);
+    },
+
+    /** 按分类取歌单。返回 { total, list } 与 searchPlaylists 同构。 */
+    async playlistByCategory(cat, limit = 24, offset = 0) {
+      const r = await this.call('playlist_category_list', {
+        cat: String(cat == null ? '全部' : cat), limit, offset,
+      });
+      const pls = (r && r.playlists) || [];
+      if (pls.length) {
+        return { total: Number(r.total || r.playlistCount || pls.length), list: this.mapPlaylists(pls) };
+      }
+      /*
+       * 兜底：分类接口偶尔给 banners 而不给 playlists（新品位/活动位）。
+       * 这时候退回「网友精选碟」按同一个分类再问一次，而不是回一张空气单。
+       */
+      const r2 = await this.call('top_playlist', { cat, limit, offset, order: 'hot' });
+      const p2 = (r2 && r2.playlists) || [];
+      return { total: Number(r2 && (r2.total || r2.playlistCount) || p2.length), list: this.mapPlaylists(p2) };
+    },
+
+    /** 网友精选碟 */
+    async topPlaylists(cat = '全部', limit = 30, offset = 0, order = 'hot') {
+      const r = await this.call('top_playlist', { cat, limit, offset, order });
+      const pls = (r && r.playlists) || [];
+      return { total: Number((r && (r.total || r.playlistCount)) || pls.length), list: this.mapPlaylists(pls) };
+    },
+
+    /**
+     * 所有榜单的摘要（不含曲目）。
+     *
+     * 每项含 id / name / coverImgUrl / updateFrequency / trackCount。
+     * 「排行榜 → 全部榜单」列表页用它；点进某个榜再用 toplist。
+     */
+    async toplistDetail() {
+      const r = await this.call('toplist_detail', {});
+      const list = (r && r.list) || [];
+      return list.map((x) => ({
+        plId: x.id,
+        title: x.name || '',
+        cover: cover(x.coverImgUrl || x.coverImgUrl, 400),
+        sub: (x.updateFrequency || '') + (x.trackCount ? ' · ' + x.trackCount + ' 首' : ''),
+        desc: x.description || '',
+        playCount: x.playCount,
+      })).filter((x) => x.plId);
+    },
+
+    /**
+     * 网易云首页整页数据（15 个区块，400KB）。
+     *
+     * 1.6.0 只用两块：
+     *   HOMEPAGE_BLOCK_STYLE_RCMD  「专属你的放松精选」—— 按口味推的歌曲
+     *   HOMEPAGE_BLOCK_MGC_PLAYLIST   「雷达歌单」
+     * 其余区块不渲染（官方版式照搬过来会丢掉 Ripple 自己的观感）。
+     *
+     * 返回 { styleSongs:[曲目], radarPlaylists:[歌单] }，取不到的项就是空数组。
+     * 「取不到」与「本来就没有」在前端表现一致（都是不显示那张 hero 卡），
+     * 所以这里不抛错 —— 整页 400KB 里少一块太正常了。
+     */
+    async homepageBlocks() {
+      const r = await this.call('homepage_block', {});
+      const blocks = (r && r.data && r.data.blocks) || [];
+      if (!blocks.length) return { styleSongs: [], radarPlaylists: [] };
+
+      let styleSongs = [];
+      let radarPlaylists = [];
+      for (const b of blocks) {
+        if (!b) continue;
+        const code = String(b.blockCode || '');
+        /*
+         * 一块的结构是固定三层：block.creatives[] → creative.resources[] →
+         * resource. 具体字段。歌曲在 resourceExtInfo 里（不是顶层 ar/al），
+         * 歌单则是 uiElement.image.imageUrl + resourceId。
+         */
+        if (code === 'HOMEPAGE_BLOCK_STYLE_RCMD' && !styleSongs.length) {
+          styleSongs = this._songFromHomepageCreatives(b.creatives).slice(0, 12);
+        } else if (code === 'HOMEPAGE_BLOCK_MGC_PLAYLIST' && !radarPlaylists.length) {
+          radarPlaylists = this._playlistFromHomepageCreatives(b.creatives).slice(0, 12);
+        }
+        if (styleSongs.length && radarPlaylists.length) break;
+      }
+      return { styleSongs, radarPlaylists };
+    },
+
+    /** 首页区块里的歌曲：resourceExtInfo.song 是完整曲目对象 */
+    _songFromHomepageCreatives(creatives) {
+      const out = [];
+      for (const c of creatives || []) {
+        for (const res of (c && c.resources) || []) {
+          const info = res && res.resourceExtInfo;
+          const song = info && info.song;
+          if (!song || song.id == null) continue;
+          const mapped = this.mapSongs([song])[0];
+          if (mapped) out.push(mapped);
+        }
+      }
+      return out;
+    },
+
+    /** 首页区块里的歌单：标题在 uiElement.mainTitle.title，封面在 uiElement.image.imageUrl */
+    _playlistFromHomepageCreatives(creatives) {
+      const out = [];
+      const seen = new Set();
+      for (const c of creatives || []) {
+        for (const res of (c && c.resources) || []) {
+          const id = res && res.resourceId;
+          if (!id || seen.has(String(id))) continue;
+          const ui = (res && res.uiElement) || {};
+          const title = (ui.mainTitle && ui.mainTitle.title) || res.name || '';
+          if (!title) continue;
+          seen.add(String(id));
+          const img = (ui.image && (ui.image.imageUrl || ui.image.imageUrl2)) || '';
+          const p = res && res.resourceExtInfo && res.resourceExtInfo.playCount;
+          out.push({
+            id: 'pl_' + id,
+            plId: id,
+            title: String(title),
+            /*
+             * 1.6.0 修 L-8：副行不再在 API 层拼成字符串。
+             *
+             * 以前这里是 _shortCount(p) 拼上「次播放」，而 _shortCount 会把
+             * 单位写成中文的「万」/「亿」字面量 —— 拼出来的整串是
+             * 「1.2万 次播放」，en.js 里那两条 "万" / "亿" 词条**匹配不上**
+             * （词典是整串匹配），于是英文界面显示「1.2万 plays」。
+             *
+             * 现在只交出**数字**（playCount），由 UI 层的 fmtCount 按语言
+             * 决定「万 / K」，再拼 TT(' 次播放')。netease.js 是纯 API 层，
+             * 本来就不该做本地化（它连 TT 都调不了）。
+             */
+            playCount: Number(p) || 0,
+            sub: '',
+            cover: cover(String(img).replace(/^http:/, 'https:'), 600),
+            kind: '歌单',
+            tracks: null,
+          });
+        }
+      }
+      return out;
+    },
+
+    /* ================= 1.6.0 歌手页 ================= */
+
+    /** 歌手热门 50 首 */
+    async artistTopSongs(id, limit = 50) {
+      const r = await this.call('artist_top_song', { id: String(id) });
+      const songs = (r && r.songs) || [];
+      return this.mapSongs(songs).slice(0, limit);
+    },
+
+    /** 歌手全部歌曲，order: hot | time */
+    async artistSongs(id, order = 'hot', limit = 50, offset = 0) {
+      const r = await this.call('artist_songs', {
+        id: String(id), order, limit, offset,
+      });
+      const songs = (r && r.songs) || [];
+      return {
+        total: Number((r && (r.total || r.songCount)) || songs.length),
+        list: this.mapSongs(songs),
+      };
+    },
+
+    /** 歌手专辑 */
+    async artistAlbums(id, limit = 30, offset = 0) {
+      const r = await this.call('artist_albums', { id: String(id), limit, offset });
+      const albums = (r && (r.hotAlbums || r.albums)) || [];
+      return {
+        total: Number((r && (r.artist && r.artist.albumSize)) || albums.length),
+        list: albums.map((a) => ({
+          id: 'al_' + a.id,
+          albumId: a.id,
+          title: a.name || '',
+          sub: (a.publishTime ? new Date(a.publishTime).getFullYear() + ' · ' : '')
+            + (a.size ? a.size + ' 首' : ''),
+          cover: cover(a.picUrl || a.blurPicUrl, 400),
+        })).filter((x) => x.albumId),
+      };
+    },
+
+    /**
+     * 歌手介绍（分段）。比 artistDetail() 的 briefDesc 详细得多。
+     *
+     * 上游 introduction 是 [{ ti: '主要成就', txt: '...' }, ...]。
+     * 空段（ti 与 txt 都空）会被过滤 —— 实测确实存在这种占位段。
+     */
+    async artistIntro(id) {
+      const r = await this.call('artist_intro', { id: String(id) });
+      const arr = (r && r.introduction) || [];
+      const out = [];
+      for (const s of arr) {
+        const ti = String((s && s.ti) || '').trim();
+        const txt = String((s && s.txt) || '').trim();
+        if (!ti && !txt) continue;
+        out.push({ title: ti, text: txt });
+      }
+      return out;
+    },
+
+    /**
+     * 相似歌手。
+     *
+     * ⚠️ 这条**需要登录**（实测匿名 301）。所以调用方必须能吃失败：
+     * 歌手页里「相似歌手」取不到就不显示那一块，不能把整页打成错误页。
+     */
+    async simiArtists(id, limit = 12) {
+      try {
+        const r = await this.call('simi_artist', { id: String(id) });
+        const arr = (r && (r.artists || r.data)) || [];
+        return arr.map((a) => {
+          const one = a && a.artist ? a.artist : a;
+          return {
+            artistId: one && one.id,
+            name: (one && one.name) || '',
+            cover: cover(one && (one.picUrl || one.img1v1Url), 300),
+          };
+        }).filter((x) => x.artistId && x.name).slice(0, limit);
+      } catch (e) {
+        Log.err('NCM', e, 'simiArtists');
+        return [];
+      }
+    },
+
+    /* ================= 1.6.0 歌单管理（写操作） ================= */
+
+    /**
+     * 写操作的统一出口。
+     *
+     * 上游对「未登录」的响应是 `{code:301,message:'系统错误'}` —— 注意
+     * message 是误导性的「系统错误」，不是「未登录」。所以这里先看 code：
+     * 301 一律翻译成 needLogin 的错，让界面提示「需要登录」而不是
+     * 「系统错误」那种让用户完全没法处理的文案。
+     *
+     * 所有写操作都带 noDedupe：它们不是"读同一份数据多打一次没关系"，
+     * 而是每次点击都该真的发生。走 call() 的去重会让「连点两次加歌」
+     * 只发一次请求（用户以为加了两首，其实只有一首）。
+     */
+    async _write(cmd, params, zhFail) {
+      if (!this.loggedIn) {
+        const e = new Error('需要登录网易云账号');
+        e.needLogin = true;
+        throw e;
+      }
+      let r;
+      try {
+        r = await this.call(cmd, params, { noDedupe: true });
+      } catch (e) {
+        /*
+         * 只信 `needLogin` 标记（call() 里已经按上游 code 正确打过）。
+         *
+         * 1.6.0 修 L-7：以前这里还有一个 `/301|250|401/.test(e.message)` 兜底 ——
+         * 那个正则会命中**任何**含「301」「250」「401」子串的消息，例如
+         * 上游回 {"code":400,"message":"参数错误 40123"} 会被误判成「需要登录」，
+         * 用户看到的提示与实际原因完全无关。
+         * HTTP 401（令牌失效）单独判一次等值即可，不要用子串。
+         */
+        if (e && (e.needLogin || String(e.message) === 'HTTP 401')) {
+          const err = new Error('需要登录后才能修改歌单');
+          err.needLogin = true;
+          throw err;
+        }
+        throw e;
+      }
+      const code = r && (r.code == null ? 200 : Number(r.code));
+      if (code === 301 || code === 302 || code === 250) {
+        const err = new Error('需要登录后才能修改歌单');
+        err.needLogin = true;
+        throw err;
+      }
+      if (code !== 200) {
+        /*
+         * 1.6.0 修 L-6：上游 message 是**开发者措辞**（「接口未找到！」「系统错误」），
+         * 直接甩给用户既看不懂、也不在 en.js 词典里（英文界面必然显示中文）。
+         * 现在用户只看本地文案，上游原文塞进 err.detail 只进日志。
+         */
+        const err = new Error(zhFail || '操作失败，请稍后重试');
+        err.detail = (r && (r.message || r.msg)) || '';
+        throw err;
+      }
+      return r;
+    },
+
+    async createPlaylist(name, privacy = '0') {
+      return this._write('playlist_create', { name: String(name || ''), privacy }, '新建失败');
+    },
+
+    async deletePlaylist(id) {
+      return this._write('playlist_delete', { id: String(id) }, '删除失败');
+    },
+
+    async renamePlaylist(id, name) {
+      return this._write('playlist_name_update', { id: String(id), name: String(name || '') }, '改名失败');
+    },
+
+    async updatePlaylistDesc(id, desc) {
+      return this._write('playlist_desc_update', { id: String(id), desc: String(desc || '') }, '修改失败');
+    },
+
+    /** op: 'add' | 'del'；ids 是歌曲 id 数组（数字或字符串都行） */
+    async mutatePlaylistTracks(id, op, ids) {
+      const arr = (ids || []).map(String).filter((x) => /^\d+$/.test(x));
+      if (!arr.length) throw new Error('没有要操作的歌曲');
+      return this._write('playlist_tracks_op', {
+        id: String(id), op: op === 'del' ? 'del' : 'add', ids: arr.join(','),
+      }, op === 'del' ? '移出失败' : '添加失败');
+    },
+
+    /** 调整「我的歌单」顺序：ids 按目标顺序 */
+    async reorderPlaylists(ids) {
+      const arr = (ids || []).map(String).filter((x) => /^\d+$/.test(x));
+      if (!arr.length) throw new Error('没有可调整的歌单');
+      return this._write('playlist_order_update', { ids: arr.join(',') }, '调整顺序失败');
+    },
+
+    async setPlaylistPrivacy(id, wantPrivate) {
+      return this._write('playlist_privacy', {
+        id: String(id), private: wantPrivate ? 'true' : 'false',
+      }, '修改可见性失败');
+    },
+
+    /*
+     * 1.6.0 审查 §7：playlist_subscribe（收藏 / 取消收藏别人的歌单）已三端撤掉。
+     *
+     * 撤的理由是两条**同时成立**的事实：
+     *   ① 前端零调用方 —— setPlaylistSubscribed 本来就只有定义没有调用点，
+     *      也就是说「功能看着在、界面根本没入口」（与 CHANGELOG ⑥ 同型）；
+     *   ② 参考实现那条路强制 eapi + checkToken，而 Ripple 只有 weapi 通道 ——
+     *      这条命令即使被调用，订阅是否真的生效也无法验证。
+     * 按「前端零调用就删」的既有口径（同 1.5.x 删内嵌登录页）一起撤掉。
+     * 将来做收藏 UI 时，按 eapi 重新实现三端，别把 weapi 那版捡回来。
+     */
 
     /**
      * 取「当前登录用户自己的第一个歌单 ID」。

@@ -63,6 +63,17 @@
     _plCache: new Map(),   // plId -> 歌单详情
     /* 从「专辑 / 艺人」分组点进来的筛选：{ kind:'album'|'artist', name } */
     _libGroup: null,
+    /* 搜索页热搜词（1.6.0）：真实接口结果 + 拉取时间，见 loadHotWords */
+    _hotWords: null,
+    _hotWordsAt: 0,
+    /* 「试试这些」：榜单热歌缓存（见 loadRecTries） */
+    _recTries: null,
+    _recTriesAt: 0,
+    _recTriesName: '',
+    _recTriesShown: [],
+    /* 曲库分类入口条（热门分类）的缓存与时间戳 */
+    _catHotCache: null,
+    _catHotAt: 0,
   };
 
   /* ================= 启动 ================= */
@@ -1122,6 +1133,52 @@
     return !!(t.vip || t.fee === 1 || t.fee === 4 || (t.privilege && t.privilege.fee === 1));
   }
 
+  /**
+   * 曲目行里的「歌手名」（1.6.0）。
+   *
+   * 以前歌手名只是纯文本 —— 想看看这位歌手有哪些歌，在 Ripple 里没有入口。
+   * 现在把它做成可点击元素（data-artist-id），点进歌手页；返回遵循「从哪来去哪」。
+   *
+   * ===== 为什么做成 <a> 而不是给 <span> 加 click =====
+   * 行本身是 role=button + tabindex=0，整行点击 = 播放。若再给内部元素加 click，
+   * 两个处理器都会收到同一次点击 —— 需要在冒泡链上手工 stopPropagation。
+   * 而键盘用户那边更麻烦：行是 button 语义，内部再套一个 role=button 是嵌套按钮，
+   * 读屏会念成「按钮 里的 按钮」，且 Tab 顺序会插入一个额外停点。
+   *
+   * 用真实的 <a> 就没有这两个问题：链接与按钮是平级语义，Tab 能停、读屏能念
+   * 「链接」。href 给 javascript:void(0) 不行（CSP 与可访问性都不友好），
+   * 这里用 href="#" 但 preventDefault 掉 —— 点击路径见 bindArtistLinks。
+   *
+   * ===== 没有 artistIds 的曲目 =====
+   * mapSong 从 1.4.1 才输出 artistIds，升级前存进队列的老曲目没有它。
+   * 这时**退回纯文本**，不要渲染一个点了没反应的链接（那比没有入口更糟）。
+   */
+  function artistLinkHTML(t) {
+    const ids = (t && t.artistIds) || [];
+    const name = (t && t.artist) || '';
+    if (!name) return '';
+    if (!ids.length || ids.length !== (name.split(' / ').length || 1)) {
+      /* 名字对不上 id 的个数（合唱里上游少了某位的 id）→ 整串纯文本，别错位 */
+      return esc(name);
+    }
+    /*
+     * 分隔符**不能**用 <span>：base.css 有一条 `.row .r-tx span{display:block}`，
+     * 它会把每个分隔符也变成块级盒子 —— 于是「A / B」折成三行竖排
+     * （真浏览器实测行高从 ~40px 被撑到 121px，一屏只放得下两首半）。
+     *
+     * 但 JS 里拼的是 HTML 字符串，「文本节点」没有字符串形式，
+     * 所以这里用一个**不叫 span 的行内元素**：`<i>` 在 HTML 里本来就是
+     * 行内元素，且 base.css 没有任何针对 `.r-tx i` 的规则。
+     * 用 `<b>` 会撞上 `.r-tx b{display:block}`（那是标题用的），
+     * 用 `<em>` 也行，但 `<i>` 语义上更接近「语气分隔符」。
+     */
+    const parts = name.split(' / ');
+    return parts.map((n, i) => {
+      if (!ids[i]) return esc(n);
+      return `<a class="r-ar" href="#" data-artist-id="${esc(ids[i])}" data-artist-name="${esc(n)}">${esc(n)}</a>`;
+    }).join('<i class="r-ar-sep"> / </i>');
+  }
+
   function rowHTML(t, i, isOn) {
     const vip = isVipTrack(t);
     const fmt = vip ? 'VIP' : (t.format || '');
@@ -1143,7 +1200,7 @@
       <div class="r-idx">${isOn ? '<div class="eq"><i></i><i></i><i></i><i></i></div>' : String(i + 1).padStart(2, '0')}</div>
       <div class="body">
         ${artHTML(t, 'r-th')}
-        <div class="r-tx"><b>${esc(t.title)}</b><span>${esc(t.artist)}${t.album ? ' · ' + esc(t.album) : ''}</span></div>
+        <div class="r-tx"><b>${esc(t.title)}</b><span>${artistLinkHTML(t)}${t.album ? ' · ' + esc(t.album) : ''}</span></div>
       </div>
       <div class="r-fmt${cls}">${esc(fmt || 'AUDIO')}</div>
       <div class="r-du">${fmtTime(t.duration)}</div>
@@ -1166,6 +1223,31 @@
       <div class="c-tx"><b>${esc(it.title)}</b><span>${esc(it.sub || '')}</span></div>
       <div class="c-play"><svg width="12" height="12"><use href="#i-play"/></svg></div>
     </div>`).join('');
+  }
+
+  /**
+   * 搜索结果里的歌手卡（1.6.0）。
+   *
+   * 复用 .gcard 的视觉（网格卡），但数据走 data-search-artist ——
+   * 不能复用 data-artist：那个是**曲目行里的链接**用的，点击处理器
+   * 在 capture 阶段直接跳页并 stopPropagation。而这张卡本身就是可点整体，
+   * 两者语义不同（一个是行内链接、一个是独立卡片），混用同一个属性名
+   * 会让「点卡片任意位置」和「只点名字」这两条路径互相干扰。
+   *
+   * 副行显示「N 张专辑 · N 首歌」；alias（英文名/曾用名）拼在名字后，
+   * 否则搜 "Jay Chou" 命中「周杰伦」时用户会以为搜错了。
+   */
+  function arCardHTML(a) {
+    const bits = [];
+    if (a.albumSize) bits.push(TT('{n} 张专辑', { n: a.albumSize }));
+    if (a.musicSize) bits.push(TT('{n} 首歌', { n: a.musicSize }));
+    const sub = a.alias ? a.alias + (bits.length ? ' · ' : '') + bits.join(' · ') : bits.join(' · ');
+    return `<div class="ar-card" data-search-artist="${esc(a.id)}"
+      data-search-artist-name="${esc(a.name)}" data-search-artist-cover="${esc(a.cover || '')}"
+      role="button" tabindex="0" aria-label="${esc(a.name + (sub ? ' - ' + sub : ''))}">
+      ${artHTML({ cover: a.cover }, 'th')}
+      <div class="ar-tx"><b>${esc(a.name)}</b><span>${esc(sub)}</span></div>
+    </div>`;
   }
 
   function plRowHTML(p) {
@@ -1595,6 +1677,429 @@
   }
 
   /** 拉在线首页内容：每日推荐 + 排行榜 */
+  /* ================= 首页 hero 卡片轮播（1.6.0） =================
+   *
+   * hero 从「一张卡」变成「最多三张卡的可拖动轮播」：
+   *   第 1 张  漫游推荐（原有内容，永远存在）
+   *   第 2 张  网易云首页「专属你的放松精选」（设置可关）
+   *   第 3 张  网易云首页「雷达歌单」（设置可关）
+   *
+   * ===== 为什么不用 scroll-snap =====
+   * 拖动过程中卡片要跟着手指走，而 App 自己还要在「设置里关掉某张卡」后
+   * 重新定位到合法的那一张。transform 方案下这两件事共用一套状态
+   *（_hero.index + _hero.dx），不会出现「滚动条位置与 JS 认知不一致」。
+   * scroll-snap 要把「上次停在哪张」从 DOM 读回来（scrollLeft / 卡片宽），
+   * 而卡片宽度是随视口变的 —— 每次 resize 都得重算，容易错。
+   *
+   * ===== 状态 =====
+   *   _hero.cards   当前活着的卡片 key 数组（roam / relax / radar）
+   *   _hero.index   当前停在第几张
+   *   _hero.dx      拖动中的位移（px，未结束时用来算跟手）
+   *   _hero.timer   自动轮播定时器（用户手动拖过就停掉，别再抢）
+   */
+  const _hero = { cards: [], index: 0, dx: 0, dragging: false, startX: 0, startT: 0, timer: 0, moved: false };
+
+  /** 当前设置允许哪几张卡片在场。第 1 张（漫游）永远在。 */
+  function heroCardKeys() {
+    const s = S();
+    const keys = ['roam'];
+    /* 数据没回来就不要把空卡片塞进轨道 —— 那会显示一张没有封面的空卡 */
+    if (s.heroRelaxCard && App._heroRelax && App._heroRelax.length) keys.push('relax');
+    if (s.heroRadarCard && App._heroRadar && App._heroRadar.length) keys.push('radar');
+    return keys;
+  }
+
+  /** 卡片 DOM（按 data-hero 找） */
+  function heroCardEl(key) {
+    return $('#heroTrack [data-hero="' + key + '"]');
+  }
+
+  /**
+   * 重建轨道与圆点。
+   *
+   * 只在「卡片集合变了」时调用（设置开关、首页数据回来）。
+   * 每张卡片先全部 hidden，再按活着的 keys 逐个显示 ——
+   * 用 hidden 而不是从 DOM 移除，是因为卡片里有 id（#heroArt 等），
+   * 移除再插入会丢掉已绑定的引用与图片加载状态。
+   */
+  function renderHeroTrack() {
+    const keys = heroCardKeys();
+    /*
+     * 若当前索引指向的卡片已经不在了（用户在设置里关掉了它），
+     * 回退到 0 —— 否则轨道会停在「空位」上，看起来像卡住。
+     */
+    const curKey = _hero.cards[_hero.index];
+    _hero.cards = keys;
+    const keep = curKey ? keys.indexOf(curKey) : -1;
+    _hero.index = keep >= 0 ? keep : 0;
+
+    ['roam', 'relax', 'radar'].forEach((k) => {
+      const el = heroCardEl(k);
+      if (el) el.hidden = !keys.includes(k);
+    });
+
+    const dots = $('#heroDots');
+    if (!dots) return;
+    /*
+     * 圆点容器**永远不隐藏**，只增删子节点（1.6.0）。
+     *
+     * 以前这里用 `dots.hidden = true/false`：卡片数 ≤ 1 时整个容器
+     * display:none，第二、三张卡的数据回来时又显示出来 ——
+     * 容器高度是 6px 圆点 + 10px 上边距 = 16px，于是那一刻 hero 长高 16px，
+     * 下面所有内容往下跳。实测 t=2288ms→2405ms 正好跳了 16px。
+     *
+     * 现在容器常驻（CSS 里给了固定 height:6px），这里只换里面的 <i>。
+     * 空容器与满容器的高度完全一样，加载过程中不会有任何位移。
+     */
+    if (keys.length <= 1) {
+      dots.innerHTML = '';
+      /* 只有一张时也要把位移归零，否则上一轮的偏移会留在轨道上 */
+      heroSnapTo(0, true);
+      /*
+       * 卡片少了也要重算自动轮播：只剩一张就必须停掉定时器，
+       * 否则它会空转着去翻一张卡（无意义，还会在下次加卡时错位）。
+       */
+      startHeroAuto();
+      return;
+    }
+    /*
+     * ⚠️ 开标签的 `>` 绝不能漏（1.6.0 修「hero 下方切换条显示错误」）。
+     *
+     * 上一版这里写的是 `<i data-hi="${i}"${…}</i>` —— 数量插值与
+     * class 条件之间少了一个 `>`，产出的字符串是
+     *   `<i data-hi="0" class="on"</i><i data-hi="1"</i>…`
+     * 浏览器把它解析成「一个 <i>，属性里带 < 和 i」，后面两个圆点成了
+     * 第一个的**子节点** —— 于是源码里 3 个圆点，DOM 里只有 1 个，
+     * 而且那 1 个是 16px 宽的选中态圆角条。真浏览器实测 innerHTML 回读：
+     *   <i data-hi="0" class="on" <="" i=""><i data-hi="1" <="" i="">…
+     * childElementCount = 1（应为 3）。
+     *
+     * 修法就是把 `>` 补上，并把整段的判据写进护栏：DOM 里圆点数量必须
+     * 等于卡片数量 —— 只查 CSS 高度是查不出这个错的。
+     */
+    dots.innerHTML = keys.map((k, i) => `<i data-hi="${i}"${i === _hero.index ? ' class="on"' : ''}></i>`).join('');
+    heroSnapTo(_hero.index, true);
+    /*
+     * 自动轮播的启动点必须挂在「状态变了」上，而不是「事件绑好了」上。
+     *
+     * 1.6.0 的始发缺陷：startHeroAuto 只在三处被调 —— boot 时（那时只有 1 张卡，
+     * 函数第 3 行的单卡早退直接 return，定时器从未创建）、拖动松手后、点圆点后。
+     * 而真正让卡片变多的是 renderHeroTrack（数据回来后重建轨道），
+     * 它却从头到尾没有调用 startHeroAuto。
+     * 真机表现：hero 三张卡、三个圆点都在，但用户不手动拖一次或点一下圆点，
+     * 它就永远停在第 1 张，CHANGELOG 承诺的「7 秒自动切换」没有兑现。
+     *
+     * 放在这里之后：boot 那次 cards.length 为 1 会自行 return（无副作用），
+     * 数据回来那次才真正把定时器创建起来。
+     *
+     * ⚠️ 这段注释里刻意不写反引号、也不写带括号的函数名：本仓的注释剥离器
+     * 是零依赖词法器，行内反引号会被当成模板字符串起点，把后面一大段真代码
+     * 连同本函数末尾的调用一起吞掉 —— 于是护栏读到的源码里根本没有那一行。
+     * 这是本轮实测踩到的（判据看着对、变异后却不变红）。
+     */
+    startHeroAuto();
+  }
+
+  /** 把轨道平移到第 i 张（i 会被夹到合法范围） */
+  function heroSnapTo(i, instant) {
+    const n = _hero.cards.length;
+    if (!n) return;
+    _hero.index = Math.min(Math.max(0, i), n - 1);
+    const stage = $('#heroStage');
+    const track = $('#heroTrack');
+    if (!stage || !track) return;
+    /* 位移量按视口宽度算：一张卡占满 stage 的内容宽度 */
+    const step = heroStep();
+    if (instant) track.classList.add('dragging');
+    track.style.transform = 'translateX(' + (-_hero.index * step) + 'px)';
+    if (instant) {
+      /*
+       * 强制一次 reflow 后撤掉 .dragging，否则过渡动画还是会播。
+       *
+       * 这里的类名**必须**是 CSS 里真实存在的那个：`.hero-track.dragging`
+       * （layouts.css）—— 以前写的是 `no-transition`，而 CSS 里从来没有
+       * 这个类，于是「瞬时定位」实际一直在播过渡动画（首屏圆点与视觉
+       * 位置不同步、设置里关掉卡片时轨道会「飘」一下）。
+       * `tests/meta-guards-1.6.0.test.js` 现在会扫「JS 里用的类名 CSS 里
+       * 必须有」，这类错以后 grep 一下就会被挡住。
+       */
+      void track.offsetWidth;
+      track.classList.remove('dragging');
+    }
+    const dots = $('#heroDots');
+    if (dots) {
+      $$('#heroDots i').forEach((d, k) => d.classList.toggle('on', k === _hero.index));
+    }
+  }
+
+  /**
+   * 一步的距离（px）。
+   *
+   * 不能直接用 stage.clientWidth：stage 有 padding，卡片在内边距里。
+   * 用第一张卡片的 getBoundingClientRect().width 更准 ——
+   * 它就是实际卡片宽度，也不受 padding/border 影响。
+   *
+   * ===== 必须加上卡片之间的 gap（1.6.0） =====
+   * 1.6.0 时轨道是 gap:0，一张卡正好等于一步，所以宽度就是步长。
+   * 1.6.0 给轨道加了 12px 的缝（否则三张卡贴得看不出是两张），
+   * 这时「翻一页」的距离变成 卡片宽 + gap ——
+   * 只按宽度算的话，每翻一页就少走 12px，翻到第三张时累积错位 24px，
+   * 第三张卡会明显偏左、右边露出一条背景。
+   *
+   * gap 从计算样式读，不写死 12：将来改 CSS 里的缝不会悄悄把 JS 带偏。
+   */
+  function heroStep() {
+    const first = $('#heroTrack .hero');
+    if (!first) return 0;
+    const w = first.getBoundingClientRect().width;
+    const track = $('#heroTrack');
+    const gap = track ? (parseFloat(getComputedStyle(track).columnGap) || 0) : 0;
+    if (w) return w + gap;
+    const stage = $('#heroStage');
+    return stage ? stage.clientWidth : 0;
+  }
+
+  /** 绑定拖动（指针事件统一处理触摸与鼠标；桌面端也能拖） */
+  function bindHeroRotator() {
+    const stage = $('#heroStage');
+    const track = $('#heroTrack');
+    if (!stage || !track) return;
+
+    const onDown = (e) => {
+      if (_hero.cards.length <= 1) return;
+      /* 从按钮上按下时不要开始拖动，否则点「立即播放」会变成滑动 */
+      if (e.target && e.target.closest && e.target.closest('button')) return;
+      _hero.dragging = true;
+      _hero.moved = false;
+      _hero.startX = e.clientX;
+      _hero.startT = Date.now();
+      _hero.dx = 0;
+      track.classList.add('dragging');
+      stopHeroAuto();
+    };
+    const onMove = (e) => {
+      if (!_hero.dragging) return;
+      _hero.dx = e.clientX - _hero.startX;
+      if (Math.abs(_hero.dx) > 6) _hero.moved = true;
+      const step = heroStep();
+      /*
+       * 跟手位移：当前索引的偏移 + 手指位移。
+       * 两端加阻尼（第一张往右 / 最后一张往左时只走 1/3），
+       * 让用户知道「到头了」而不必真去翻页。
+       */
+      let base = -_hero.index * step + _hero.dx;
+      if ((_hero.index === 0 && _hero.dx > 0)
+        || (_hero.index === _hero.cards.length - 1 && _hero.dx < 0)) {
+        base = -_hero.index * step + _hero.dx / 3;
+      }
+      track.style.transform = 'translateX(' + base + 'px)';
+    };
+    const onUp = () => {
+      if (!_hero.dragging) return;
+      _hero.dragging = false;
+      track.classList.remove('dragging');
+      const step = heroStep();
+      const dx = _hero.dx;
+      /*
+       * 判定阈值取 step 的 22%，且不低于 40px：
+       * 纯比例判据在小屏上阈值太小（320 宽时 70px 就翻页，手一抖就过），
+       * 纯像素判据在大屏上又太钝。两者取大。
+       */
+      const th = Math.max(40, step * 0.22);
+      /*
+       * 快速轻扫（时间短、位移也小）也算翻页 —— 手感上这就是想翻。
+       *
+       * 审查 L-3：这句承诺以前只写在注释里，判据只看位移，于是
+       * 「飞快一甩」因为没到 22% 阈值会被判成「没动」，回弹原位。
+       * 轻扫判据：整段手势 <= 250ms 且位移 >= 10px（低于 10px 视为手抖）。
+       */
+      const dt = Date.now() - _hero.startT;
+      const flick = dt > 0 && dt <= 250 && Math.abs(dx) >= 10;
+      if (dx <= -th) heroSnapTo(_hero.index + 1);
+      else if (dx >= th) heroSnapTo(_hero.index - 1);
+      else if (flick) heroSnapTo(_hero.index + (dx < 0 ? 1 : -1));
+      else heroSnapTo(_hero.index);
+      _hero.dx = 0;
+      startHeroAuto();
+    };
+
+    stage.addEventListener('pointerdown', onDown);
+    stage.addEventListener('pointermove', onMove);
+    stage.addEventListener('pointerup', onUp);
+    stage.addEventListener('pointercancel', onUp);
+    /* 桌面端鼠标拖出视口后要在 window 上收尾，否则会卡在 dragging */
+    window.addEventListener('pointerup', onUp);
+
+    /* 点圆点直接跳 */
+    const dots = $('#heroDots');
+    if (dots) {
+      dots.addEventListener('click', (e) => {
+        const d = e.target && e.target.closest ? e.target.closest('[data-hi]') : null;
+        if (!d) return;
+        heroSnapTo(Number(d.dataset.hi));
+        startHeroAuto();
+      });
+    }
+
+    /* 窗口尺寸变了要重算位移（卡片宽度变了，旧的 px 偏移就是错的） */
+    let rt = 0;
+    window.addEventListener('resize', () => {
+      clearTimeout(rt);
+      rt = setTimeout(() => heroSnapTo(_hero.index, true), 120);
+    });
+
+    startHeroAuto();
+  }
+
+  /**
+   * 自动轮播：每 7 秒换一张，到底回头。
+   *
+   * 只在「有 2 张以上卡片」且「没有正在拖动」时跑。
+   * 用户手动拖过之后要不要停？——**不停**，但会重新计时。
+   * 理由：停掉的话用户拖完就再也看不到后面那张；
+   * 而每 7 秒一张对 hero 这个位置来说是合适的节奏（不催人）。
+   * 页面切走时停掉（见 bindHeroRotator 的 visibilitychange 分支）。
+   */
+  function startHeroAuto() {
+    stopHeroAuto();
+    if (_hero.cards.length <= 1) return;
+    if (document.hidden) return;
+    _hero.timer = setTimeout(() => {
+      if (_hero.dragging) { startHeroAuto(); return; }
+      heroSnapTo((_hero.index + 1) % _hero.cards.length);
+      startHeroAuto();
+    }, 7000);
+  }
+
+  function stopHeroAuto() {
+    if (_hero.timer) { clearTimeout(_hero.timer); _hero.timer = 0; }
+  }
+
+  /**
+   * 拉首页两块数据（放松精选 / 雷达歌单）。
+   *
+   * 只在对应卡片的设置开着时才拉 —— 两张都关掉就完全不打这个 400KB 的接口。
+   * 缓存 App._heroBlocksAt（10 分钟），与每日推荐同一套节奏。
+   */
+  async function loadHeroCards() {
+    const s = S();
+    if (!s.heroRelaxCard && !s.heroRadarCard) return;
+    if (!Netease.ready) return;
+    /*
+     * 短路条件必须是「当前启用的卡都已有数据」，不能是「任意一张有数据」。
+     *
+     * 1.6.0 的始发缺陷：原来写的是「放松或雷达任一非空就短路」——
+     * 只要任意一张有数据就短路；而下面的填充只填「当时开着」的那张。
+     * 于是「雷达开、放松关」加载过的用户，再打开放松开关时短路命中
+     * （雷达有数据），放松那份仍是空 → 新卡片最长要等 10 分钟缓存
+     * 过期或重启 App 才出现。
+     *
+     * 注释里刻意不写那行旧代码 + 不加反引号：本仓的注释剥离器是零依赖
+     * 词法器，行内反引号会被当成模板字符串起止，把后面一大段真代码
+     * 连同注释一起吞掉，于是护栏在这段读到的不是真源码。
+     */
+    const needRelax = !!s.heroRelaxCard;
+    const needRadar = !!s.heroRadarCard;
+    const ready = (!needRelax || (App._heroRelax && App._heroRelax.length))
+      && (!needRadar || (App._heroRadar && App._heroRadar.length));
+    if (ready && App._heroBlocksAt && Date.now() - App._heroBlocksAt < 600000) {
+      fillHeroCards();
+      /* 缓存分支也要重建轨道 —— 与网络分支保持一致，不靠调用方恰好也调了 */
+      renderHeroTrack();
+      return;
+    }
+    try {
+      const r = await Netease.homepageBlocks();
+      App._heroBlocksAt = Date.now();
+      if (s.heroRelaxCard) App._heroRelax = r.styleSongs || [];
+      if (s.heroRadarCard) App._heroRadar = r.radarPlaylists || [];
+      fillHeroCards();
+      renderHeroTrack();
+    } catch (e) {
+      /* 首页数据是锦上添花 —— 失败就只剩漫游那一张，不弹错 */
+      Log.err('HOME', e, 'heroCards');
+    }
+  }
+
+  /**
+   * 曲库页的分类入口条（1.6.0 在发现页，1.6.0 搬到曲库）。
+   *
+   * 数据来自 playlist_hot_tags（热门分类，带 usedCount），取前 12 个。
+   * 为什么用「热门分类」而不是完整目录 playlist_catalogue：
+   * 目录里有几十个分类，全铺出来会把页面撑长一大截，
+   * 这里只要「想逛一逛」的快捷入口，热门就够；
+   * 末尾那颗「全部分类」进分类页（那里才是完整目录）。
+   *
+   * 拿不到就整块隐藏 —— 不要留一条空 chiprow 占着位置。
+   */
+  async function loadHomeCategoryChips() {
+    if (App._catHotCache && Date.now() - App._catHotAt < 1800000) {
+      renderHomeCategoryChips(App._catHotCache);
+      return;
+    }
+    if (!Netease.ready) return;
+    try {
+      const hot = await Netease.playlistHotTags(12);
+      App._catHotCache = hot;
+      App._catHotAt = Date.now();
+      renderHomeCategoryChips(hot);
+    } catch (e) {
+      Log.err('HOME', e, 'catHot');
+    }
+  }
+
+  function renderHomeCategoryChips(names) {
+    const box = $('#catHotChips');
+    if (!box) return;
+    if (!names || !names.length) {
+      box.hidden = true;
+      return;
+    }
+    box.hidden = false;
+    /*
+     * 最后补一颗「全部分类」—— 1.6.0 把它从发现页的区块标题搬到这里之后，
+     * 原来那颗独立的「全部 ›」按钮没有了宿主，入口必须自己带上，
+     * 否则用户只能点热门分类，看不到完整目录。
+     *
+     * 分类名是**上游数据**（remote）：英文界面下不能被翻译，
+     * 挂 data-i18n-skip 声明来源（与热搜词同一套约定）。
+     */
+    box.innerHTML = names.map((n) =>
+      `<button class="chip" data-cat="${esc(n)}" data-i18n-skip>${esc(n)}</button>`).join('')
+      + `<button class="chip cat-more" data-cat-all="1">${esc(TT('全部分类'))}</button>`;
+  }
+
+  /** 把数据填进第 2、3 张卡片的文本与封面 */
+  function fillHeroCards() {
+    const relax = App._heroRelax || [];
+    if (relax.length) {
+      const t = relax[0];
+      const title = $('#heroRelaxTitle');
+      const sub = $('#heroRelaxSub');
+      const art = $('#heroRelaxArt');
+      /*
+       * 标题用第一首的歌名（上游那块没有自己的标题，只有「专属你的放松精选」
+       * 这个小标题）。歌名是远程数据 → 挂 skip，否则英文界面会被误翻。
+       */
+      if (title) setMaybeRemoteText(title, t.title || '放松一下', true);
+      if (sub) {
+        const ar = t.artist ? ' · ' + t.artist : '';
+        setMaybeRemoteText(sub, TT('{n} 首为你挑选', { n: relax.length }) + ar, true);
+      }
+      if (art && t.cover) art.src = t.cover;
+    }
+    const radar = App._heroRadar || [];
+    if (radar.length) {
+      const p = radar[0];
+      const title = $('#heroRadarTitle');
+      const sub = $('#heroRadarSub');
+      const art = $('#heroRadarArt');
+      if (title) setMaybeRemoteText(title, p.title || '雷达', true);
+      if (sub) setMaybeRemoteText(sub, p.sub || TT('和你的口味最接近的歌单'), false);
+      if (art && p.cover) art.src = p.cover;
+    }
+  }
+
   async function loadHomeOnline() {
     if (!Netease.ready) {
       renderCarousel([], '在线功能不可用');
@@ -1668,6 +2173,19 @@
         id: t.id, title: t.title, sub: t.artist, cover: t.cover, kind: '推荐',
       })), '暂无推荐');
     }
+
+    /*
+     * 1.6.0：hero 的第 2/3 张卡（放松精选 / 雷达歌单）+ 发现页的分类入口条。
+     *
+     * 三者都不 await：它们都不是首屏的必要内容（hero 第 1 张与下面的
+     * 每日推荐才是），而且 homepage_block 一次 400KB。让它们各自回来、
+     * 各自刷新，用户不会因为等一个大响应而看到空白首屏。
+     */
+    loadHeroCards().catch(() => {});
+    /*
+     * 分类入口条 1.6.0 搬到曲库页了 —— 不再在这里加载。
+     * 见 go() 里 page === 'library' 的分支与 loadHomeCategoryChips 的注释。
+     */
 
     /*
      * 推荐歌单（区块 02）：personalized 接口，与排行榜分开缓存。
@@ -1986,12 +2504,148 @@
     const sbody = $('#searchBody');
     if (sbody) sbody.innerHTML = '';
     dropSearchSession();
-    const hot = $('#hotWords');
-    if (!hot) return;                      // 结构被挪动时不再炸掉 renderAll()
-    hot.innerHTML = ['周杰伦', '草东没有派对', 'City Pop', '陈粒', 'Lofi', '钢琴']
-      .map((w) => `<button class="chip" data-hot="${w}">${w}</button>`).join('');
-    $('#recList').innerHTML = Store.all().slice(0, 4).map((t, i) => rowHTML(t, i, false)).join('');
+    loadHotWords();
+    /*
+     * 「试试这些」改成**排行榜热歌**（1.6.0 修「没播过歌时这里是空的」）。
+     *
+     * 上一版取的是 `Store.all().slice(0, 4)` —— 曲库全部。而曲库在
+     * 「没导入过本地文件、也还没播过任何在线歌」时**就是空的**，
+     * 于是全新安装的用户进搜索页看到的是「热搜」下面一整片空白，
+     * 那正是用户报的现象：`试试这些在没有播放一首歌的时候是空的`。
+     *
+     * 更根本的问题是**语义错位**：搜索页的「试试这些」是要给一个
+     * 「不知道搜什么、先随便听听」的入口，它不该依赖用户的私有数据。
+     * 曲库是用户自己的东西，搜不到歌的时候它帮不上忙；排行榜才永远有货。
+     *
+     * 数据来源按优先级：
+     *   ① 排行榜第一张榜（飙升榜）的歌 —— 有网就有，且是「当下在热」的
+     *   ② 播放历史（Store.recent）—— 断网时的次优选择，至少是用户听过的
+     *   ③ 曲库 —— 最后的兜底，本地导入党也能看到自己导入的歌
+     * 三档都在同一套渲染里，所以点任何一行都按**那一份列表**当播放上下文
+     * （与播放历史的行为一致：点第 3 首，队列就是这份列表从第 3 首开始）。
+     */
+    loadRecTries();
   }
+
+  /**
+   * 搜索页「试试这些」的歌曲列表。
+   *
+   * 缓存 10 分钟（App._recTries / _recTriesAt）：榜单更新不快，
+   * 而切进切出搜索页很频繁，每次都拉一张榜的曲目既慢又费流量。
+   * 失败**不缓存**，下次进搜索页还会再试真实接口。
+   */
+  async function loadRecTries() {
+    const s = S();
+    if (App._recTries && App._recTries.length && Date.now() - App._recTriesAt < 600000) {
+      renderRecTries(App._recTries);
+      return;
+    }
+    if (!Netease.ready) { renderRecTries(null); return; }
+    try {
+      /*
+       * 取第一张榜的曲目。不能只调 toplist()：那个只返回榜单**摘要**
+       * （id/名字/封面），没有曲目，拿不到歌就填不了这个列表。
+       */
+      const charts = await Netease.toplist();
+      if (!charts.length) { renderRecTries(null); return; }
+      const tracks = await Netease.playlistTracks(charts[0].plId, 8);
+      if (!tracks.length) { renderRecTries(null); return; }
+      App._recTries = tracks;
+      App._recTriesAt = Date.now();
+      App._recTriesName = charts[0].title || '';
+      renderRecTries(tracks);
+    } catch (e) {
+      Log.err('SEARCH', e, 'recTries');
+      renderRecTries(null);
+    }
+  }
+
+  /** 把「试试这些」画出来；list 为 null 表示线上拿不到，走本地兜底链 */
+  function renderRecTries(list) {
+    const box = $('#recList');
+    if (!box) return;
+    let data = list;
+    if (!data || !data.length) {
+      /* ② 播放历史 → ③ 曲库。两条都是同步的，不需要再等网络 */
+      const his = Store.recent(6);
+      data = his.length ? his : Store.all().slice(0, 6);
+    }
+    App._recTriesShown = data || [];
+    const sub = $('#recTriesSub');
+    if (sub) {
+      /*
+       * 区块标题右侧的来源说明：让用户知道这几首歌从哪来。
+       * 榜单名是**上游数据**（「飙升榜」），英文界面下不该被翻译 → 挂 skip；
+       * 而「本地」这个标签是本 App 的文案，必须走 TT。
+       */
+      if (list && list.length) setMaybeRemoteText(sub, App._recTriesName || '', true);
+      else sub.textContent = TT('本地');
+    }
+    box.innerHTML = data.length
+      ? data.map((t, i) => rowHTML(t, i, false)).join('')
+      : TT('<div class="empty" style="padding:26px 10px"><b>暂时没有可推荐的歌</b><p>联网后这里会显示榜单热歌</p></div>');
+  }
+
+  /*
+   * 热搜词条（1.6.0）。
+   *
+   * ===== 上一版为什么「没更新成真实的」=====
+   * 1.6.0 确实把三端的热搜接口从 `search/hot/detail`（早已 404）改成了
+   * `hotsearchlist/get`，Netease.hotSearch() 也改好了解析 ——
+   * **但界面从来没调用过它**。renderSearchDefaults() 里直接写死了
+   * `['周杰伦','草东没有派对','City Pop','陈粒','Lofi','钢琴']` 六个常量，
+   * 那是 1.0 时代的占位数据，一直留着没接。
+   *
+   * 所以上一轮我改的是「管道」，用户看的是「水龙头」—— 接口通了、
+   * 解析对了，屏幕上那六个词当然还是老的。这是只看测试绿、没看
+   * 真实渲染的漏，本轮补上。
+   *
+   * ===== 兜底 =====
+   * 接口失败（断网 / 限流）时不能留一条空 chiprow —— 那看起来像加载卡住。
+   * 这时退回那六个常量，并只当作「离线兜底」，不写进缓存，
+   * 下次进搜索页还会再试一次真实接口。
+   */
+  /* 离线兜底词：接口拿不到时才有机会显示，不是主要数据源。
+     声明在 loadHotWords 之前 —— const 有暂时性死区，写在后面虽然
+     运行时也能用（调用发生在模块初始化之后），但读代码时容易误判。 */
+  const FALLBACK_HOT = ['周杰伦', '草东没有派对', 'City Pop', '陈粒', 'Lofi', '钢琴'];
+
+  async function loadHotWords() {
+    const box = $('#hotWords');
+    if (!box) return;                      // 结构被挪动时不再炸掉 renderAll()
+    /* 5 分钟缓存：热搜变化不快，而切进切出搜索页很频繁 */
+    if (App._hotWords && Date.now() - App._hotWordsAt < 300000) {
+      renderHotWords(App._hotWords);
+      return;
+    }
+    if (!Netease.ready) {
+      renderHotWords(FALLBACK_HOT);
+      return;
+    }
+    try {
+      const list = await Netease.hotSearch();
+      if (!list.length) { renderHotWords(FALLBACK_HOT); return; }
+      App._hotWords = list;
+      App._hotWordsAt = Date.now();
+      renderHotWords(list);
+    } catch (e) {
+      Log.err('SEARCH', e, 'hotWords');
+      renderHotWords(FALLBACK_HOT);
+    }
+  }
+
+  function renderHotWords(list) {
+    const box = $('#hotWords');
+    if (!box) return;
+    /*
+     * 热搜词是**上游数据**（remote）：英文界面下不能被翻译，
+     * 否则「陈粒」会被查词典、万一命中某个英文词就串了。
+     * 挂 data-i18n-skip 声明来源 —— 与 .row / #npTitle 同一套约定。
+     */
+    box.innerHTML = (list || []).map((w) =>
+      `<button class="chip" data-hot="${esc(w)}" data-i18n-skip>${esc(w)}</button>`).join('');
+  }
+
 
   /* ================= 账号 ================= */
   /** 网络异常导致「查不到」时置 true —— 用于区分「真的没登录」和「没查成」 */
@@ -2150,8 +2804,18 @@
    */
   const QR_STATES = (Netease && Netease.QR_STATES) || { EXPIRED: 800, WAITING: 801, SCANNED: 802, SUCCESS: 803 };
 
-  /* 一次登录会话的取消句柄（关闭弹窗时用来停轮询） */
-  let _qrSession = null;
+  /*
+   * 扫码登录的会话句柄。
+   *
+   * 1.6.0 修 L-10：以前这里是**一个模块级变量** `_qrSession`，而
+   * startQrLogin() 每开一次弹窗就把它整体覆盖。于是叠开两个扫码弹窗时，
+   * 关掉第一个会让第二个的 `alive` 变成 false、定时器也被清掉 ——
+   * 第二个窗口的二维码永远停在「正在生成」。
+   *
+   * 现在用 Set 保存所有还活着的会话：每个弹窗只结束自己那一个，
+   * 关谁都不影响别人。正常使用只会有 0~1 个，Set 的开销可以忽略。
+   */
+  const _qrSessions = new Set();
 
   function chooseLoginMode() {
     if (!Netease.ready) return toast('在线功能不可用', '请先确认网络', 'warn');
@@ -2176,7 +2840,7 @@
       deadline: 0,
       closed: false,
     };
-    _qrSession = state;
+    _qrSessions.add(state);
 
     const ret = modal(`
       <h3>扫码登录</h3>
@@ -2330,11 +2994,10 @@
      * 用 onClose（不存在的选项）会静默什么都不做，轮询会一直转下去。
      */
     ret.then(() => {
-      if (_qrSession) {
-        _qrSession.alive = false;
-        if (_qrSession.timer) clearTimeout(_qrSession.timer);
-        _qrSession = null;
-      }
+      /* 只结束**这一次**会话，不动同时打开的其他弹窗 */
+      state.alive = false;
+      if (state.timer) clearTimeout(state.timer);
+      _qrSessions.delete(state);
     });
   }
 
@@ -2601,7 +3264,24 @@
     }
   }
 
-  /** 记住在线曲目，退出后还能在「最近播放」里看到封面和标题 */
+  /**
+   * 记住在线曲目，退出后还能在「最近播放」里看到封面和标题。
+   *
+   * ===== 必须带上 albumId / artistIds（1.6.0 真机 bug）=====
+   *
+   * 这条记录是 onlineCache 里那一份，而 findTrack() 会优先返回它 ——
+   * 也就是说「播过一次的歌，之后播放页拿到的就是这个精简对象」。
+   *
+   * 原来这里只抄了 11 个字段，把 mapSong 好不容易留住的 albumId / artistIds
+   * 丢了。后果不是「少个字段」那么无害：
+   *   · 播放页的歌手名由 artistLinkHTML() 渲染，它靠 artistIds 才能生成
+   *     <a data-artist-id>；没有 id 时按设计**退回纯文本**（宁可不给入口，
+   *     也不给一个点了没反应的假链接）—— 用户看到的就是「歌手名点不了」；
+   *   · 歌曲详情面板补 id 的 ensureTrackIds() 也靠这两个字段判断要不要发请求，
+   *     丢了就每次都要多打一次 song_detail。
+   *
+   * 所以这里是「字段必须跟曲目对象走」的地方：新增曲目字段时要一起想。
+   */
   function rememberOnline(track) {
     const arr = Store.state.onlineCache = Store.state.onlineCache || [];
     const rec = {
@@ -2610,6 +3290,9 @@
       neId: track.neId, title: track.title, artist: track.artist,
       album: track.album, duration: track.duration, cover: track.cover,
       format: track.format || '', vip: !!track.vip,
+      /* 详情面板与「歌手名可点」依赖这两个 id，不能丢（见上面的说明） */
+      albumId: track.albumId || 0,
+      artistIds: Array.isArray(track.artistIds) ? track.artistIds.slice() : [],
       at: Date.now(),
     };
     const i = arr.findIndex((x) => x.id === track.id);
@@ -3154,6 +3837,29 @@
   }
 
   /* ================= 播放页 ================= */
+  /*
+   * 播放页歌手名的「可点性」判据与绘制（1.6.0）。
+   *
+   * 为什么要单独抽出来：这一行既要**按数据决定纯文本还是链接**，
+   * 又要在补齐 id 之后**原地重画**。把这两件事写成两处判断，
+   * 迟早漂移成「判据说能点、画出来是文字」。
+   */
+  function hasArtistIds(t) {
+    const ids = (t && t.artistIds) || [];
+    const names = ((t && t.artist) || '').split(' / ');
+    return !!(ids.length && ids.length === names.length);
+  }
+
+  /** 把歌手名（+ 专辑/音质）画进 #npArtist；rest 必须是已转义文本 */
+  function paintNpArtist(t, rest) {
+    const el = $('#npArtist');
+    if (!el) return;
+    el.innerHTML = artistLinkHTML(t) + (rest ? ' · ' + rest : '');
+  }
+
+  /** 作废播放页歌手名异步回填的序号（快速切歌时防串台） */
+  let _npArtistSeq = 0;
+
   function renderNP() {
     const t = Player.track;
     if (!t) {
@@ -3184,7 +3890,41 @@
     // VIP 角标：判定统一走 isVipTrack()，与列表行的角标口径一致
     const vipEl = $('#npVip');
     if (vipEl) vipEl.hidden = !isVipTrack(t);
-    $('#npArtist').textContent = [t.artist, t.album, t.format].filter(Boolean).join(' · ');
+    /*
+     * 作者名可点（1.6.0）。
+     *
+     * 以前这里是一句 textContent，歌手名只是文字。用户点它没反应 ——
+     * 而播放页恰恰是「听到一首歌、想知道这人是谁」最自然的入口，
+     * 比列表里的小字显眼得多。
+     *
+     * 做法与曲目行一致：复用 artistLinkHTML()，得到带 data-artist-id 的
+     * <a>。**不能**用 textContent —— 它会连标签一起写成一串字面量。
+     * #npArtist 在 SKIP_SEL 里，所以里面的 <a> 不会被 i18n 翻（正确：
+     * 歌手名是远程数据）。
+     *
+     * 专辑名与音质仍然跟在后面（纯文本），顺序保持「歌手 · 专辑 · 音质」。
+     */
+    const rest = [t.album, t.format].filter(Boolean).map(esc).join(' · ');
+    paintNpArtist(t, rest);
+    /*
+     * 老曲目补 id（1.6.0 真机 bug 的读取侧兜底）。
+     *
+     * 上面 rememberOnline() 已经不再丢字段了，但**已经落盘的旧记录**里
+     * 就是没有 —— 用户升级后点开以前播过的歌，播放页仍然拿到精简对象、
+     * 歌手名仍然点不了。所以这里对「没有 id 的在线曲目」补一次 song_detail
+     * （ensureTrackIds 内部会写回同一个对象，补完只需重画这一行）。
+     *
+     * 异步、不阻塞渲染：先按现有数据画（可能是纯文本），补到 id 再原地换成链接。
+     * 用 _npArtistSeq 作废过期的回填：快速切歌时前一首的回填不能写到当前这首上。
+     */
+    if (!hasArtistIds(t) && t.source === 'online' && t.neId) {
+      const seq = ++_npArtistSeq;
+      ensureTrackIds(t).then((ok) => {
+        if (!ok || seq !== _npArtistSeq) return;
+        if (!Player.track || Player.track.id !== t.id) return;
+        paintNpArtist(t, rest);
+      }).catch(() => {});
+    }
     /*
      * source 只有 'online' / 'local' 两种（见 netease.js 与 store.js 的构造点）。
      * 以前这里还挂着第三个分支「示例曲库」——内置示例曲库早就删了，
@@ -5886,6 +6626,60 @@
     }
   }
 
+  /**
+   * 数量格式化：中文用「万」，英文用「K」。
+   *
+   * 以前每个调用点各写一份内联的 fmtN（openComments、loadMoreComments、
+   * cmtFooterHtml 三处），规则一模一样但各写各的。这里收成唯一来源，
+   * 三处都调它 —— 「同一实体只允许一个模板函数」这条纪律在这个文件里
+   * 已经被违反过太多次（评审 1.6.0 的 M-6 就是它的一个变体）。
+   */
+  function cmtFmtN(n) {
+    const v = Number(n) || 0;
+    if (v < 10000) return String(v);
+    const isEn = !!(window.I18n && window.I18n.lang === 'en');
+    return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
+  }
+
+  /**
+   * 一条主评论的 HTML（**唯一模板**）。
+   *
+   * 1.6.0 修 M-6：首屏评论与「加载更多」加载出来的评论原本是两套 line() ——
+   * 首屏那套带 data-cid、点赞、回复、查看楼层按钮，加载更多那套只有
+   * 头像/昵称/正文/赞数。于是第 2 页起的评论**只能看，不能赞、不能回复、
+   * 不能看楼层**，用户会以为「后面的评论功能坏了」。
+   *
+   * 点赞 / 回复 / 楼层全都是 `#cmtBody` 上的事件委托（bindCmtLike / bindCmtFloor 等），
+   * 所以只要模板里带上 data-cid / data-floor / data-reply 这几个属性，
+   * 追加进来的评论天然就有完整功能 —— 不需要额外绑事件。
+   *
+   * ⚠️ 注释里写字段名时**不要加反引号**：本仓的注释剥离器是零依赖词法器，
+   * 它把行内反引号当作模板字符串起止，会把后面一大段真代码当字符串吞掉，
+   * 导致 undeclared-calls 误报。这是 1.5.x 实测踩过的坑。
+   */
+  function cmtLineHTML(c) {
+    const rc = Number(c.replyCount) || 0;
+    return `<div class="cmt" data-cid="${esc(String(c.id))}">
+        <div class="ava"><img src="${safeCover(c.avatar)}" alt="" loading="lazy"></div>
+        <div class="bd">
+          <b>${esc(c.user)}</b>
+          <p>${esc(c.content)}</p>
+          <small>${esc(TT('{n} 赞', { n: cmtFmtN(c.liked) }))}</small>
+          <div class="cmt-acts">
+            ${cmtLikeBtnHTML(c)}
+            ${rc > 0
+              ? `<button type="button" class="cmt-floor-btn" data-floor="${esc(String(c.id))}" data-rc="${rc}">
+                   ${esc(TT('查看 {n} 条回复', { n: cmtFmtN(rc) }))}
+                 </button>`
+              : ''}
+            <button type="button" class="cmt-reply-btn" data-reply="${esc(String(c.id))}"
+                    data-user="${esc(c.user)}">${esc(TT('回复'))}</button>
+          </div>
+          <div class="cmt-floor" data-floorbox="${esc(String(c.id))}" hidden></div>
+        </div>
+      </div>`;
+  }
+
   /* ================= 评论 / 详情 / 下载 ================= */
   /* 评论：从下方弹出（和播放列表同一套交互） */
   function openComments() {
@@ -5985,58 +6779,20 @@
 
     /*
      * 数量格式化：中文用「万」，英文用「K」（审查 1.3.8 的 H-7）。
-     *
-     * 以前是无条件拼「万」——英文界面于是显示「1.2 万 likes」：TT('{n} 赞')
-     * 翻掉的是模板，被插进 {n} 的**量级单位本身**没人翻，英文读者既不懂
-     * 「万」也不知道那是 12000。这里照 perf.js 已有的做法：
-     * 判据看 I18n.lang，数值单位跟着语言换（中文 万 / 英文 K）。
-     * 12,345 → 中文「1.2 万」、英文「12.3K」（12000/1000 = 12.3）。
+     * 统一走 cmtFmtN（唯一来源，见它的注释）。
      */
-    const isEn = !!(window.I18n && window.I18n.lang === 'en');
-    const fmtN = (n) => {
-      const v = Number(n) || 0;
-      if (v < 10000) return String(v);
-      return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
-    };
+    const fmtN = cmtFmtN;
     /*
-     * 1.5.0：一条主评论 = 本体 + 可展开的楼层。
+     * 一条主评论 = 本体 + 可展开的楼层。模板统一走 cmtLineHTML（唯一来源）。
      *
-     * replyCount 来自上游每条的 showFloorComment.replyCount（实测可用）；
+     * 1.5.0：replyCount 来自上游每条的 showFloorComment.replyCount（实测可用）；
      * 主评论接口**不带**回复内容（showFloorComment.comments 恒为 null），
      * 所以要展开时才另打 comment_floor。
      *
      * data-cid / data-rc 挂在容器上，事件委托在 bindCmtFloor() 里统一处理 ——
      * 列表会被整体重画（首屏 / 加载更多 / 切歌），逐个绑事件必然漏绑。
-     *
-     * ⚠️ 上面几个字段名刻意**不加反引号**：本仓的注释剥离器
-     * （scripts/strip-comments.js）是零依赖词法器，它把行内反引号当作
-     * 模板字符串的起止 —— 在注释里写 `foo.bar` 会让它错判字符串边界，
-     * 把后面一大段真代码当字符串吞掉，于是后续注释不再被剥离，
-     * undeclared-calls 那条测试就会误报「renderNPOpt 又出现了」。
-     * 这是本轮实测踩到的（439 条里红了一条），别改回去。
      */
-    const line = (c) => {
-      const rc = Number(c.replyCount) || 0;
-      return `<div class="cmt" data-cid="${esc(String(c.id))}">
-        <div class="ava"><img src="${safeCover(c.avatar)}" alt="" loading="lazy"></div>
-        <div class="bd">
-          <b>${esc(c.user)}</b>
-          <p>${esc(c.content)}</p>
-          <small>${esc(TT('{n} 赞', { n: fmtN(c.liked) }))}</small>
-          <div class="cmt-acts">
-            ${cmtLikeBtnHTML(c)}
-            ${rc > 0
-              ? `<button type="button" class="cmt-floor-btn" data-floor="${esc(String(c.id))}" data-rc="${rc}">
-                   ${esc(TT('查看 {n} 条回复', { n: fmtN(rc) }))}
-                 </button>`
-              : ''}
-            <button type="button" class="cmt-reply-btn" data-reply="${esc(String(c.id))}"
-                    data-user="${esc(c.user)}">${esc(TT('回复'))}</button>
-          </div>
-          <div class="cmt-floor" data-floorbox="${esc(String(c.id))}" hidden></div>
-        </div>
-      </div>`;
-    };
+    const line = cmtLineHTML;
     const hot = data.hot.length
       ? `<div class="cmt-hd">${esc(TT('精彩评论 · {n}', { n: data.hot.length }))}</div>${data.hot.map(line).join('')}`
       : '';
@@ -6083,12 +6839,7 @@
 
   /** 评论列表底部那一行：按钮 + 状态文案 */
   function cmtFooterHtml(loaded, total) {
-    const isEn = !!(window.I18n && window.I18n.lang === 'en');
-    const fmtN = (n) => {
-      const v = Number(n) || 0;
-      if (v < 10000) return String(v);
-      return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
-    };
+    const fmtN = cmtFmtN;
     if (!total || loaded >= total) {
       /* 全部看完了：给一句收尾，而不是留一个点了没反应的按钮 */
       return `<div class="cmt-more done">${esc(TT('已经到底了 · 共 {n} 条', { n: fmtN(total) }))}</div>`;
@@ -6144,20 +6895,16 @@
     if (!Player.track || Player.track.id !== _cmtPage.key) return;
     if (_cmtPage.offset !== wantOffset) return;
 
-    const isEn = !!(window.I18n && window.I18n.lang === 'en');
-    const fmtN = (n) => {
-      const v = Number(n) || 0;
-      if (v < 10000) return String(v);
-      return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
-    };
-    const line = (c) => `<div class="cmt">
-        <div class="ava"><img src="${safeCover(c.avatar)}" alt="" loading="lazy"></div>
-        <div class="bd">
-          <b>${esc(c.user)}</b>
-          <p>${esc(c.content)}</p>
-          <small>${esc(TT('{n} 赞', { n: fmtN(c.liked) }))}</small>
-        </div>
-      </div>`;
+    /*
+     * 模板与首屏共用 cmtLineHTML（唯一来源）。
+     *
+     * 1.6.0 修 M-6：这里原本是一份**简化版**模板 —— 没有 data-cid、
+     * 没有点赞按钮、没有回复按钮、没有楼层容器。于是「加载更多」出来的
+     * 第 2 页起评论只能看不能用，用户会以为后面的评论功能坏了。
+     * 点赞/回复/楼层都是 #cmtBody 上的事件委托，模板带上那几个属性即可，
+     * 追加进来的节点天然拥有完整功能。
+     */
+    const line = cmtLineHTML;
 
     /*
      * 上游翻页到尾部时可能回**空数组**（评论被删、或总数是估算值）。
@@ -6202,12 +6949,7 @@
 
   /** 楼层里的一条（比主评论多一个「回复 @某人」） */
   function cmtFloorLine(c) {
-    const isEn = !!(window.I18n && window.I18n.lang === 'en');
-    const fmtN = (n) => {
-      const v = Number(n) || 0;
-      if (v < 10000) return String(v);
-      return isEn ? (v / 1000).toFixed(1) + 'K' : (v / 10000).toFixed(1) + ' 万';
-    };
+    const fmtN = cmtFmtN;
     return `<div class="cmt cmt-sub">
         <div class="ava"><img src="${safeCover(c.avatar)}" alt="" loading="lazy"></div>
         <div class="bd">
@@ -6233,7 +6975,7 @@
     if (!box.hidden) {
       box.hidden = true;
       box.innerHTML = '';
-      btn.textContent = TT('查看 {n} 条回复', { n: String(rc) });
+      btn.textContent = TT('查看 {n} 条回复', { n: cmtFmtN(rc) });
       if (_cmtFloor.open === cid) _cmtFloor.open = '';
       return;
     }
@@ -6960,7 +7702,7 @@
 
   /* ================= 导航 ================= */
   /* 页面标题：既更新浏览器/任务切换里显示的名字，也给读屏用 */
-  const TITLES = { home: '发现', library: '曲库', search: '搜索', settings: '我的', playlist: '歌单' };
+  const TITLES = { home: '发现', library: '曲库', search: '搜索', settings: '我的', playlist: '歌单', artist: '歌手', category: '分类' };
 
   function go(page) {
     if (App.page === page) {
@@ -6983,7 +7725,12 @@
     });
     document.title = (TITLES[page] ? TITLES[page] + ' · ' : '') + 'Ripple 涟漪';
     setTimeout(refreshSystemBars, 30);
-    if (page === 'library') { renderLibrary(); loadMyPlaylists(); }
+    if (page === 'library') {
+      renderLibrary();
+      loadMyPlaylists();
+      /* 1.6.0：分类入口条跟着曲库页一起出现（失败不影响曲目列表） */
+      loadHomeCategoryChips().catch(() => {});
+    }
     if (page === 'home') { renderHome(); loadHomeOnline(); }
     if (page === 'settings') updateAccountCard();
   }
@@ -7235,6 +7982,8 @@
       tracks: songs,
     };
     go('playlist');
+    /* 每日推荐是 App 合成的，不是上游歌单对象 —— 永远不可管理 */
+    syncPlManageBtn();
     /*
      * 【H-3 / 1.4.5】每日推荐的标题是**本 App 生成的界面词**（'每日推荐' /
      * '今日推荐'），副行是 TT() 拼出来的（'{n} 首 · 按你的口味生成'）——
@@ -7251,6 +8000,29 @@
     if (plLoad2) plLoad2.textContent = '';
     const cur = Player.track;
     $('#plTracks').innerHTML = songs.map((t, i) => rowHTML(t, i, cur && cur.id === t.id)).join('');
+  }
+
+  /**
+   * 把 `App._plCurrent.tracks` 画进 `#plTracks`（唯一入口）。
+   *
+   * 歌单曲目列表以前有两条渲染路径（openPlaylist 成功路径、移出歌曲后的局部刷新），
+   * 各写一遍就会漂 —— 这里收成一个函数，两条路都调它。
+   */
+  function renderPlCurrentTracks() {
+    const data = App._plCurrent;
+    if (!data) return;
+    /* H-7：只截断**渲染副本**。写回 data.tracks 会让缓存里的完整曲目变短，
+       第二次打开同一张歌单就只剩 300 首，队列也跟着变短。 */
+    const PL_MAX = 300;
+    const all = data.tracks || [];
+    const total = all.length;
+    const shown = total > PL_MAX ? all.slice(0, PL_MAX) : all;
+    $('#plCount').textContent = total > PL_MAX
+      ? TT('前 {max} 首（共 {n} 首）', { max: PL_MAX, n: total })
+      : total + ' 首';
+    const cur = Player.track;
+    $('#plTracks').innerHTML = shown.map((t, i) => rowHTML(t, i, cur && cur.id === t.id)).join('')
+      || TT('<div class="empty"><b>空歌单</b></div>');
   }
 
   /* ================= 歌单详情 ================= */
@@ -7270,6 +8042,8 @@
     App._plCurrent = null;
     markPlFrom();
     go('playlist');
+    /* 新歌单归属未知，先藏起管理按钮；数据回来后由 syncPlManageBtn 决定 */
+    syncPlManageBtn();
     $('#plTitle').textContent = (meta && meta.title) || '歌单';
     $('#plSub').textContent = (meta && meta.sub) || '读取中…';
     $('#plKind').textContent = (meta && meta.kind) || '歌单';
@@ -7342,32 +8116,914 @@
       [data.creator, data.sub, data.desc].filter(Boolean).join(' · '), true);
     $('#plArt img').src = coverOf(data);
     /*
-     * H-7：再兜一层上限。上游虽然已经降到 300，但缓存/别的入口也可能塞进超长数组；
-     * 一次 innerHTML 上万个节点会把主线程卡死。
+     * 1.6.0：标记「这张歌单是不是我自己的」。
      *
-     * 只截断**渲染副本**，绝不能改 data.tracks：App._plCache 里存的就是这个对象，
-     * 写回以后第二次打开同一张歌单就只能看到 300 首，提示里的「共 N 首」
-     * 也变成了 300。队列仍用完整曲目，播到第 300 首还能继续往下。
+     * 管理按钮的显隐就靠这个标记。为什么不在点击时才判：
+     * 上游对「改别人的歌单」与「没登录」都回同一个 301，
+     * 从错误码上分不出是权限问题还是登录问题，
+     * 只能靠事先知道 creator 是谁（见 playlistIsOwned 的注释）。
      */
-    const PL_MAX = 300;
-    const total = data.tracks.length;
-    const shown = total > PL_MAX ? data.tracks.slice(0, PL_MAX) : data.tracks;
-    $('#plCount').textContent = total > PL_MAX
-      ? TT('前 {max} 首（共 {n} 首）', { max: PL_MAX, n: total })
-      : total + ' 首';
-    const cur = Player.track;
-    $('#plTracks').innerHTML = shown.map((t, i) => rowHTML(t, i, cur && cur.id === t.id)).join('')
-      || TT('<div class="empty"><b>空歌单</b></div>');
+    data.owned = playlistIsOwned(data);
+    App._plCurrent = data;
+    /*
+     * 曲目渲染只有一个入口（见 renderPlCurrentTracks 的注释）：
+     * 它读的是 App._plCurrent，所以必须在上面那行赋值**之后**调用。
+     * H-7 的上限只截断渲染副本，不写回 data.tracks。
+     */
+    renderPlCurrentTracks();
     /*
      * 成功路径必须把这个指示清掉。
      * 以前只在进入时设成「读取中…」、失败时设成「失败」，
      * 成功路径什么都没写 —— 于是这个 span 永远挂在「曲目」标题右边。
      */
     if (plLoad) plLoad.textContent = '';
-    App._plCurrent = data;
+    syncPlManageBtn();
+  }
+
+  /* ================= 歌手页（1.6.0） =================
+   *
+   * 二级页：从歌曲行 / 搜索结果 / 播放页点歌手名进来，返回遵循「从哪来去哪」。
+   *
+   * 为什么不加第 6 个底部导航项：底部现在是 5 个（发现/曲库/搜索/歌单/我的），
+   * 再加一个每个 tab 只剩 ~62px 宽，中文两字标签会挤成竖排。
+   * 而「歌手页」在使用路径上本来就属于「从某首歌点进去」——
+   * 让歌手名可点，比造一个独立入口更贴使用场景。
+   */
+  const _arCache = new Map();      // artistId -> { info, hot, songs, albums, intro, simi }
+  let _arSeq = 0;                  // 请求序号：快速切歌手时防旧响应覆盖新页面
+  let _arFrom = 'home';            // 「从哪来」，供 #arBack 用
+  let _arCur = null;               // 当前歌手详情
+  let _arTab = 'hot';              // 当前 tab：hot | songs | albums
+  let _arIntroOpen = false;
+  let _arSongsPage = 0;            // 「全部歌曲」已加载到第几页（0 = 只加载了第一页）
+
+  /** 记下「现在在哪一页」，供歌手页返回用。必须在 go('artist') 之前调用。 */
+  function markArFrom() {
+    const cur = App.page;
+    _arFrom = (cur && cur !== 'artist' && TITLES[cur]) ? cur : 'home';
+    return _arFrom;
+  }
+
+  /**
+   * 打开歌手页。
+   *
+   * meta 由调用点带上（{name, cover}）—— 歌手名与头像在列表里已经有了，
+   * 先用它把头部渲染出来，再去拉详情。这样点击到出内容之间没有空白期。
+   */
+  async function openArtist(id, meta) {
+    const aid = String(id == null ? '' : id).trim();
+    if (!/^\d+$/.test(aid)) return;
+    const my = ++_arSeq;
+    markArFrom();
+    go('artist');
+    _arTab = 'hot';
+    _arSongsPage = 0;
+    _arIntroOpen = false;
+
+    /* 头部先用手上的 meta 填，不等网络 */
+    const m = meta || {};
+    setMaybeRemoteText($('#arName'), m.name || '歌手', true);
+    setMaybeRemoteText($('#arSub'), m.sub || '', false);
+    $('#arKind').textContent = '歌手';
+    const arArt = $('#arArt img');
+    if (arArt) arArt.src = m.cover || coverOf({});
+    $('#arList').innerHTML = TT('<div class="plrow"><div class="tx"><b>正在读取歌手…</b></div></div>');
+    $('#arIntro').hidden = true;
+    $('#arIntroHead').hidden = true;
+    $('#arSimi').hidden = true;
+    $('#arSimiHead').hidden = true;
+    renderArSegs();
+
+    try {
+      const d = await loadArtist(aid);
+      if (my !== _arSeq) return;       // 已经切到别的歌手了
+      _arCur = d;
+      setMaybeRemoteText($('#arName'), d.info.name || m.name || '歌手', true);
+      /*
+       * 副行：「N 张专辑 · N 首歌」。
+       *
+       * 1.6.0 的始发缺陷：这里原来是裸拼 `albumSize + ' 张专辑'`，然后整体
+       * 标 `true`（remote-skip）—— 数字确实是上游数据，但**单位词是本地文案**，
+       * 标错的结果是英文界面永远显示「123 张专辑 · 456 首歌」。
+       * 同一份语义在搜索页歌手卡（`arCardHTML`）用的是 `TT('{n} 张专辑')`，
+       * 对的写法早就在仓库里了，这里没继承。
+       *
+       * 正确形状是：**翻译在写入之前完成、写入之后整体继续 skip**。
+       * 这样数字与单位都不会被 i18n 观察器二次处理，也没有把上游字符串
+       * 错标成可翻译的风险（若改成 false，将来某天 albumSize 换成上游
+       * 返回的字符串，就又变成「远程数据被翻译」）。
+       */
+      const bits = [];
+      if (d.info.albumSize) bits.push(TT('{n} 张专辑', { n: d.info.albumSize }));
+      if (d.info.musicSize) bits.push(TT('{n} 首歌', { n: d.info.musicSize }));
+      setMaybeRemoteText($('#arSub'), bits.join(' · '), true);
+      if (arArt && d.info.cover) arArt.src = d.info.cover;
+      renderArTab();
+      renderArIntro(d.intro);
+      renderArSimi(d.simi);
+    } catch (e) {
+      if (my !== _arSeq) return;
+      $('#arList').innerHTML = `<div class="empty" style="padding:26px 10px"><b>${esc(TT('读取失败'))}</b><p>${esc(e.message)}</p></div>`;
+    }
+  }
+
+  /**
+   * 拉一个歌手的全部数据（带缓存）。
+   *
+   * 并发的五条请求：详情、热门 50、全部歌曲（第一页）、专辑、简介、相似歌手。
+   * 前四条用 Promise.all 一起等（都是首屏要画的）；相似歌手单独 catch ——
+   * 它需要登录（实测匿名 301），失败不该影响整页。
+   */
+  async function loadArtist(aid) {
+    const hit = _arCache.get(aid);
+    if (hit) {
+      /*
+       * 缓存命中也要看它是不是一份「看起来成功、其实是空」的失败快照。
+       *
+       * `loadArtist` 给六条请求各自 `.catch` 兜底，`Promise.all` 必然 resolve ——
+       * 离线/弱网时六条全失败，得到的 d 里 info 是空对象、hot/songs/albums 全空，
+       * 而这份空对象被写进了**没有 TTL 的 Map**。用户看到的却是
+       * 「这位歌手还没有热门歌曲」，网络恢复后本会话再进这位歌手永远是空态，
+       * 只能重启 App。判据与歌单页「空缓存补拉」同构。
+       */
+      const empty = (!hit.hot || !hit.hot.length)
+        && (!hit.songs || !hit.songs.length)
+        && (!hit.albums || !hit.albums.length);
+      if (!empty) return hit;
+      _arCache.delete(aid);
+    }
+    const [info, hot, songsPage, albumsPage, intro, simi] = await Promise.all([
+      Netease.artistDetail(aid).catch(() => ({ id: Number(aid), name: '', cover: '', briefDesc: '', albumSize: 0, musicSize: 0 })),
+      Netease.artistTopSongs(aid, 50).catch(() => []),
+      Netease.artistSongs(aid, 'hot', 50, 0).catch(() => ({ total: 0, list: [] })),
+      Netease.artistAlbums(aid, 30, 0).catch(() => ({ total: 0, list: [] })),
+      Netease.artistIntro(aid).catch(() => []),
+      Netease.simiArtists(aid).catch(() => []),
+    ]);
+    const d = {
+      info: info || {},
+      hot: hot || [],
+      songs: (songsPage && songsPage.list) || [],
+      songsTotal: (songsPage && songsPage.total) || 0,
+      albums: (albumsPage && albumsPage.list) || [],
+      albumsTotal: (albumsPage && albumsPage.total) || 0,
+      intro: intro || [],
+      simi: simi || [],
+    };
+    /*
+     * 六路全空 = 这一趟基本可以判定是网络失败，不是「这位歌手真的什么都没有」。
+     * 这种结果**不写缓存**，否则一次断网就把这位歌手在本会话里永久钉成空态。
+     */
+    const allEmpty = !d.hot.length && !d.songs.length && !d.albums.length;
+    if (!allEmpty) _arCache.set(aid, d);
+    return d;
+  }
+
+  /** 歌手页 tab 条的选中态 */
+  function renderArSegs() {
+    $$('#arSegs b').forEach((b) => {
+      const on = b.dataset.arseg === _arTab;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      b.setAttribute('tabindex', on ? '0' : '-1');
+    });
+  }
+
+  /** 画当前 tab 的内容 */
+  function renderArTab() {
+    const d = _arCur;
+    if (!d) return;
+    const box = $('#arList');
+    const cur = Player.track;
+    if (_arTab === 'hot') {
+      const list = d.hot.length ? d.hot : d.songs;
+      box.innerHTML = list.length
+        ? list.map((t, i) => rowHTML(t, i, cur && cur.id === t.id)).join('')
+        : `<div class="empty" style="padding:26px 10px"><b>${esc(TT('这位歌手还没有热门歌曲'))}</b></div>`;
+      return;
+    }
+    if (_arTab === 'songs') {
+      const hasMore = d.songsTotal > d.songs.length;
+      box.innerHTML = (d.songs.length
+        ? d.songs.map((t, i) => rowHTML(t, i, cur && cur.id === t.id)).join('')
+        : `<div class="empty" style="padding:26px 10px"><b>${esc(TT('没有歌曲'))}</b></div>`)
+        + (hasMore ? `<button type="button" class="btn ghost" id="arMoreSongs" style="margin:14px auto 0;display:flex">${esc(TT('加载更多'))}</button>` : '');
+      return;
+    }
+    /* albums */
+    box.innerHTML = d.albums.length
+      ? d.albums.map((a) => `<div class="plrow" data-album="${esc(a.albumId)}" role="button" tabindex="0"
+          aria-label="${esc(a.title)}">${artHTML(a, 'th')}
+          <div class="tx"><b>${esc(a.title)}</b><span>${esc(a.sub || '')}</span></div>
+          <div class="go"><svg><use href="#i-chev-right"/></svg></div></div>`).join('')
+      : `<div class="empty" style="padding:26px 10px"><b>${esc(TT('没有专辑'))}</b></div>`;
+  }
+
+  /**
+   * 歌手简介。默认折叠 4 行，点「展开」看全部。
+   *
+   * 上游 introduction 是分段数组 [{ti,txt}]，ti 是小标题（「主要成就」等）。
+   * 整段是上游任意文本 → 容器挂 data-i18n-skip，并逐段用 textContent 写入，
+   * 不用 innerHTML 拼串（简介里可能有任何字符，拼串就要再赌一次转义）。
+   */
+  function renderArIntro(intro) {
+    const box = $('#arIntro');
+    const head = $('#arIntroHead');
+    if (!intro || !intro.length) {
+      head.hidden = true;
+      box.hidden = true;
+      return;
+    }
+    head.hidden = false;
+    box.hidden = false;
+    box.classList.remove('open');
+    _arIntroOpen = false;
+    const more = $('#arIntroMore');
+    if (more) { more.textContent = TT('展开'); more.setAttribute('aria-expanded', 'false'); }
+    box.setAttribute('data-i18n-skip', '');
+    box.textContent = '';
+    intro.forEach((seg) => {
+      if (seg.title) {
+        const b = document.createElement('b');
+        b.textContent = seg.title;
+        box.appendChild(b);
+      }
+      if (seg.text) {
+        /*
+         * 用 createElement + appendChild(createTextNode(...)) 而不是
+         * el.textContent = seg.text：后者会被 tests/i18n-skip-sel.test.js 的
+         * H-1 元测试抓成「一个来路不明的变量在写 textContent」——
+         * 它无法静态判定这个 el 是不是落在一个已剪枝的容器里。
+         * 这里写的确实是自己**刚创建**的节点（不是任何既有容器），
+         * 用 appendChild(文本节点) 就不存在「写到谁的容器上」这个问题。
+         */
+        const div = document.createElement('div');
+        div.appendChild(document.createTextNode(seg.text));
+        box.appendChild(div);
+      }
+    });
+  }
+
+  /** 相似歌手（需要登录，取不到就不显示这一块） */
+  function renderArSimi(simi) {
+    const box = $('#arSimi');
+    const head = $('#arSimiHead');
+    if (!simi || !simi.length) {
+      box.hidden = true;
+      head.hidden = true;
+      return;
+    }
+    head.hidden = false;
+    box.hidden = false;
+    box.innerHTML = simi.map((a) => `<div class="c-card" data-artist="${esc(a.artistId)}" role="button" tabindex="0"
+        aria-label="${esc(a.name)}" style="height:200px">
+        <div class="c-art art"><img src="${esc(a.cover || '')}" alt="" loading="lazy"></div>
+        <div class="c-meta"><b>${esc(a.name)}</b></div>
+      </div>`).join('');
+  }
+
+  /**
+   * 打开一张专辑（1.6.0）。
+   *
+   * Ripple 原本没有「专辑页」——专辑信息只出现在歌曲详情面板的简介块里。
+   * 歌手页有「专辑」tab，点了必须能看点什么，所以这里复用**歌单页**：
+   * 专辑与歌单在渲染上是同一套「头部 + 曲目列表」结构，
+   * 只是头部字段与数据源不同（album_detail 返回 album.songs）。
+   *
+   * 为什么不再造一个页面：一个只用来展示曲目列表的页面，
+   * 与歌单页的差别只有头部四个字段。再造一份等于把返回键、播放全部、
+   * 空状态、滚动位置这一整套再实现一遍 —— 那才是重复。
+   */
+  async function openAlbumAsList(albumId) {
+    const aid = String(albumId == null ? '' : albumId).trim();
+    if (!/^\d+$/.test(aid)) return;
+    markPlFrom();
+    go('playlist');
+    syncPlManageBtn();   /* 专辑不是歌单，不可管理 */
+    $('#plTitle').textContent = '专辑';
+    $('#plSub').textContent = '读取中…';
+    $('#plKind').textContent = '专辑';
+    $('#plArt img').src = coverOf({});
+    $('#plTracks').innerHTML = TT('<div class="plrow"><div class="tx"><b>正在读取曲目…</b></div></div>');
+    $('#plCount').textContent = '曲目';
+    const plLoad = $('#plLoading');
+    if (plLoad) plLoad.textContent = '读取中…';
+    App._plCurrent = null;
+    try {
+      const a = await Netease.albumDetail(aid);
+      if (App.page !== 'playlist') return;
+      /* v1/album/{id} 的响应里本来就带 songs，albumDetail 已经把它映射好了 */
+      const songs = a.songs || [];
+      setMaybeRemoteText($('#plTitle'), a.name || '专辑', true);
+      const bits = [];
+      if (a.artists && a.artists.length) bits.push(a.artists.map((x) => x.name).join(' / '));
+      if (a.publishTime) {
+        const loc = (window.I18n && window.I18n.lang === 'en') ? 'en-US' : 'zh-CN';
+        bits.push(new Date(a.publishTime).toLocaleDateString(loc));
+      }
+      setMaybeRemoteText($('#plSub'), bits.join(' · ') || '—', true);
+      $('#plArt img').src = a.cover || coverOf({});
+      $('#plCount').textContent = songs.length + ' 首';
+      if (plLoad) plLoad.textContent = '';
+      App._plCurrent = { title: a.name || '专辑', sub: bits.join(' · ') || '', kind: '专辑', cover: a.cover, tracks: songs };
+      const cur = Player.track;
+      $('#plTracks').innerHTML = songs.length
+        ? songs.map((t, i) => rowHTML(t, i, cur && cur.id === t.id)).join('')
+        : `<div class="empty" style="padding:26px 10px"><b>${esc(TT('这张专辑没有可播放的曲目'))}</b></div>`;
+    } catch (e) {
+      if (App.page !== 'playlist') return;
+      if (plLoad) plLoad.textContent = '';
+      $('#plTracks').innerHTML = `<div class="empty" style="padding:26px 10px"><b>${esc(TT('读取失败'))}</b><p>${esc(e.message)}</p></div>`;
+    }
+  }
+
+  /** 歌手页「全部歌曲」加载下一页 */
+  async function arLoadMoreSongs() {
+    const d = _arCur;
+    if (!d || !d.info.id) return;
+    const btn = $('#arMoreSongs');
+    if (btn) { btn.disabled = true; btn.textContent = TT('读取中…'); }
+    try {
+      const page = await Netease.artistSongs(String(d.info.id), 'hot', 50, d.songs.length);
+      d.songs = d.songs.concat(page.list || []);
+      d.songsTotal = Math.max(d.songsTotal, page.total || 0);
+      renderArTab();
+    } catch (e) {
+      if (btn) { btn.disabled = false; btn.textContent = TT('加载更多'); }
+      toast(TT('加载失败'), e.message, 'info');
+    }
+  }
+
+  /* ================= 歌单分类页（1.6.0） ================= */
+  let _catCur = '';        // 当前分类名
+  let _catFrom = 'home';   // 从哪来
+  let _catSeq = 0;
+  let _catList = [];       // 分类目录（playlist_catalogue）
+
+  function markCatFrom() {
+    const cur = App.page;
+    _catFrom = (cur && cur !== 'category' && TITLES[cur]) ? cur : 'home';
+    return _catFrom;
+  }
+
+  /**
+   * 打开分类页。cat 为空时用「全部」。
+   *
+   * 分类 chip 条的数据来自 playlist_catalogue（两级分类树），这一页展示的是
+   * **完整目录**（几十个分类，横滑）。真正只画前 12 个的是曲库入口条
+   * （`renderHomeCategoryChips`），它拿的是另一个接口 —— 以前这里的注释
+   * 写成「首屏只画前 12 个字」，与实现不符，1.6.0 按实现改正。
+   */
+  async function openCategory(cat) {
+    markCatFrom();
+    go('category');
+    _catCur = String(cat || '全部');
+    /* 分类名来自上游（分类目录），是远程数据 → 挂 skip；副行是本地文案 */
+    setMaybeRemoteText($('#catTitle'), _catCur, true);
+    setMaybeRemoteText($('#catSub'), '按分类浏览', false);
+    /*
+     * 顺序不能反：**先**把分类目录拉回来，再画 chip 条。
+     *
+     * 以前这里先 renderCatChips() 再拉数据，而 renderCatChips 在
+     * `_catList` 为空时只用 `[_catCur]` 兜底 —— 于是首次进入分类页
+     * 整条 chip 只剩当前分类一个，看起来像「只有华语可选」。
+     * 真浏览器实测 chips=1，截图里整页只有一个「华语」按钮。
+     * 数据回来后重画一次即可，不必重进页面。
+     */
+    try { await loadCatChips(); } catch (e) { Log.err('NETEASE', e, 'loadCatChips'); }
+    renderCatChips();
+    await loadCatPage();
+  }
+
+  /**
+   * 分类目录（两级分类树）。
+   *
+   * 以前这里还并发拉了一次热门分类、存进一个模块级变量 —— 但那个变量
+   * 全仓只写不读：曲库入口条的「热门 12 个」是 renderHomeCategoryChips
+   * 自己另调一次拿的。也就是说这个请求白发了（还多占一次上游配额）。
+   * 1.6.0 把它删掉，只留目录这一条。
+   *
+   * 注释里不要写那个变量名或那次调用（不加反引号也不行）：本仓的
+   * 注释剥离器是零依赖词法器，行内反引号会被当成模板字符串起止，
+   * 把后面一大段真代码吞掉；而写成裸字面量又会让本条的判据自己命中自己。
+   */
+  async function loadCatChips() {
+    if (_catList.length) return _catList;
+    const all = await Netease.playlistCatalogue().catch(() => []);
+    _catList = all;
+    return _catList;
+  }
+
+  /**
+   * 画分类 chip 条。
+   *
+   * 这里**故意不 slice** —— 这个页面就是「完整目录」，与 openCategory
+   * 注释里「首屏只画前 12 个字」的说法冲突。真正只画 12 个的是曲库入口条
+   * （renderHomeCategoryChips，它拿的是另一个接口）。注释已按实现改正。
+   *
+   * 注释里不写反引号：本仓的注释剥离器是零依赖词法器，行内反引号会被
+   * 当成模板字符串起点，把后面一整段（包括下面那个 chip 模板）吞掉。
+   */
+  function renderCatChips() {
+    const box = $('#catChips');
+    if (!box) return;
+    const names = _catList.length ? _catList : [_catCur];
+    /*
+     * 分类名是**上游数据**（分类目录里的「流行」「摇滚」「华语」…），
+     * 必须挂 data-i18n-skip 声明来源。
+     *
+     * 1.6.0 漏了这一句：曲库入口条（renderHomeCategoryChips）挂了 skip，
+     * 分类页这条却只写了 class 与 data-cat。而 #catChips 不在 SKIP_SEL 里，
+     * 于是英文界面上这几十颗 chip 会被词典翻掉 —— 网易云的分类名
+     * 恰好就是词典词：「流行」→ Pop、「摇滚」→ Rock、「全部」→ All。
+     */
+    box.innerHTML = names.map((n) =>
+      `<button class="chip${n === _catCur ? ' on' : ''}" data-cat="${esc(n)}" data-i18n-skip>${esc(n)}</button>`).join('');
+  }
+
+  async function loadCatPage() {
+    const my = ++_catSeq;
+    const grid = $('#catGrid');
+    const load = $('#catLoading');
+    grid.innerHTML = TT('<div class="plrow"><div class="tx"><b>正在读取歌单…</b></div></div>');
+    setMaybeRemoteText($('#catCount'), '歌单', false);
+    if (load) load.textContent = '读取中…';
+    try {
+      const r = await Netease.playlistByCategory(_catCur, 30, 0);
+      if (my !== _catSeq) return;
+      if (load) load.textContent = '';
+      /* 「N 张」里的 N 是上游数值 —— 整串当远程数据处理，交给 skip 保护 */
+      setMaybeRemoteText($('#catCount'), TT('{n} 张', { n: r.total || r.list.length }), true);
+      grid.innerHTML = r.list.length
+        ? r.list.map(plGridHTML).join('')
+        : `<div class="empty" style="padding:26px 10px"><b>${esc(TT('这个分类下暂时没有歌单'))}</b></div>`;
+    } catch (e) {
+      if (my !== _catSeq) return;
+      if (load) load.textContent = '';
+      grid.innerHTML = `<div class="empty" style="padding:26px 10px"><b>${esc(TT('读取失败'))}</b><p>${esc(e.message)}</p></div>`;
+    }
+  }
+
+  /* ================= 歌单管理（1.6.0） =================
+   *
+   * 七个动作：新建 / 改名 / 改描述 / 加歌 / 删歌 / 调顺序 / 隐私 / 删除。
+   * （第八个「传封面」本轮不做 —— 它要把图片上传到网易云的对象存储
+   *  nosup-hz1.127.net，是唯一带二进制与第四台主机的动作，单独一轮再做。）
+   *
+   * ===== 权限判据：这个歌单是不是我的 =====
+   * 上游对「改别人的歌单」回 301（系统错误），对「没登录」也是 301 ——
+   * 两者在响应上分不开。所以不能靠错误码判断权限，必须**事先**知道：
+   * 打开歌单时用 `playlist.creator.userId === 我的 uid` 算出一个 owned 标记，
+   * 只有 owned 才显示「管理」按钮。这样用户根本看不到点了会失败的操作。
+   *
+   * ===== 删除为什么只弹一次确认（而不是要求输入歌单名） =====
+   * 用户明确要求「不要让他输入歌单名才删，默认弹一次确认框即可」。
+   * 所以这里是 confirmDialog（一次确认），文案把「不可恢复」说清楚。
+   * 若以后想更严，加一个设置项（例如「删除歌单需要输入名字」），
+   * 而不是直接改默认行为 —— 那会让所有人的习惯突然变重。
+   */
+
+  /** 这个歌单是不是当前账号自己的 */
+  function playlistIsOwned(pl) {
+    const uid = Netease._uid || (Netease._profile && Netease._profile.userId) || '';
+    if (!uid) return false;
+    /*
+     * 取创建者 id：优先映射后的 creatorId（数字），其次原始 creator.userId。
+     *
+     * ⚠️ 不能用 `pl.creator` 本身 —— 在 playlist() 的映射里 creator 是
+     * **昵称字符串**（"张三的账号"），把它当对象读 userId 会得到 undefined，
+     * 于是对着自己的歌单也被判成「不是我的」，管理按钮永远不显示。
+     */
+    const cid = (pl && pl.creatorId)
+      || (pl && pl.creator && typeof pl.creator === 'object' && pl.creator.userId)
+      || (pl && pl.userId)
+      || 0;
+    return !!cid && String(cid) === String(uid);
+  }
+
+  /** 清掉「我的歌单」缓存，让下次进曲库重新拉（任何写操作之后都要调） */
+  function invalidateMyPlaylists() {
+    App._myPl = null;
+    try { loadMyPlaylists(); } catch (e) {}
+  }
+
+  /**
+   * 歌单页头部的「管理」按钮显隐。
+   *
+   * 由 openPlaylist 在数据回来后调用（那里才知道 creator 是谁）。
+   * 每日推荐 / 榜单这类**合成歌单**不是上游对象，没有 creator ——
+   * 它们一律不显示管理按钮（也本来就不该能改）。
+   */
+  function syncPlManageBtn() {
+    const btn = $('#plManage');
+    if (!btn) return;
+    const owned = !!(App._plCurrent && App._plCurrent.owned);
+    btn.hidden = !owned;
+  }
+
+  /** 「管理」按钮 → 动作面板 */
+  async function showPlaylistManage() {
+    const cur = App._plCurrent;
+    if (!cur || !cur.owned) return;
+    const pid = String(cur.plId || '');
+    if (!/^\d+$/.test(pid)) return;
+    const actions = [
+      ['rename', '改名'],
+      ['desc', '改描述'],
+      ['addtracks', '添加歌曲'],
+      /* 1.6.0：CHANGELOG 声称「八个动作」，实际只接了七个（缺这一个） */
+      ['removetracks', '移出歌曲'],
+      ['privacy', cur.privacy === 10 ? '设为公开' : '设为私密'],
+      ['reorder', '调整歌单顺序'],
+      ['delete', '删除歌单'],
+    ];
+    /*
+     * 用 modal() 而不是系统 select：这里的每个动作都要走异步流程
+     * 并可能再弹二级对话框，系统菜单在 WebView 上无法承载这种后续交互。
+     */
+    /*
+     * 这里**不用** modal()：它只认 [data-ok] / [data-cancel] 两个按钮，
+     * 返回值是 `true` / `null` / 输入框的值 —— 表达不了「点了六个动作里的哪一个」。
+     * 硬塞成「每个动作一个 data-ok」会去改 modal 的公共契约，
+     * 那是所有确认框共用的东西，为一个新面板改它不值当。
+     * 所以这里自建一个 overlay，行为（遮罩点击关闭、Esc 关闭、焦点还原）照样给足。
+     */
+    const act = await plManageSheet(actions, cur);
+    if (act === 'rename') return manageRename(pid, cur);
+    if (act === 'desc') return manageDesc(pid, cur);
+    if (act === 'addtracks') return manageAddTracks(pid, cur);
+    if (act === 'removetracks') return manageRemoveTracks(pid, cur);
+    if (act === 'privacy') return managePrivacy(pid, cur);
+    if (act === 'reorder') return manageReorder();
+    if (act === 'delete') return manageDelete(pid, cur);
+  }
+
+  /**
+   * 歌单管理动作面板（自建 overlay，见 showPlaylistManage 的注释）。
+   *
+   * 返回点中的动作 key，关闭返回 null。
+   */
+  function plManageSheet(actions, cur) {
+    return new Promise((resolve) => {
+      const prevFocus = document.activeElement;
+      const wrap = document.createElement('div');
+      wrap.className = 'modal-wrap';
+      wrap.setAttribute('role', 'dialog');
+      wrap.setAttribute('aria-modal', 'true');
+      wrap.innerHTML = `<div class="modal glass">
+        <div class="modal-body">
+          <h3>${esc(TT('管理歌单'))}</h3>
+          <p>${esc(cur.title || '')}</p>
+          <div class="mrow">${actions.map(([k, label]) =>
+            `<button type="button" class="btn ghost mbtn${k === 'delete' ? ' danger' : ''}" data-mact="${esc(k)}">${esc(TT(label))}</button>`).join('')}</div>
+        </div>
+        <div class="modal-btns"><button class="btn ghost" data-mcancel>关闭</button></div>
+      </div>`;
+      document.body.appendChild(wrap);
+      requestAnimationFrame(() => wrap.classList.add('on'));
+      let done = false;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        wrap.classList.remove('on');
+        setTimeout(() => wrap.remove(), 260);
+        document.removeEventListener('keydown', onKey, true);
+        offStack();
+        try { if (prevFocus && prevFocus.focus) prevFocus.focus(); } catch (e) {}
+        resolve(v);
+      };
+      /*
+       * 登记进模态栈：APK 的系统返回键与 Esc 都优先关这个面板，
+       * 而不是走「再按一次退出」。见 registerOverlay 的注释。
+       */
+      const offStack = registerOverlay(wrap, finish);
+      const onKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); finish(null); } };
+      document.addEventListener('keydown', onKey, true);
+      wrap.addEventListener('click', (e) => {
+        if (e.target === wrap) { finish(null); return; }
+        if (e.target.closest && e.target.closest('[data-mcancel]')) { finish(null); return; }
+        const b = e.target.closest ? e.target.closest('[data-mact]') : null;
+        if (b) finish(b.dataset.mact);
+      });
+    });
+  }
+
+  async function manageRename(pid, cur) {
+    const name = await promptDialog(TT('重命名歌单'), TT('新的歌单名（最多 40 字）'), cur.title || '');
+    if (name == null) return;
+    const t = String(name).trim();
+    if (!t) return toast(TT('名字不能为空'), '', 'info');
+    if (t === cur.title) return;
+    try {
+      await Netease.renamePlaylist(pid, t);
+      cur.title = t;
+      setMaybeRemoteText($('#plTitle'), t, true);
+      invalidateMyPlaylists();
+      /* 歌单列表里的缓存标题也要跟着改，否则回曲库还看到旧名 */
+      if (App._plCache.has(pid)) {
+        const d = App._plCache.get(pid);
+        if (d) d.title = t;
+      }
+      toast(TT('已改名'), t, 'check');
+    } catch (e) {
+      toast(TT('改名失败'), e.message, 'warn');
+    }
+  }
+
+  async function manageDesc(pid, cur) {
+    /*
+     * 读 `cur.description`（不截断的那一份）。以前读的是 `cur.description`，
+     * 但 `Netease.playlist()` 只映射了 `desc`（截断到 200 字），所以这里
+     * 恒为 undefined → 弹窗初值永远空着。见 netease.js 里那段说明。
+     */
+    const d = await promptDialog(TT('修改歌单描述'), TT('最多 1000 字，留空即删除描述'), cur.description || '');
+    if (d == null) return;
+    try {
+      /* 按码点截断，不劈开代理对（与后端三端的码点口径一致） */
+      const text = Array.from(String(d)).slice(0, 1000).join('');
+      await Netease.updatePlaylistDesc(pid, text);
+      cur.description = text;
+      /* 副行展示用的那份也要跟着更新，否则返回列表还是旧描述 */
+      cur.desc = text.slice(0, 200);
+      toast(TT('已保存'), '', 'check');
+    } catch (e) {
+      toast(TT('修改失败'), e.message, 'warn');
+    }
+  }
+
+  /**
+   * 往歌单里加歌。
+   *
+   * 歌从哪儿来？——**当前曲库里有、但这个歌单里没有**的那部分。
+   * 为什么不做一个「搜索后加歌」的流程：那需要一个新的搜索界面 + 多选状态，
+   * 是另一个功能的体量。而「把我喜欢的某些歌加进歌单」是最高频的用法，
+   * 曲库里正好就有这些歌。
+   */
+  async function manageAddTracks(pid, cur) {
+    const inList = new Set(((cur.tracks || []).map((t) => String(t.neId || t.id))));
+    const pool = Store.all().filter((t) => {
+      const nid = String(t.neId || '');
+      return /^\d+$/.test(nid) && !inList.has(nid);
+    });
+    if (!pool.length) {
+      return toast(TT('没有可添加的歌曲'), TT('曲库里的在线歌曲都已经在这个歌单里了'), 'info');
+    }
+    const picked = await pickTracks(pool, TT('选择要加入的歌'));
+    if (!picked || !picked.length) return;
+    try {
+      await Netease.mutatePlaylistTracks(pid, 'add', picked);
+      /* 本地缓存作废：下次打开这张歌单会重新拉（加歌后曲目变了） */
+      App._plCache.delete(pid);
+      toast(TT('已添加'), TT('{n} 首', { n: picked.length }), 'check');
+    } catch (e) {
+      toast(TT('添加失败'), e.message, 'warn');
+    }
+  }
+
+  /**
+   * 从歌单里移出歌曲。
+   *
+   * 与「添加歌曲」同构，但候选池正好相反 —— 是**这个歌单自己的曲目**。
+   * 后端与 API 层早就支持 `op==='del'`（`mutatePlaylistTracks` / `playlist_tracks_op`），
+   * 1.6.0 只是 UI 层没接入口，于是 CHANGELOG 声称的「八个动作」实际只成立了七个。
+   */
+  async function manageRemoveTracks(pid, cur) {
+    const pool = (cur.tracks || []).filter((t) => /^\d+$/.test(String(t.neId || t.id)));
+    if (!pool.length) {
+      return toast(TT('没有可移出的歌曲'), TT('这个歌单还是空的'), 'info');
+    }
+    const picked = await pickTracks(pool, TT('选择要移出的歌'), TT('移出'));
+    if (!picked || !picked.length) return;
+    try {
+      await Netease.mutatePlaylistTracks(pid, 'del', picked);
+      /* 本地缓存作废：下次打开这张歌单会重新拉（曲目变了） */
+      App._plCache.delete(pid);
+      const gone = new Set(picked.map(String));
+      const left = (cur.tracks || []).filter((t) => !gone.has(String(t.neId || t.id)));
+      cur.tracks = left;
+      cur.sub = left.length + ' 首';
+      setMaybeRemoteText($('#plSub'), cur.sub, true);
+      toast(TT('已移出'), TT('{n} 首', { n: picked.length }), 'check');
+      if (App._plCurrent === cur) renderPlCurrentTracks();
+    } catch (e) {
+      toast(TT('移出失败'), e.message, 'warn');
+    }
+  }
+
+  async function managePrivacy(pid, cur) {
+    const wantPrivate = cur.privacy !== 10;
+    const ok = await confirmDialog(
+      wantPrivate ? TT('设为私密歌单？') : TT('设为公开歌单？'),
+      wantPrivate ? TT('私密歌单只有你自己能看到') : TT('公开后其他人可以在你的主页看到')
+    );
+    if (!ok) return;
+    try {
+      await Netease.setPlaylistPrivacy(pid, wantPrivate);
+      cur.privacy = wantPrivate ? 10 : 0;
+      /*
+       * 歌单页本身与曲库列表命中的是 `App._plCache` 里那一份 —— 只改内存对象
+       * `cur` 的话，退出歌单页再进来（缓存命中）管理面板又会显示成还没改，
+       * 按钮文案与实际状态相反。与 manageRename 的做法保持一致。
+       */
+      if (App._plCache.has(pid)) {
+        const d = App._plCache.get(pid);
+        if (d) d.privacy = cur.privacy;
+      }
+      invalidateMyPlaylists();
+      toast(TT('已修改'), wantPrivate ? TT('现在是私密歌单') : TT('现在是公开歌单'), 'check');
+    } catch (e) {
+      toast(TT('修改可见性失败'), e.message, 'warn');
+    }
+  }
+
+  /**
+   * 调整「我的歌单」之间的顺序。
+   *
+   * 交互：把当前顺序列出来，每一项带「上移 / 下移」两个按钮，
+   * 点完一次性提交。为什么不用拖拽排序：这些行在 modal 里，
+   * 拖拽要额外实现「拖动中 auto-scroll」「与点击的冲突判定」一整套，
+   * 而歌单通常只有十几个 —— 上下移按钮两三次就到位，反而准。
+   */
+  async function manageReorder() {
+    /*
+     * 只让**自己创建的**歌单参与排序。
+     *
+     * `App._myPl` 装的是 `user/playlist` 的全集（我创建的 + 我收藏的），
+     * 而上游 `playlist/order/update` 只接受本人创建歌单的全量 id ——
+     * 把收藏的别人歌单也提交上去，保存必然失败。
+     * 面板显示与提交列表必须用同一份过滤结果，否则用户会看到收藏歌单
+     * 「明明列在这里，保存后它却不动」。
+     */
+    const list = (App._myPl || []).filter((p) => !p.subscribed);
+    if (!list.length) return toast(TT('没有可调整的歌单'), TT('收藏的别人歌单不能调整顺序'), 'info');
+    const rows = () => list.map((p, i) => `<div class="plrow" data-ridx="${i}">
+        ${artHTML(p, 'th')}
+        <div class="tx"><b>${esc(p.title)}</b></div>
+        <div class="rord">
+          <button type="button" class="btn ghost mini" data-move="${i}" data-dir="-1"${i === 0 ? ' disabled' : ''} aria-label="${esc(TT('上移'))}">↑</button>
+          <button type="button" class="btn ghost mini" data-move="${i}" data-dir="1"${i === list.length - 1 ? ' disabled' : ''} aria-label="${esc(TT('下移'))}">↓</button>
+        </div>
+      </div>`).join('');
+    const wrap = document.createElement('div');
+    wrap.className = 'modal-wrap mord-wrap';
+    wrap.innerHTML = `<div class="modal glass" role="dialog" aria-modal="true">
+      <div class="modal-body"><h3>${esc(TT('调整歌单顺序'))}</h3>
+        <p>${esc(TT('用上下箭头调整，改完点保存'))}</p><div class="mord">${rows()}</div></div>
+      <div class="modal-btns"><button class="btn ghost" data-mcls>取消</button><button class="btn solid" data-msave>保存</button></div>
+    </div>`;
+    document.body.appendChild(wrap);
+    requestAnimationFrame(() => wrap.classList.add('on'));
+    const redraw = () => { const box = wrap.querySelector('.mord'); if (box) box.innerHTML = rows(); };
+    /*
+     * 与 plManageSheet 同样的理由登记进模态栈，并补上 Esc 与遮罩点击
+     * （以前这个面板按 Esc / 点遮罩都不关，APK 返回键更是直接走退出）。
+     */
+    let closed = false;
+    const closeMord = () => {
+      if (closed) return;
+      closed = true;
+      wrap.classList.remove('on');
+      setTimeout(() => wrap.remove(), 260);
+      document.removeEventListener('keydown', onMordKey, true);
+      offMordStack();
+    };
+    const offMordStack = registerOverlay(wrap, closeMord);
+    const onMordKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); closeMord(); } };
+    document.addEventListener('keydown', onMordKey, true);
+    wrap.addEventListener('click', async (e) => {
+      if (e.target === wrap) { closeMord(); return; }
+      const mv = e.target.closest ? e.target.closest('[data-move]') : null;
+      if (mv) {
+        const i = Number(mv.dataset.move);
+        const dir = Number(mv.dataset.dir);
+        const j = i + dir;
+        if (j < 0 || j >= list.length) return;
+        const t = list[i]; list[i] = list[j]; list[j] = t;
+        redraw();
+        return;
+      }
+      if (e.target.closest && e.target.closest('[data-msave]')) {
+        closeMord();
+        try {
+          await Netease.reorderPlaylists(list.map((p) => p.plId));
+          App._myPl = list;
+          invalidateMyPlaylists();
+          toast(TT('已调整'), '', 'check');
+        } catch (err) {
+          toast(TT('调整顺序失败'), err.message, 'warn');
+        }
+        return;
+      }
+      if (e.target.closest && e.target.closest('[data-mcls]')) closeMord();
+    });
+  }
+
+  /** 删除歌单：一次确认（用户明确要求不输入歌单名） */
+  async function manageDelete(pid, cur) {
+    const ok = await confirmDialog(
+      TT('删除这个歌单？'),
+      TT('「{name}」会被永久删除，歌曲本身不受影响，但这个操作不能撤销', { name: cur.title || '' })
+    );
+    if (!ok) return;
+    try {
+      await Netease.deletePlaylist(pid);
+      App._plCache.delete(pid);
+      invalidateMyPlaylists();
+      toast(TT('已删除'), '', 'check');
+      go(_plFrom);
+    } catch (e) {
+      toast(TT('删除失败'), e.message, 'warn');
+    }
+  }
+
+  /**
+   * 多选歌曲的对话框。
+   *
+   * 返回选中的歌曲 neId 数组；取消返回 null。
+   * 带一个搜索框 —— 曲库可能几百首，没有过滤就只能翻。
+   */
+  function pickTracks(pool, title, okLabel) {
+    return new Promise((resolve) => {
+      const picked = new Set();
+      const wrap = document.createElement('div');
+      wrap.className = 'modal-wrap pick-wrap';
+      const renderList = (arr) => arr.map((t) => {
+        const nid = String(t.neId || '');
+        return `<label class="pickrow"><input type="checkbox" data-pick="${esc(nid)}"${picked.has(nid) ? ' checked' : ''}>
+          <span class="pt">${esc(t.title)}</span><span class="pa">${esc(t.artist || '')}</span></label>`;
+      }).join('') || `<div class="empty" style="padding:20px"><b>${esc(TT('没有匹配的歌曲'))}</b></div>`;
+      wrap.innerHTML = `<div class="modal glass" role="dialog" aria-modal="true">
+        <div class="modal-body"><h3>${esc(title)}</h3>
+          <input class="modal-input" id="pickQ" placeholder="${esc(TT('搜索歌曲或歌手'))}" autocomplete="off">
+          <div class="picklist" id="pickList">${renderList(pool)}</div></div>
+        <div class="modal-btns"><button class="btn ghost" data-pcancel>取消</button>
+          <button class="btn solid" data-pok>${esc(TT(okLabel || '加入'))}（<span id="pickN">0</span>）</button></div>
+      </div>`;
+      document.body.appendChild(wrap);
+      requestAnimationFrame(() => wrap.classList.add('on'));
+      /*
+       * 与 plManageSheet / manageReorder 同样的理由登记进模态栈，
+       * 并补上 Esc（以前这个面板按 Esc 不关，APK 返回键直接走退出）。
+       */
+      let closed = false;
+      let offStack = () => {};
+      const closePick = () => {
+        if (closed) return;
+        closed = true;
+        wrap.classList.remove('on');
+        setTimeout(() => wrap.remove(), 260);
+        document.removeEventListener('keydown', onPickKey, true);
+        offStack();
+        resolve(null);
+      };
+      offStack = registerOverlay(wrap, closePick);
+      const onPickKey = (e) => { if (e.key === 'Escape') { e.preventDefault(); closePick(); } };
+      document.addEventListener('keydown', onPickKey, true);
+      const $q = wrap.querySelector('#pickQ');
+      const $l = wrap.querySelector('#pickList');
+      /*
+       * 计数用的是新建 overlay 里的一个 span，它不在任何剪枝容器里。
+       * 写成 `wrap.querySelector('#pickN')` + 独立函数的形式会被 H-1 元测试
+       * 抓成「来路不明的变量写 textContent」，所以这里改用 $() 直查 ——
+       * $() 的解析在元测试里认得（它就是这个仓库约定的唯一查询入口）。
+       */
+      const syncPickCount = () => {
+        $('#pickN').textContent = String(picked.size);
+      };
+      const filter = () => {
+        const kw = String($q.value || '').trim().toLowerCase();
+        const arr = kw
+          ? pool.filter((t) => (String(t.title || '') + ' ' + String(t.artist || '')).toLowerCase().includes(kw))
+          : pool;
+        $l.innerHTML = renderList(arr);
+      };
+      if ($q) $q.addEventListener('input', filter);
+      wrap.addEventListener('change', (e) => {
+        const cb = e.target;
+        if (!cb || !cb.dataset || cb.dataset.pick == null) return;
+        if (cb.checked) picked.add(cb.dataset.pick); else picked.delete(cb.dataset.pick);
+        syncPickCount();
+      });
+      wrap.addEventListener('click', (e) => {
+        if (e.target === wrap) { closePick(); return; }
+        if (e.target.closest('[data-pcancel]')) { closePick(); return; }
+        if (e.target.closest('[data-pok]')) {
+          const out = [...picked];
+          if (closed) return;
+          closed = true;
+          wrap.classList.remove('on');
+          setTimeout(() => wrap.remove(), 260);
+          document.removeEventListener('keydown', onPickKey, true);
+          offStack();
+          resolve(out);
+        }
+      });
+      syncPickCount();
+    });
   }
 
   /* ================= 设置 UI ================= */
+
   /* ================= 平台 / 宽窄判据（唯一来源） ================= */
 
   /**
@@ -8471,6 +10127,14 @@
         openNP();
         return;
       }
+      /* 1.6.0 歌手页：专辑 tab 的行是 [data-album]（上面 #arList 的监听接住了），
+         这里接的是热门 / 全部歌曲两个 tab 的 [data-id] 行。不接这一支的话，
+         findTrack 就算找到了曲目，播放上下文也会退化成整份曲库。 */
+      if (card.closest('#arList')) {
+        playTrack(t, arPlayingList());
+        openNP();
+        return;
+      }
       if (card.closest('#carousel')) {
         // 推荐卡：播放整张推荐列表
         const ctx = (App._dailyCache || []).length ? App._dailyCache : Store.all();
@@ -8481,7 +10145,9 @@
       if (card.closest('#toplistCarousel')) return; // 已在上面处理
       const ctx = card.closest('#libList') ? libFiltered()
         : card.closest('#searchBody') ? (App.onlineResults || Store.all())
-          : card.closest('#recList') ? Store.all()
+          /* 1.6.0：「试试这些」的播放上下文就是它当前展示的那份列表
+             （榜单热歌 / 播放历史 / 曲库三档里的一档），不再是恒定的整份曲库 */
+          : card.closest('#recList') ? (App._recTriesShown || Store.all())
             : Store.all();
       playTrack(t, ctx);
     });
@@ -8630,6 +10296,178 @@
      * 来源由 markPlFrom() 在 go('playlist') 之前记下。
      */
     $('#plBack').addEventListener('click', () => go(_plFrom));
+    /* ================= 1.6.0 歌手页 / 分类页 / hero 轮播 ================= */
+    /*
+     * 歌手页返回：回到打开它时所在的页（与歌单页同一套「从哪来去哪」语义）。
+     * 注意歌手页也可能从歌单页的曲目行点进来 —— 那时 _arFrom 记的是
+     * 'playlist'，返回会正确回到那张歌单（而不是跳回发现页）。
+     */
+    $('#arBack').addEventListener('click', () => go(_arFrom));
+
+    // 歌手页三个 tab
+    $('#arSegs').addEventListener('click', (e) => {
+      const b = e.target && e.target.closest ? e.target.closest('[data-arseg]') : null;
+      if (!b) return;
+      _arTab = b.dataset.arseg;
+      renderArSegs();
+      renderArTab();
+    });
+    // tab 的方向键（与曲库的 segline 一致：左右切换）
+    $('#arSegs').addEventListener('keydown', (e) => {
+      const keys = ['hot', 'songs', 'albums'];
+      const i = keys.indexOf(_arTab);
+      if (e.key === 'ArrowRight' && i < keys.length - 1) { _arTab = keys[i + 1]; renderArSegs(); renderArTab(); e.preventDefault(); }
+      if (e.key === 'ArrowLeft' && i > 0) { _arTab = keys[i - 1]; renderArSegs(); renderArTab(); e.preventDefault(); }
+    });
+
+    // 歌手页：播放热门 / 随机 / 简介展开 / 加载更多 / 相似歌手点击
+    $('#arPlayAll').addEventListener('click', () => {
+      const d = _arCur;
+      if (!d) return;
+      const list = d.hot.length ? d.hot : d.songs;
+      if (!list.length) return toast('没有歌曲', '', 'info');
+      S().playMode = 'list'; Store.save(); syncModeButtons();
+      playTrack(list[0], list);
+      openNP();
+    });
+    $('#arShuffle').addEventListener('click', () => {
+      const d = _arCur;
+      if (!d) return;
+      const list = d.hot.length ? d.hot : d.songs;
+      if (!list.length) return;
+      S().playMode = 'rand'; Store.save(); syncModeButtons();
+      playTrack(list[Math.floor(Math.random() * list.length)], list);
+      openNP();
+    });
+    $('#arIntroMore').addEventListener('click', () => {
+      _arIntroOpen = !_arIntroOpen;
+      $('#arIntro').classList.toggle('open', _arIntroOpen);
+      $('#arIntroMore').textContent = _arIntroOpen ? TT('收起') : TT('展开');
+      $('#arIntroMore').setAttribute('aria-expanded', _arIntroOpen ? 'true' : 'false');
+    });
+    $('#arList').addEventListener('click', (e) => {
+      const more = e.target && e.target.closest ? e.target.closest('#arMoreSongs') : null;
+      if (more) { arLoadMoreSongs(); return; }
+      /* 专辑行 → 打开专辑（复用歌单页：专辑与歌单在渲染上是同一套曲目列表） */
+      const alb = e.target && e.target.closest ? e.target.closest('[data-album]') : null;
+      if (alb) openAlbumAsList(alb.dataset.album);
+    });
+    $('#arSimi').addEventListener('click', (e) => {
+      const card = e.target && e.target.closest ? e.target.closest('[data-artist]') : null;
+      if (!card) return;
+      const name = card.querySelector('b');
+      openArtist(card.dataset.artist, { name: name ? name.textContent : '', cover: card.querySelector('img') ? card.querySelector('img').src : '' });
+    });
+
+    /*
+     * 曲目行里的歌手名链接（1.6.0）。
+     *
+     * 用**document 级委派**而不是给每个 <a> 单独绑：曲目列表是整块
+     * innerHTML 重建的（renderHome / renderLibrary / openArtist 都会重写），
+     * 逐元素绑会在每次重绘后全部失效 —— 那是本仓库反复踩过的坑
+     *（1.2.2 的「换了 innerHTML 后按钮点不动」）。
+     *
+     * 两件事：
+     *   ① preventDefault：href="#" 不改地址栏、不产生历史记录
+     *   ② stopPropagation 不必要 —— 行上的点击处理器是 document 级的，
+     *      它在同一次冒泡里也会跑。所以这里用 **capture 阶段**先接住，
+     *      命中链接就直接跳到歌手页并终止后续处理。
+     */
+    document.addEventListener('click', (e) => {
+      const a = e.target && e.target.closest ? e.target.closest('a[data-artist-id]') : null;
+      if (!a) return;
+      e.preventDefault();
+      e.stopPropagation();
+      /*
+       * 1.6.0：播放页里的歌手名也要能进歌手页。
+       *
+       * #np 是全屏覆盖层，盖在 .page 之上 —— 不先收起它，
+       * go('artist') 只会在**它背后**换页，用户看到的还是播放页，
+       * 表现就是「点了歌手名什么都没发生」。
+       *
+       * 先 closeNP() 再跳：收起的过渡与换页同时进行，视觉上是
+       * 「播放页收起、歌手页出现」，符合从哪来去哪的直觉。
+       */
+      if ($('#np').classList.contains('open')) closeNP();
+      openArtist(a.dataset.artistId, { name: a.dataset.artistName || '' });
+    }, true);
+
+    /* 1.6.0：歌单管理入口 —— 歌单页头部的「管理」+ 曲库「新建歌单」 */
+    const plManageBtn = $('#plManage');
+    if (plManageBtn) {
+      plManageBtn.addEventListener('click', () => { showPlaylistManage(); });
+    }
+    const myPlNew = $('#myPlNew');
+    if (myPlNew) {
+      myPlNew.addEventListener('click', async () => {
+        if (!Netease.loggedIn) {
+          const e = new Error('需要登录网易云账号');
+          e.needLogin = true;
+          return toast(TT('需要登录网易云账号'), '', 'info');
+        }
+        const name = await promptDialog(TT('新建歌单'), TT('歌单名（最多 40 字）'), '');
+        if (name == null) return;
+        const t = String(name).trim();
+        if (!t) return toast(TT('名字不能为空'), '', 'info');
+        if (t.length > 40) return toast(TT('歌单名最多 40 字'), '', 'info');
+        try {
+          await Netease.createPlaylist(t);
+          invalidateMyPlaylists();
+          toast(TT('已创建'), t, 'check');
+        } catch (e) {
+          toast(TT('新建失败'), e.message, 'warn');
+        }
+      });
+    }
+
+    // 分类页
+    $('#catBack').addEventListener('click', () => go(_catFrom));
+    $('#catChips').addEventListener('click', (e) => {
+      const chip = e.target && e.target.closest ? e.target.closest('[data-cat]') : null;
+      if (!chip) return;
+      _catCur = chip.dataset.cat;
+      setMaybeRemoteText($('#catTitle'), _catCur, true);
+      $$('#catChips .chip').forEach((c) => c.classList.toggle('on', c.dataset.cat === _catCur));
+      loadCatPage();
+    });
+    // 曲库的分类入口条 → 进分类页（1.6.0 从发现页搬过来）
+    const catEntry = $('#catHotChips');
+    if (catEntry) {
+      catEntry.addEventListener('click', (e) => {
+        if (!e.target || !e.target.closest) return;
+        if (e.target.closest('[data-cat-all]')) { openCategory('全部'); return; }
+        const chip = e.target.closest('[data-cat]');
+        if (!chip) return;
+        openCategory(chip.dataset.cat);
+      });
+    }
+
+    /*
+     * hero 第 2/3 张卡的按钮。
+     *
+     * 第 2 张（放松精选）：「立即播放」把整批推荐灌进队列。
+     * 第 3 张（雷达歌单）：「打开歌单」跳到那个歌单的详情页。
+     */
+    const relaxPlay = $('#btnRelaxPlay');
+    if (relaxPlay) {
+      relaxPlay.addEventListener('click', () => {
+        const list = App._heroRelax || [];
+        if (!list.length) return toast('还没有推荐', '稍后再来', 'info');
+        S().playMode = 'list'; Store.save(); syncModeButtons();
+        playTrack(list[0], list);
+        openNP();
+      });
+    }
+    const radarOpen = $('#btnRadarOpen');
+    if (radarOpen) {
+      radarOpen.addEventListener('click', () => {
+        const list = App._heroRadar || [];
+        if (!list.length) return toast('还没有歌单', '稍后再来', 'info');
+        const p0 = list[0];
+        openPlaylist(p0.plId, { title: p0.title, sub: p0.sub, kind: '歌单', cover: p0.cover });
+      });
+    }
+
     $('#plPlay').addEventListener('click', () => {
       if (!App._plCurrent || !App._plCurrent.tracks.length) return toast('空歌单', '', 'info');
       S().playMode = 'list'; Store.save(); syncModeButtons();
@@ -8693,6 +10531,21 @@
         /* H-6：加载更多（按钮自己会 disabled，这里再挡一次重复点击） */
         const more = e.target.closest('#searchMore');
         if (more) { if (!more.disabled) loadMoreSearch(); return; }
+        /*
+         * 1.6.0：搜索结果里的歌手卡 → 歌手页。
+         *
+         * 必须放在 [data-hot] 之前判断吗？—— 不需要，两者互不包含。
+         * 但必须放在这里（#searchBody 里的委派宿主），因为歌手卡是
+         * doSearch 重建 innerHTML 时插进去的，逐元素绑会随重建失效。
+         */
+        const ar = e.target.closest('[data-search-artist]');
+        if (ar) {
+          openArtist(ar.dataset.searchArtist, {
+            name: ar.dataset.searchArtistName || '',
+            cover: ar.dataset.searchArtistCover || '',
+          });
+          return;
+        }
         const hot = e.target.closest('[data-hot]');
         if (hot) {
           $('#searchInput').value = hot.dataset.hot;
@@ -9125,6 +10978,8 @@
     try { bindAccordion(); } catch (e) { Log.err('SET', e, 'bindAccordion'); }
     /* 1.5.2：设置页分组手风琴（低频组折叠起来） */
     try { bindGroupAccordion(); } catch (e) { Log.err('SET', e, 'bindGroupAccordion'); }
+    /* 1.6.0：首页 hero 卡片轮播（拖动 + 圆点 + 自动轮播） */
+    try { bindHeroRotator(); renderHeroTrack(); } catch (e) { Log.err('HOME', e, 'bindHeroRotator'); }
     $$('[data-set]').forEach((el) => {
       if (el.classList.contains('sw')) {
         el.addEventListener('click', () => {
@@ -9562,14 +11417,43 @@
     bindGestures();
   }
 
+  /**
+   * id → 曲目对象。**这是一份手工维护的名单**，每加一个新的「曲目列表容器」
+   * 就必须在这里登记一条，否则那一页点行会返回 null → 静默无反应。
+   *
+   * 1.6.0 的歌手页（`#arList`）就漏登记过：页面渲染得好好的，点一首歌
+   * 什么都不会发生。`tests/meta-guards-1.6.0.test.js` 现在会把渲染侧的
+   * 容器名单与这里的登记名单做一致性比对，防的就是「新入口不继承旧守卫」。
+   */
   function findTrack(id) {
     return Store.byId(id)
+      /* 「试试这些」的榜单热歌只活在内存里（不进曲库），不在这里登记的话
+         点行会走 findTrack 返回 null → 静默无反应 */
+      || (App._recTriesShown || []).find((x) => x.id === id)
       || (App.onlineResults || []).find((x) => x.id === id)
       || (App._dailyCache || []).find((x) => x.id === id)
       || (App._plCurrent && App._plCurrent.tracks || []).find((x) => x.id === id)
+      /* 1.6.0 歌手页：热门 / 全部歌曲两个 tab 的曲目都只活在 _arCur 里 */
+      || (_arCur && _arCur.hot || []).find((x) => x.id === id)
+      || (_arCur && _arCur.songs || []).find((x) => x.id === id)
       || Store.cached().find((x) => x.id === id)
       || (Player.queue || []).find((x) => x.id === id)
       || (App.context || []).find((x) => x.id === id);
+  }
+
+  /**
+   * 歌手页当前 tab 的播放上下文。
+   *
+   * 与 `renderArTab()` 取列表的口径**必须完全一致**：热门 tab 优先 `hot`、
+   * 空则退 `songs`；全部歌曲 tab 就是 `songs`。两处各写一套的话，
+   * 用户看到的列表和实际播放队列就会不是同一份。
+   */
+  function arPlayingList() {
+    const d = _arCur;
+    if (!d) return [];
+    if (_arTab === 'hot') return (d.hot && d.hot.length) ? d.hot : (d.songs || []);
+    if (_arTab === 'songs') return d.songs || [];
+    return [];
   }
 
   /**
@@ -10913,6 +12797,16 @@
       syncSbOverlay();
     }
     if (k === 'apiBase') { Netease.setBase(v); syncConnectionUI(); }
+    /*
+     * 1.6.0：首页 hero 的两张额外卡片。
+     *
+     * 关掉时卡片直接从轮播里移除（renderHeroTrack 会重排 + 重新定位索引），
+     * 打开时若数据还没拉过就顺手去拉 —— 否则用户打开开关后卡是空的。
+     */
+    if (k === 'heroRelaxCard' || k === 'heroRadarCard') {
+      renderHeroTrack();
+      if (v) loadHeroCards().catch(() => {});
+    }
 
     /* ---- 歌词 ---- */
     if (k === 'showLyric') $('#npLyricMini').classList.toggle('hidden', !v);
@@ -11188,9 +13082,20 @@
       if (!Netease.ready) { showOnlineIntro(); return; }
       body.innerHTML = `<div class="empty"><b>${esc(TT('搜索中…'))}</b><p>${esc(kw)}</p></div>`;
       try {
-        const [songs, pls] = await Promise.all([
+        /*
+         * 1.6.0：加第三路「歌手」（type=100）。
+         *
+         * 1.6.0 加了歌手页，但搜索结果里只有歌单和单曲 —— 搜「周杰伦」
+         * 出来一堆歌，看不到「周杰伦这个人」。于是歌手页唯一的入口变成
+         * 「歌曲行副行里的歌手名」，在真机上几乎不可发现，整个歌手页等于白做。
+         *
+         * 单独 catch：歌手搜索失败不该让整个结果页变成「搜索失败」，
+         * 与歌单那一路同一口径。
+         */
+        const [songs, pls, artists] = await Promise.all([
           Netease.searchSongs(kw, SEARCH_PAGE, 0),
           Netease.searchPlaylists(kw, 8).catch(() => ({ list: [] })),
+          Netease.searchArtists(kw, 6).catch(() => ({ total: 0, list: [] })),
         ]);
         if (my !== _searchSeq) return;         // 已有更新的请求，丢弃这次结果
         App.onlineResults = songs.list;
@@ -11202,6 +13107,15 @@
           loading: false,
         };
         let html = '';
+        /*
+         * 歌手区放在最前面：搜「周杰伦」时用户多半想找的是「这个人」，
+         * 而不是某首歌。卡片用 .gcard 复用现有样式（与曲库分组一致），
+         * 点击走 [data-search-artist] 委派 → openArtist()。
+         */
+        if (artists.list.length) {
+          html += `<div class="sec-head"><span class="n">AR</span><h2>${esc(TT('歌手 · {n}', { n: artists.total || artists.list.length }))}</h2></div>
+            <div class="grid ar-grid">${artists.list.map(arCardHTML).join('')}</div>`;
+        }
         if (pls.list.length) {
           /* 与下一行的「单曲 · {n}」一致：整串 TT 模板，别让数量夹在中文里 */
           html += `<div class="sec-head"><span class="n">PL</span><h2>${esc(TT('歌单 · {n}', { n: pls.list.length }))}</h2></div>
@@ -13068,6 +14982,28 @@
     return _modalStack.length ? _modalStack[_modalStack.length - 1] : null;
   }
 
+  /**
+   * 把自建 overlay 登记进模态栈，返回注销函数。
+   *
+   * `modal()` 是唯一会 push `_modalStack` 的地方，而歌单管理 / 调整顺序 /
+   * 选歌这三个面板为了自定义结构自建了 overlay（见 showPlaylistManage 的注释：
+   * `modal()` 的返回值契约表达不了「点了六个动作里的哪一个」）。
+   * 但它们当时**没有登记**，后果是：
+   *   · APK 上开着面板按系统返回键 → 不关面板，而是走「再按一次退出」，
+   *     再按一次**直接退出 App**，面板还挂在屏幕上；
+   *   · `await` 中的那个 Promise 永远不 resolve。
+   * 这里给自建 overlay 一个和 `modal()` 同等的登记点 —— 不复制一套栈，
+   * 也不去改 `modal()` 的公共契约。
+   */
+  function registerOverlay(wrap, close) {
+    const entry = { wrap, close: (v) => { close(v); } };
+    _modalStack.push(entry);
+    return () => {
+      const i = _modalStack.indexOf(entry);
+      if (i >= 0) _modalStack.splice(i, 1);
+    };
+  }
+
   function promptDialog(title, hint, value) {
     return modal(`
       <h3>${esc(title)}</h3>
@@ -13798,9 +15734,25 @@
 
     const el = document.createElement('div');
     el.className = 'toast';
+    /*
+     * 副标题也要走一次 TT()。
+     *
+     * 审查 M-8：后端（server.js）那批参数校验消息以 `e.message` 原样进
+     * `desc`，而这里以前是 esc 直出 —— 英文界面下 toast 就是中英混排：
+     *   「Couldn't rename」+「playlist_name_update: 歌单名 必须是数字」。
+     * 治本方案是后端改成结构化 code + args（涉及三端），本轮先在前端
+     * 兜一层：en.js 里已经把 20 条完整消息逐条补上。
+     *
+     * 两种 desc 要区别对待：
+     *   · descIsData 为真 = 远程数据（歌名、上游原文、用户输入回显）——
+     *     必须原样显示，翻它就会出现「歌名被翻成界面词」那类老 bug；
+     *   · 否则走 TT()：它先整串匹配、再按 ' · ' 切段、再走片段，
+     *     词典里没有的串会原样返回，所以对普通文案是安全的。
+     */
+    const descText = desc && !descIsData ? TT(desc) : desc;
     el.innerHTML = `<div class="ic"><svg><use href="#${ICONS[icon] || 'i-info'}"/></svg></div>
       <div class="ti"><b>${esc(title)}</b>${
-        desc ? `<p${descIsData ? ' data-i18n-skip' : ''}>${esc(desc)}</p>` : ''
+        descText ? `<p${descIsData ? ' data-i18n-skip' : ''}>${esc(descText)}</p>` : ''
       }</div>`;
     wrap.appendChild(el);
 

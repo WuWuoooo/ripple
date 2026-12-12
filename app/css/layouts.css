@@ -83,11 +83,74 @@
   background:radial-gradient(circle,var(--accent),transparent 65%);filter:blur(20px);opacity:.55;
   pointer-events:none;transition:background .8s var(--ease-soft);
 }
+/*
+ * kicker：**固定行高**（1.6.0 修「首屏 hero 高度会变」的第三处）。
+ *
+ * 这一处的成因最隐蔽，而且和字体有关：
+ *   初始 HTML 写的是 `Daily Mix`（拉丁字母），运行时被换成
+ *   「无限漫游」/「还没有可漫游的歌」（中文）。`line-height:normal` 时，
+ *   行盒高度由**当前字体的度量**决定 —— 中文回退字体的 ascent/descent
+ *   比拉丁字体大，实测 9px 字号下拉丁 11px、中文 13px。
+ *   于是「换成中文」的那一刻 hero 长高 2px。
+ *
+ * 实测（真浏览器，逐帧采样）：
+ *   t=333ms  roamH=225.03  kicker="Daily Mix"
+ *   t=1217ms roamH=227.03  kicker="无限漫游"   ← 差 2px
+ *
+ * 修法：把 line-height 写死成 13px（中文那一档），两种内容都是 13px。
+ * 写死而不是用 normal，是因为「谁高」取决于用户装了哪些字体 ——
+ * 在没装中文字体的设备上，中文可能走另一套回退、又是另一个高度。
+ * 这里只关心「同一个位置在加载过程中高度不变」，所以取两者较大的那个。
+ */
 .hero .kicker{
-  font-size:9px;letter-spacing:.24em;color:var(--accent);text-transform:uppercase;font-weight:600;
+  font-size:9px;line-height:13px;letter-spacing:.24em;color:var(--accent);
+  text-transform:uppercase;font-weight:600;
 }
-.hero h2{font-size:23px;line-height:1.26;letter-spacing:-.02em;font-weight:640;margin:9px 0 8px;max-width:15ch}
-.hero p{font-size:11.5px;line-height:1.7;color:var(--text2);margin:0;max-width:22ch}
+/*
+ * hero 主标题：**固定两行高**（1.6.0 修「三张卡的按钮不在同一位置」）。
+ *
+ * 症状：左右滑到第 2 张时，「立即播放」按钮突然上跳约 29px，
+ * 第 3 张「打开歌单」又跳回去 —— 一条横滑的轮播，按钮却在纵向上下窜。
+ *
+ * 根因和副标题那处是同一类：三张卡的主标题**行数不一样**。
+ *   · 第 1 张是时段文案，模板里写了 `<br>`，恒为两行 → 57.9px
+ *   · 第 3 张是「雷达」（歌单名，通常很短）→ 一行 29.0px
+ *   · 第 2 张是「为你精选」的第一首歌名，可长可短 → 一行或两行
+ * 而 hero 的高度由内容撑开（fixed 高度会切掉长标题），于是标题每少一行，
+ * 下面整串元素（副标题、按钮）就上移一行 —— 实测按钮 y 值：
+ *   roam 219.3 / relax 190.3 / radar 219.3，相差 29.0px = 一行行高。
+ *
+ * 修法：给 h2 钉一个**两行**的高度（23 × 1.26 × 2 = 57.96px）。
+ * 一行标题在框内顶部对齐、下方留白；两行正好填满。这样三张卡的
+ * 副标题与按钮起点完全一致，滑动时不会有任何纵向位移。
+ *
+ * 为什么不改成 flex 把按钮压到底部：hero 是绝对定位卡片，高度按内容撑开；
+ * 真把按钮贴底，短标题的卡片会在标题和按钮之间空出一大块，
+ * 视觉上像「内容没加载完」。留白应该集中在一处（标题下方），不是分散。
+ */
+.hero h2{font-size:23px;line-height:1.26;letter-spacing:-.02em;font-weight:640;margin:9px 0 8px;max-width:15ch;
+  min-height:calc(1.26em * 2)}
+/*
+ * hero 副标题：**固定两行高**（1.6.0 修「首屏 hero 高度会变」）。
+ *
+ * 症状：加载时 hero 高度跳 205.5 → 227 → 207.5 → 223.5，下面的内容跟着上下弹。
+ *
+ * 根因有两处，这是第一处：副标题的内容是异步换的 ——
+ *   ① 初始占位「正在读取你的口味…」（9 个字，一行，19.5px）
+ *   ② 拿不到种子时换成「先播一首在线歌曲，或收藏几首，这里会从它们出发」
+ *      （24 个字，在 22ch 上限下**折成两行**，39.1px）
+ *   ③ 拿到种子后换成「歌名 · 艺人」（通常一行，19.5px）
+ * 于是 hero 高度跟着 19.5 ↔ 39.1 来回跳。
+ *
+ * 修法不是缩短文案（那只是把跳变概率降低），而是**给这块留出固定空间**：
+ * min-height 按两行算（11.5 × 1.7 × 2 = 39.1px），一行时下面留白、
+ * 两行时正好填满。用户看不到任何位移。
+ *
+ * 为什么不做 ellipsis 单行截断：漫游副标题是「歌名 · 艺人」，
+ * 截断会切掉艺人名，而艺人名正是用户判断「要不要听」的关键信息。
+ */
+.hero p{font-size:11.5px;line-height:1.7;color:var(--text2);margin:0;max-width:22ch;
+  min-height:39.1px}
 .hero-btns{display:flex;gap:8px;margin-top:16px}
 .hero-btns .btn{height:38px;padding:0 16px;font-size:12px}
 .hero-cap{display:none}
@@ -132,8 +195,13 @@
 .c-card.ghost{display:grid;place-items:center;background:var(--panel);border:1px dashed var(--line2);
   box-shadow:none;color:var(--text3);font-size:11.5px;text-align:center;padding:16px}
 
-/* ---------- 封面网格 ---------- */
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:13px}
+/* ---------- 封面网格 ----------
+ *
+ * minmax(0,1fr) 而不是 1fr：`1fr` 的隐含下限是 min-content，列内一旦有
+ * 不可断行的内容（歌手卡的 56px 圆头像、单行省略号副行），列宽就会被
+ * 撑到超过容器，整个网格溢出到屏幕右侧。详见 responsive.css 同名规则下的
+ * 实测记录（第二列右边缘 499 vs 容器 481）。 */
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:13px}
 .gcard{min-width:0}
 .gcard .th{
   width:100%;aspect-ratio:1;border-radius:18px;overflow:hidden;position:relative;
@@ -180,7 +248,21 @@
 .acct .ava img{width:100%;height:100%;object-fit:cover;display:block}
 .acct .who{flex:1;min-width:0}
 .acct .who b{display:block;font-size:15px;font-weight:640;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.acct .who span{display:block;font-size:10.5px;color:var(--text3);margin-top:5px;
+/*
+ * 副行（Lv.3 · 已连接…）—— 选择器必须锚成**直接子元素**。
+ *
+ * 以前是 `.acct .who span`，它会命中 .who 里**所有**后代 span，包括
+ * 昵称后面那枚 `<span class="badge">黑胶 VIP V3</span>`。而这条规则里有
+ * `display:block`，它压过 `.acct .badge` 的 `display:inline-flex`
+ * （前者 0-2-1、后者 0-2-0），于是角标被撑成一个**占满整行的块**：
+ * 真浏览器实测角标盒子宽 326px，而里面「黑胶 VIP V3」只有 56px ——
+ * 多出来的 270px 全是那条金色底色，看起来就是「黄色底过长」。
+ *
+ * 改成 `>` 之后，badge（在 <b> 里，不是 .who 的直接子元素）不再被命中，
+ * 它自己的 inline-flex 才能生效。这条与 1.6.0 里 `.r-tx span` 命中分隔符
+ * 是同一类错误：**后代选择器写得太宽，把结构里的另一层元素一起吃了**。
+ */
+.acct .who > span{display:block;font-size:10.5px;color:var(--text3);margin-top:5px;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 /* VIP 金走主题令牌：硬编码的 #F0C86A 在浅色主题上与底色只有约 1.4:1，
    9px 小字近乎隐形；令牌在浅色主题下换成加深版（约 5:1），深色主题保持不变 */
@@ -359,3 +441,357 @@ html[data-rail="mini"] .rail-acct{justify-content:center;padding:8px 0}
  * 直接用它最省事、也不会被未来的类名复用带偏。
  */
 html[data-rail="mini"] #railFold svg{transform:rotate(180deg)}
+
+/* ============================================================
+   Hero 卡片轮播（1.6.0）
+   ============================================================
+   结构：
+     .hero-stage   视口，overflow:hidden + 横向裁剪
+     .hero-track   横向轨道，flex，宽度 = 卡片数 × 100%
+     .hero         每张卡片（沿用原有样式，宽度改成 100% 的 1/N）
+     .hero-dots    圆点，卡片数 > 1 时才显示
+
+   为什么用 transform 而不是 scroll-snap：
+     ① 拖动过程要跟手（手指往左、卡片跟着左移），transform 天然可插值
+     ② 切歌 / 切页时要能**程序化**跳到指定卡片，且要和拖动用同一套状态
+     ③ scroll-snap 在窄屏上对「一次只停一张」的约束靠 CSS，
+        但 Ripple 的卡片高度是按内容撑开的，snap 点会随内容变化而漂
+
+   transform 的位移量由 JS 算（px），这里只保证轨道布局正确 ——
+   把 px 写死在 CSS 里，一旦卡片宽度随视口变化就会错位。
+   ============================================================ */
+.hero-stage{
+  position:relative;
+  /* 负外边距让卡片贴到页面边界，视觉上与原来的 .hero 外框一致 */
+  margin:6px -18px 0;
+  padding:0 18px;
+  /*
+   * 横向裁剪、纵向不裁 —— 这是「卡片下方多出一条阴影带」的根因。
+   *
+   * 以前这里是 overflow:hidden。它把下一张卡挡在视口外（横向需要），
+   * 但**纵向也一起裁**：卡片投影是 `0 20px 40px -26px`，实际下沿伸出
+   * 约 34px（offsetY 20 + blur 40 − spread 26），而 stage 的下边界只比
+   * 卡片低 16px（卡片 217.6、stage 233.6）—— 于是投影在 stage 下沿
+   * 被**一刀切成直角**。真浏览器逐像素实测：overflow:visible 时
+   * y271→y305 由 209 平滑淡到 241（背景色）；overflow:hidden 时
+   * y287 处从 226 直接跳到 241，屏幕上就是卡片下面横着一条灰带。
+   *
+   * 修法不是删投影（那是卡片该有的层次），而是把裁剪拆成两个方向：
+   * clip-path 的 inset() 允许负值，负的上下偏移把裁剪区**向下扩**
+   * 到投影能自然淡完，左右保持 0 —— 下一张卡仍被挡在视口外。
+   */
+  overflow:visible;
+  clip-path:inset(-8px 0 -48px 0);
+  /* 拖动时不要触发浏览器的手势返回，也不要选中文字 */
+  touch-action:pan-y;
+}
+.hero-track{
+  display:flex;
+  /*
+   * 卡片之间留一条缝（1.6.0 修「三张卡贴太紧」）。
+   *
+   * 以前 gap:0 + 卡片占满 100% 宽度，结果是：当前卡的右边紧贴着下一张卡的
+   * 左边（下一张在 stage 右内边距那 18px 里露出来），两张卡的圆角几乎
+   * 咬在一起，看起来像一张卡被切开，而不是「后面还有一张」。
+   * 12px 的缝 + 下一张露出 6px，既能看出是两张卡，又不会喧宾夺主。
+   *
+   * ⚠️ 加了 gap 之后 heroStep() 必须把 gap 一起算进位移量，
+   * 否则每翻一页会累积 12px 的错位（见 app.js 的 heroStep）。
+   */
+  gap:12px;
+  /* 平移由 JS 写 transform；这里给个硬件加速提示，避免拖动时掉帧 */
+  will-change:transform;
+  transition:transform calc(var(--dur) * 1.4) var(--ease-soft);
+}
+/* 拖动过程中关闭 transition —— 否则每帧都会和过渡动画抢控制权，手感发飘 */
+.hero-track.dragging{transition:none}
+.hero-track .hero{
+  /* 每张卡片占满视口宽度：flex 不伸缩，宽度由 JS 按 stage 宽度设置 */
+  flex:0 0 100%;
+  margin-top:0;
+}
+
+/*
+ * 圆点条：**始终占位**，只是没有圆点时不画（1.6.0 修「首屏 hero 高度会变」）。
+ *
+ * 症状来源（第二处）：圆点容器在 1.6.0 里是 `hidden` 控制的 ——
+ * 卡片数 ≤ 1 时整个 `display:none`，卡片数变 2 或 3 时又显示出来。
+ * 它的高度是 6px 圆点 + 10px 上边距 = 16px，于是「第二、三张卡的数据
+ * 回来」的那一刻，hero 整体长高 16px，下面所有内容往下跳。
+ * 实测：t=2288ms stageH=207.5 → t=2405ms stageH=223.5，正好 16px。
+ *
+ * 修法：容器本身永远在流里（height 固定 6px + margin-top 10px），
+ * 由 JS 只增删里面的 <i>，不碰容器的 display。
+ * 这样「有没有圆点」不再影响布局。
+ *
+ * 注意：不能用 `visibility:hidden` 或 `opacity:0` 代替 ——
+ * 那两个仍然占位，但会保留 6px 高度的同时**留着 DOM 里的 <i>**，
+ * 空容器和满容器的可见高度虽然一样，可读屏仍会念到那些圆点。
+ * 这里改成「容器常驻、子节点增删」，语义上更干净。
+ */
+.hero-dots{
+  display:flex;
+  justify-content:center;
+  align-items:center;
+  gap:6px;
+  margin-top:10px;
+  /* 固定占位：圆点直径 6px。没有圆点时这一格仍然在流里 */
+  height:6px;
+}
+.hero-dots i{
+  width:6px;height:6px;border-radius:50%;
+  background:var(--text3);
+  opacity:.45;
+  transition:opacity var(--dur) var(--ease),width var(--dur) var(--ease),background var(--dur) var(--ease);
+}
+.hero-dots i.on{
+  width:16px;border-radius:3px;
+  background:var(--accent);
+  opacity:1;
+}
+
+/* ============================================================
+   歌手页（1.6.0）
+   ============================================================ */
+.ar-head{position:relative;padding:0 18px 18px;display:flex;gap:14px;align-items:flex-end}
+.ar-head .back{
+  position:absolute;top:0;left:18px;
+  width:34px;height:34px;border-radius:50%;
+  display:grid;place-items:center;
+  background:var(--glass);border:1px solid var(--glass-border);
+  color:var(--text);cursor:pointer;
+}
+.ar-head .back svg{transform:rotate(90deg)}   /* 下箭头转成「返回」的向左箭头 */
+.ar-art{
+  width:96px;height:96px;border-radius:50%;overflow:hidden;flex:0 0 96px;
+  position:relative;
+  box-shadow:0 18px 34px -16px rgba(0,0,0,.8),0 0 0 1px var(--line);
+}
+.ar-art img{width:100%;height:100%;object-fit:cover}
+.ar-tx{min-width:0;padding-top:34px}
+.ar-tx .k{font-size:9px;letter-spacing:.22em;color:var(--accent);text-transform:uppercase;font-weight:600}
+.ar-tx h2{font-size:22px;line-height:1.25;letter-spacing:-.02em;font-weight:640;margin:6px 0 4px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ar-tx p{font-size:11.5px;line-height:1.6;color:var(--text2);margin:0}
+.ar-btns{display:flex;gap:8px;margin-top:12px}
+.ar-btns .btn{height:36px;padding:0 14px;font-size:12px}
+
+/* 歌手简介：默认折叠到 4 行，点「展开」看全部 */
+.ar-bio{
+  margin:0 18px;
+  font-size:12.5px;line-height:1.85;color:var(--text2);
+  white-space:pre-wrap;
+  overflow:hidden;
+  max-height:calc(4 * 1.85em);
+  transition:max-height var(--dur-l) var(--ease-soft);
+}
+.ar-bio.open{max-height:none}
+.ar-bio b{display:block;color:var(--text);font-weight:640;margin-top:10px}
+.ar-bio b:first-child{margin-top:0}
+
+/* ============================================================
+   分类页（1.6.0）
+   ============================================================ */
+.cat-head{padding-bottom:14px}
+.cat-head .pl-tx{padding-top:34px}
+/*
+ * 分类 chip 条：横向可滚，与首页的 .chiprow 共用按钮样式。
+ *
+ * ⚠️ 纵向 padding 一像素都不能省（1.6.0 修「分类那行能被上下拖动」）。
+ *
+ * 症状：手指按住「华语 / 流行 / 电子」那一行往上下一滑，整条会跟着上下
+ * 晃 5px 左右，像一张能拖动的纸。这不是手势处理的问题 —— 是**滚动容器
+ * 允许纵向滚动**。
+ *
+ * 根因在 .chiprow 的 44px 热区约定（见 base.css「触摸目标热区」）：
+ * `.chip::after` 是 44px 高的透明伪元素，而 chip 本身只有 26px，
+ * 于是伪元素上下各溢出 9px。base.css 的 .chiprow 用 `padding:11px 0` +
+ * `margin:-9px 0 -7px` 把这份溢出**收进容器内部**，纵向因此没有可滚内容。
+ *
+ * 而这两条分类条最初为了「满宽出血」把 padding 改成了 `0 18px 4px` ——
+ * 纵向补偿被一起抹掉了，伪元素露出容器边界，`overflow-x:auto` 又会把
+ * overflow-y 隐式变成 auto（CSS 规范：一个轴不是 visible 时，另一个轴
+ * 不能保持 visible），于是容器多出 9px 可滚内容。
+ * 真浏览器实测：clientHeight 30 / scrollHeight 35，差 5px，正好能拖。
+ *
+ * 修法：把纵向 padding 补回来（11px 上下）、再用等量负 margin 把占位
+ * 还回去 —— 与 base.css 的 .chiprow 同一套数值，视觉位置一个像素不变，
+ * 横向出血仍然靠 18px 的左右 padding + 负 margin 实现。
+ */
+#catChips{
+  overflow-x:auto;
+  scrollbar-width:none;
+  flex-wrap:nowrap;
+  margin:-9px -18px -7px;
+  padding:11px 18px;
+}
+#catChips::-webkit-scrollbar{display:none}
+#catChips .chip{flex:0 0 auto}
+
+/* 首页的分类入口条同样横向滚动（复用上面的规则，但只作用于首页那个 id） */
+#catHotChips{
+  overflow-x:auto;
+  scrollbar-width:none;
+  flex-wrap:nowrap;
+  margin:-9px -18px -7px;
+  padding:11px 18px;
+}
+#catHotChips::-webkit-scrollbar{display:none}
+#catHotChips .chip{flex:0 0 auto}
+
+/* 曲目行里的歌手名链接（1.6.0）：点了进歌手页 */
+/*
+ * 关键：整条副行要**保持单行省略**。
+ *
+ * 真浏览器实测（周杰伦《布拉格广场》，两位歌手）：加了链接之后，
+ * 副行在窄屏上折成三行竖排、行高被撑到 80px，整条列表参差不齐。
+ * 曲目行的副行本来就该是一行省略号，所以显式钉住 ——
+ * 而且 `display:block` 是必须的：span 默认是 inline，
+ * text-overflow 对 inline 盒子不生效（这是 text-overflow 的已知限制）。
+ *
+ * 分隔符用的是 `<i class="r-ar-sep">`，不是 span ——
+ * base.css 的 `.row .r-tx span{display:block}` 会命中副行里**所有** span，
+ * 包括分隔符，从而把「A / B」折成竖排（实测行高 121px）。
+ */
+/* 只有一个直接 span 就是副行本身；分隔符用 <i>，不会撞上这条 */
+.r-tx > span{
+  white-space:nowrap;
+  overflow:hidden;
+  text-overflow:ellipsis;
+  display:block;
+}
+.r-ar{
+  color:inherit;text-decoration:none;
+  /* 链接是行内元素：不设 display:inline-block，否则它自己会被当成一个折行单元 */
+  white-space:nowrap;
+  /* 下划线只在按住时出现 —— 平时保持列表的干净观感，但明确告诉用户这里能点 */
+  border-bottom:1px solid transparent;
+  transition:border-color var(--dur) var(--ease),color var(--dur) var(--ease);
+}
+@media (hover:hover){
+  .r-ar:hover{color:var(--accent);border-bottom-color:color-mix(in srgb,var(--accent) 55%,transparent)}
+}
+.r-ar:active{color:var(--accent);border-bottom-color:var(--accent)}
+.r-ar-sep{opacity:.6;font-style:normal}
+
+/* ============================================================
+   歌单管理面板（1.6.0）
+   ============================================================ */
+/* 动作列表：两列网格，删除那一颗用 danger 色 */
+.mrow{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:14px 0 4px}
+.mrow .mbtn{height:42px;justify-content:center;font-size:12.5px}
+.mrow .mbtn.danger{color:#ff7b7b;border-color:color-mix(in srgb,#ff7b7b 45%,transparent)}
+
+/* 调整顺序：每行右侧一对上下箭头 */
+.mord{max-height:52vh;overflow-y:auto;margin:8px -4px 0;padding:0 4px}
+.mord .plrow{cursor:default}
+.rord{display:flex;gap:4px;margin-left:auto;flex:0 0 auto}
+.btn.mini{height:30px;min-width:30px;padding:0 8px;font-size:13px;line-height:1}
+
+/* 选歌对话框：搜索框 + 可滚列表 + 每行一个复选框 */
+.picklist{max-height:48vh;overflow-y:auto;margin:10px -4px 0;padding:0 4px}
+.pickrow{display:flex;align-items:center;gap:9px;padding:9px 6px;border-radius:10px;cursor:pointer}
+.pickrow:active{background:var(--panel2)}
+.pickrow input[type="checkbox"]{
+  width:17px;height:17px;flex:0 0 17px;accent-color:var(--accent);cursor:pointer;
+}
+.pickrow .pt{
+  font-size:13px;font-weight:560;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.pickrow .pa{
+  font-size:11px;color:var(--text2);margin-left:auto;flex:0 0 auto;max-width:40%;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+/* 覆盖层比普通 modal 略高，因为这些面板内容更多 */
+.pick-wrap .modal,.mord-wrap .modal{max-height:78vh}
+
+/* ============================================================
+   「新建」按钮与右侧计数的对齐（1.6.0）
+   ============================================================
+   症状：曲库「我的歌单」标题行里，「＋ 新建」比右边的「登录后可见」高出一截。
+
+   实测（390 宽视口，真浏览器）：
+     #myPlNew  盒子 y=442.9 h=17，文字盒 y=445.4 h=13.5
+     #myPlHint 盒子 y=444.4 h=17，文字盒 y=449.4 h=11
+
+   根因不是 margin，而是 `.sec-head{align-items:baseline}` + 两者**基线来源不同**：
+     · 「＋ 新建」是 <button>，内含 svg(12×12) + 文本。button 是
+       inline-block 语义，它的基线取**最后一行行盒**的基线，而 svg 是
+       replaced 元素、按 bottom 对齐 —— 于是这个行盒被 svg 撑高，
+       文本基线下移，整颗按钮跟着往下。
+     · 「登录后可见」是纯文字 <span>，基线就是文字基线。
+
+   两种正确修法：
+     ① 把 svg 改成 vertical-align:middle，让行盒不被它撑高；
+     ② 干脆让两者都 align-self:center，不参与基线对齐。
+   这里同时做 ②（外层对齐方式）与 ①（svg 自身对齐），
+   因为只做 ② 的话，标题行里那颗 9.5px 的 "PL" 标签仍按基线走，
+   会和居中的两颗按钮错开半行 —— 视觉上更乱。
+   所以最终是：整行改成 align-items:center，让三种元素以盒子中线对齐。
+   ============================================================ */
+#myPlaylists { margin-top: 0 }
+/*
+ * 只有这一行改成居中：其它 sec-head 里没有「按钮 + 纯文字」混排的组合。
+ *
+ * ⚠️ 不能用 `.sec-head:has(.pl-new)` —— :has() 要 Chrome 105+，
+ * 而 Ripple 的 minSdk 是 24，老机型上的 WebView 可能远低于这个版本，
+ * 选择器整条失效后症状会**原样回来**，且没有任何报错。用显式类名最稳。
+ */
+.sec-head-ctr{ align-items:center }
+.sec-head .pl-new,
+.sec-head .pl-hint{
+  /* 两者用同一套行盒高度，避免字体回退差异带来的半像素错位 */
+  line-height:18px;
+  align-self:center;
+}
+.sec-head .pl-new svg{
+  /* svg 是 replaced 元素，默认按 bottom 对齐会把行盒撑高、基线跟着下移 */
+  display:block;
+  flex:none;
+}
+/* 计数与按钮之间留固定间距：以前用内联 style 的 margin-left:8px，
+   内联样式没法跟 .pl-new 的 margin 一起调，且和 .more 的 margin-left:auto 打架 */
+.sec-head .pl-hint{ margin-left:10px }
+
+/* ============================================================
+   搜索结果里的歌手卡（1.6.0）
+   ============================================================
+   复用 .gcard 的视觉，但封面必须是**圆形**、而且比歌曲卡矮得多。
+
+   为什么不直接用 .gcard：
+     歌曲卡是 1:1 方形封面 + 歌名 + 艺人三行，一张 225×273 —— 那是合理的，
+     因为「封面」本身就是歌单/歌曲的主要信息。
+     但歌手卡一张 225×273 会把整个搜索结果页的第一屏吃掉：
+     真浏览器实测（390 宽）两张歌手卡就占满 273px 高，
+     歌名以下的「歌单」「单曲」两个分区要滚一整屏才看得到。
+     而歌手卡的信息量只有「头像 + 名字 + 两个数字」，
+     用方形的信息密度换高度是划不来的。
+
+   做法：
+     · 头像改圆形（音乐 App 里歌手头像的通行形状，也一眼区别于歌单）；
+     · 尺寸固定 96px（不是 1:1 撑满列宽），文字左对齐排在右边；
+     · 整张卡变成横向 flex，一行能放两个歌手。
+
+   为什么用固定 96px 而不是百分比：
+     96px 在 320~430 宽的手机上都成立（两列时每列约 140~190 宽），
+     而百分比会在窄屏上把头像压得比文字还小。
+   ============================================================ */
+.ar-card{
+  display:flex;align-items:center;gap:11px;
+  padding:10px;border-radius:16px;
+  background:var(--panel);
+  border:1px solid var(--line);
+}
+.ar-card .th{
+  width:56px;height:56px;flex:none;
+  aspect-ratio:auto;border-radius:50%;
+  box-shadow:none;
+}
+.ar-card .th img{border-radius:50%}
+.ar-card .ar-tx{min-width:0;flex:1}
+.ar-card b{display:block;font-size:13px;font-weight:600;margin:0 0 3px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ar-card span{display:block;font-size:10px;color:var(--text3);margin:0;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* 两列时每列只有约 170px 宽，56 头像 + 11 gap 之后还剩 ~90px 给文字 —— 够放名字 */

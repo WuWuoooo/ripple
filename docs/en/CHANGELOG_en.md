@@ -8,6 +8,476 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.6.0 — Thirtieth Version
+
+- **Artist pages**: tap an artist name in any track row or search result to open one. Three sections — top 50 / all songs / albums — plus a segmented biography and similar artists. The back button returns to wherever you came from
+- **Playlist management**: create, rename, edit description, add songs, remove songs, reorder, public/private and delete — eight actions in total. The "Manage" entry only appears on your own playlists, so other people's playlists never show a button that is bound to fail
+- **Genre browsing**: Discover gets a horizontally scrollable genre strip (ordered by popularity); tapping one opens the full genre catalogue together with that genre's playlists
+- **Curated playlists and chart summaries**: "Charts → All" now uses the chart summary returned by a single request (cover / name / update frequency / track count) instead of pulling each chart's tracks one at a time
+- **Hero card carousel**: the hero section went from one card to three draggable cards — roam picks, relax picks and radar playlists. Dots show the current page and it advances every 7 seconds; the last two can be switched off in Settings (on by default)
+- **Two already-dead endpoints fixed**: hot searches (`search/hot/detail` had long returned 404; now `hotsearchlist/get`) and VIP info (`vip/info/v2` also 404; now `music-vip-membership/client/vip/info`). The latter is why the VIP badge, level and expiry date in your profile were always empty
+
+- **Artist pages are now actually reachable**: search gained an Artists section (searching for a name returns the matching artists; tap a card to open the artist page), and the artist name under the title on the player page is tappable too. The previous release only left an entry inside the small second line of a track row, which was nearly impossible to find on a phone
+- **Hot searches are real now**: the previous release only rewired the endpoint; the six words on screen were still hard-coded constants. This release connects them, so the list is live
+- **Genre browsing moved to the library**, right under the All / Lossless / Local / Online chips — both are filters, and putting them together is what makes that recognisable
+- **The three hero cards are no longer jammed together**, and the odd grey band underneath is gone (the horizontal clipping was cutting the card shadow into a straight edge)
+- **The membership badge no longer drags a long tail**: the gold background behind "Vinyl VIP V3" used to fill the whole row; now it wraps the text
+- **The New playlist button is aligned with the count on its right**
+- **The home header no longer jumps while the app loads**: the hero changed height three times during the first screen, bouncing everything below it. Three separate causes: the subtitle's line count, the dot row appearing, and one small line of text whose font metrics differ between Latin and Chinese
+- **The genre strip in the library can no longer be dragged up and down**: the chip's 44px touch target is a pseudo-element that overflows the container by 9px at each end, and `overflow-x:auto` turns `overflow-y` into `auto` implicitly, so the container gained vertically scrollable content
+- **"Try these" is no longer empty**: it used to read the library, which is blank on a fresh install with nothing played. It now reads chart hits (falling back to play history, then the library when offline)
+- **Artist cards no longer run off the right edge**: `1fr` grid columns let the card's minimum content width push the column open, so the two columns together exceeded the container
+- **The switcher under the hero displays correctly**: the dot template was missing a `>` at the end of its opening tag, so the browser parsed three dots into one
+- **The hero buttons on all three cards sit on one line**: the titles differ in line count (some two lines, some one), which moved the buttons up and down by 29px
+- **The artist name on the player page is now actually tappable**: the rendering code in the previous release was right, but the cache stripped `artistIds` from any track that had been played — the input was wrong. The cache no longer loses those fields, and older tracks backfill them automatically
+- **"Sign in with the app" was removed from the QR sign-in dialog**: on-device testing showed the NetEase client does not accept an externally supplied login link (an https link gets handed to the browser; `orpheus://` only reaches the main screen). The feature is not shown for now rather than promising something the client cannot do
+- 37 new guards in this release (`tests/release-1.6.0.test.js`, three blocks by the file's own sectioning: 16 new capability + 14 on-device fixes + 7 third-round regressions)
+
+## 1.6.0 details (technical record)
+
+### (0) Code review at 1.6.0 freeze — all 31 findings fixed
+
+Before release, 1.6.0 went through a full code review. The report lives at
+`docs/code_review_record/zh/代码审查_1.6.0.md` (English: `docs/code_review_record/en/Code_review_1.6.0.md`).
+Four independent reviewers read the diff in parallel, the lead re-checked every item against the
+source, and 23 mutation experiments were run. 31 findings total: **3 blocker / 6 high / 9 medium /
+10 low / 3 docs-and-tests**. All are fixed in this release; guards went from 653 to **691**.
+
+**The three blockers**
+
+- **H-1 Tapping a row on the artist page did nothing** — the flagship feature's main path was dead.
+  `findTrack()` is a **hand-maintained** lookup list with seven containers registered, and the artist
+  page's own `_arCur.hot` / `_arCur.songs` were missing → it returned null → the click handler bailed
+  out silently. The exact same trap had already been hit once in this release, on a different page
+  (the comment above the function even says "skip this registration and rows will silently do
+  nothing"). Fix: two lines in the lookup list, plus an `#arList` branch in the document-level
+  delegation whose playback context uses `arPlayingList()` — same fallback rule as `renderArTab`.
+- **H-2 "Make private" hit a path that does not exist upstream** — measured `playlist/update` →
+  404 "interface not found"; all 14 candidate paths 404; the only working one is
+  `playlist/update/privacy`. Root cause: a hard-coded `privacy: 0` in the reference implementation was
+  misread as "0 is a marker, so going private needs a different path", and that wrong reasoning was
+  copied verbatim into all three backends. Fix: one path, two values (10 private / 0 public) on all
+  three. This is the **second** time this repository has shipped the same wrong path on all three
+  backends at once.
+- **H-3 The i18n meta-test was blind to every new remote container** — flipping a remote artist name
+  from `true` to `false` (i.e. dropping `data-i18n-skip`) left all 75 tests green across three suites,
+  because the meta-test only matches `X.textContent = <variable>` while `setMaybeRemoteText` writes its
+  formal parameter `text` → into the "unresolved, skip" bucket. 1.6.0 introduced the largest batch of
+  remote containers in this repo's history (9 artist + 5 genre + 3 hero), and they landed exactly in
+  that blind spot. Fix: a separate assertion that every write to a remote container passes `true`.
+
+**The six highs**
+
+H-4 the hero's 7-second auto-rotation **never started** (`startHeroAuto` ran at boot — when only one
+card existed, so the single-card early return fired — and after a drag or a dot tap; `renderHeroTrack`,
+the only path where cards actually multiply, never called it). Measured in a real browser: 0 timer
+schedules before the fix; after it, `translateX(0px) → -476px` and dot 0 → 1 within nine seconds. The
+guard is now anchored on "state changed", not "listeners bound".
+H-5 enabling a home-page card in settings took up to ten minutes to appear (the cache short-circuit
+fired when *any* card had data, while filling only populated cards that were enabled at the time).
+H-6 playlist reordering submitted playlists saved from others (upstream only accepts the full id list
+of your own playlists). H-7 the artist page subtitle stayed Chinese in the English UI (bare-concatenated
+unit words, wrongly marked remote). H-8 the `.no-transition` class never existed in CSS, so "instant
+snap" actually played the transition. H-9 the description editor read the wrong field (the mapping
+produces `desc`, the editor read `description`) → the dialog was always empty and saving overwrote the
+upstream description with an empty string.
+
+**The nine mediums and ten lows**
+
+M-1 "remove songs" (backends and the API layer had supported `op=del` all along; only the UI was
+missing, so the "eight actions" claimed in the changelog were really seven). M-2 three self-built
+panels now register in the modal stack (on the APK, pressing Back with a panel open exited the app
+while the panel stayed on screen). M-3 the cache branch calls `renderHeroTrack()`. M-4 visibility
+changes sync `_plCache`. M-5 dropped a hot-tags request whose result was written but never read.
+M-6 one comment template (comments past page two could be read but not liked, replied to, or
+expanded). M-7 the artist page no longer caches an empty result with no TTL. M-8 43 backend
+validation messages got English translations and the toast subtitle now goes through `TT()` (while
+remote data is not translated). M-9 length counting is by code point on all three backends (a
+40-emoji playlist name used to be accepted on desktop and rejected on the APK and the web build).
+L-1/L-2 follow from H-8. L-3 a quick flick really turns the hero page now (it was only a promise in a
+comment). L-5 `privacy` parsing widened. L-6 upstream developer wording no longer reaches the user.
+L-7 removed a `/301|250|401/` regex that misclassified unrelated errors as "needs sign-in". L-8
+`_shortCount`'s Chinese units no longer leak into the English UI. L-9 the floor button uses the same
+`fmtN`. L-10 QR sessions moved into a Set (opening two dialogs and closing the first no longer stops
+the second's polling).
+
+**The three docs-and-tests items**
+
+D-1 guard counts (36 / 37 / 39 across files) reconciled to the measured **37 = 16 + 14 + 7**.
+D-2 the 13 duplicate keys in `en.js` removed, with a guard. D-3 two real-browser tests were flaky under
+load (also red on the 1.5.5 baseline, so not a regression from this version): in `release-1.5.5.test.js`
+the corner-radius criterion changed from "at least 10 frames" to a duration-based sample with two
+retries; in `accordion-collapse-height.test.js` the blanket fixed `sleep` calls were replaced by waiting
+on the product's own `.acc-busy` transition marker plus a quiet-height window (measured: the expand
+transition has a 127.81 -> 132 plateau, and the height is still at full value for the first 100 ms after
+collapse is requested, so guessing durations necessarily misfires). Not one assertion was loosened, and
+injecting a 10 px residue still turns it red.
+
+**The methodology worth remembering**
+
+The report's §9 points out that 1.5.3's root-cause recommendation — "one entry function per rendering
+target, one template function per entity, every new container registered in `findTrack`" — had **gone
+unimplemented for three versions**, and two of this version's three blockers (H-1, H-3) are variants of
+it. This round turned it into **two meta-guards** (`tests/meta-guards-1.6.0.test.js`): (1) every literal
+class name passed to `classList` must exist in CSS or HTML; (2) every container that renders tappable
+track rows must have a data source registered in `findTrack`. **One guard that catches a class of bug is
+worth more than fixing one instance.**
+
+**Three numeric errors in the report itself (corrected here)**
+
+The review report miscalculated a few things too, verified while fixing:
+
+- D-1 says the handbooks claim "15 + 22 + 2 = 39"; the working tree already said **16 + 14 + 7 = 37**. What actually needed fixing was the stale block in the CHANGELOG and the per-block breakdown in the English edition.
+- §7 says each backend has **47 = 27 old + 20 new** commands. Measured by extracting the case tables: 1.5.5 had **28** old commands per backend, 1.6.0 added **19**; after `playlist_subscribe` was retired the count is **46 = 28 + 18**.
+- So the "19 commands" wording in `tests/release-1.6.0.test.js` became **18** (`NEW_CMDS` only ever had 18 entries; the prose over-counted by one).
+
+**One process failure worth recording**
+
+While building a mutation baseline, a teammate used `git stash --include-untracked`, which stashed the
+**shared working tree including two other members' uncommitted work** for about a minute. It was fully
+restored and verified file by file, but on a shared tree a baseline must be made by copying to `/tmp`,
+never by stashing. The same round also hit a second trap: this repo's comment stripper is a zero-dependency
+tokenizer, and **an inline backtick inside a comment is treated as the start of a template literal**,
+swallowing a large block of real code — which makes a guard "look right but stay green under mutation".
+Every static-source guard now uses the real tokenizer from `scripts/strip-comments.js`.
+
+
+> This release is different in nature from 1.5.5. 1.5.5's six items were all "the code looks right,
+> what the eye sees is wrong"; 1.6.0 is **new capability** (artist pages, playlist management,
+> genre browsing, the hero carousel) plus **two endpoints that had silently died**. The guards
+> therefore split into three kinds: the three backends must agree command by command, the retired
+> paths must be gone entirely, and the new behaviour must be pinned down.
+
+### ① Artist pages: a second-level page rather than a sixth tab
+
+The bottom bar already has five entries. A sixth would leave each about 62px wide, and two-character
+Chinese labels would wrap vertically. An artist page is also, in the actual usage path, "something you
+tap into from a song" — making the artist name tappable fits that better than inventing an entry point.
+
+Artist names are real `<a>` elements (`data-artist-id`), not a `<span>` with a click handler. The track
+row itself is `role="button"`, so a nested `role="button"` would be a button inside a button: screen
+readers announce "button inside button" and the keyboard gets an extra stop. A link has neither problem.
+
+All clicks go through one **document-level capture-phase delegate**. Track lists are rebuilt wholesale
+via `innerHTML`, so per-element bindings would all die on every redraw — a trap this repository already
+fell into in 1.2.2.
+
+### ② Playlist management: permission has to be known in advance, not read off an error code
+
+Upstream returns the **same** `{code:301, message:'系统错误'}` for "editing someone else's playlist" and
+for "not signed in". The two are indistinguishable from the response. So permission cannot be decided
+after the click — it has to be computed when the playlist is opened, from
+`playlist.creator.userId === my uid`. Only then is the "Manage" entry shown, which means the user never
+sees an action that is guaranteed to fail.
+
+Deletion asks for **one** confirmation only (no typing the playlist name), with copy that states plainly
+that it cannot be undone.
+
+### ③ The two dead endpoints
+
+| Command | Old path | Measured | Now |
+|---|---|---|---|
+| Hot search | `search/hot/detail` | **404, endpoint not found** | `hotsearchlist/get` |
+| VIP | `vip/info/v2` | **404, endpoint not found** | `music-vip-membership/client/vip/info` |
+
+Neither was guessed: the new paths come from the corresponding modules of the reference implementation
+`NeteaseCloudMusicApi 4.34.1`, and both were confirmed by direct requests. The hot-search symptom is a
+search page that never shows trending words. The VIP one was subtler — it sits inside `status()`'s
+sequential requests, its failure was swallowed by an outer `catch`, so the VIP badge, level and expiry
+date in the user's profile were **permanently empty**.
+
+### ④ Hero carousel: transform rather than scroll-snap
+
+During a drag the cards must follow the finger, and after "turning a card off in Settings" the app must
+programmatically re-position onto a legal one. With `transform` both share a single state
+(`_hero.index` + `_hero.dx`); `scroll-snap` would require reverse-engineering "which card did we stop on"
+from `scrollLeft` and the card width — and the card width changes with the viewport, so every resize
+would need a recomputation.
+
+Both ends are damped: dragging right on the first card, or left on the last, moves only a third of the
+distance so the user can feel the boundary. The commit threshold is `max(40px, card width × 22%)` — a
+pure ratio is too twitchy on small screens, a pure pixel value too sluggish on large ones.
+
+### ⑤ A guard that has to be satisfied before anything else
+
+Any newly added "DOM that holds text" forces a decision in `tests/i18n-skip-sel.test.js`'s H-1
+meta-test: does it belong in `REMOTE_CONTAINERS` (remote data, must be pruned from translation) or
+`LOCAL_CONTAINERS` (local copy, may be translated). Eight containers were added this round, each
+classified by what is actually written into it:
+
+- those written through `setMaybeRemoteText(..., true)` (genre names, per-genre playlist counts, artist
+  name/subtitle/bio/similar artists) attach `data-i18n-skip` themselves and stay out of both lists;
+- `arIntroMore` (`TT('展开')`), `arMoreSongs` (`TT('加载更多')`) and `pickN` (a bare number) are
+  registered as LOCAL.
+
+The artist biography is written with `appendChild(createTextNode(...))` rather than
+`el.textContent = ...`: the latter is caught by the meta-test as "an unidentified variable writing to
+textContent", because static analysis cannot tell which container that element lands in.
+
+### ⑥ Hot searches: the pipe was rewired, the tap was never opened
+
+1.6.0 did switch the hot-search endpoint on all three backends from `search/hot/detail` (404 in
+practice) to `hotsearchlist/get`, and `Netease.hotSearch()` did get a correct parser — but
+`renderSearchDefaults()` **never called it**. The six words on screen were constants hard-coded back
+in 1.0.
+
+This is the textbook "all tests green, what the user sees is broken" shape: the guards checked
+"the old path must be gone" and "the new path must exist", but never "what is displayed comes from
+the endpoint". The guard added now asserts directly that `renderSearchDefaults` calls
+`loadHotWords()`, and that it no longer writes `#hotWords.innerHTML` itself.
+
+The fallback words stay, but they are **not written into the cache** — after one offline session,
+the real list must reappear the moment the network is back, not when the cache expires.
+
+### ⑦ Artist pages had no entry point: search was missing a whole branch
+
+1.6.0 added the artist page, but search results only had playlists (type=1000) and songs (type=1).
+The only entry was the small second line of a track row, which is essentially undiscoverable on a
+phone — the entire artist page was dead weight.
+
+`type=100` was added (search artists, readable anonymously; verified response
+`{artistCount, artists:[{id,name,picUrl,albumSize,musicSize,alias}]}`), with an "Artists · N"
+section at the top of the results.
+
+Artist cards **cannot reuse `.gcard`**: that is a 1:1 square cover plus three lines, 225×273 each.
+Measured in a real browser, two of them eat the whole first screen and the playlist and song
+sections are a full scroll away. They became a compact horizontal card (56px round avatar, name,
+two numbers), 273 → 96 in height, six to a screen.
+
+### ⑧ The artist name on the player page did nothing
+
+`renderNP` wrote `$('#npArtist').textContent = [t.artist, ...].join(' · ')` — plain text. It now
+reuses `artistLinkHTML()` from the track rows.
+
+One trap: `#np` is a full-screen overlay, and **without collapsing it first** `go('artist')` only
+switches the page behind it — from the user's side, "tapping the artist name does nothing". So the
+delegate checks `classList.contains('open')` and calls `closeNP()` first.
+
+### ⑨ Hero cards jammed together, plus a grey band underneath
+
+Two separate problems, both on `.hero-stage`.
+
+**Jammed**: 1.6.0 used `gap:0` with cards at 100% width, so the next card only showed through the
+stage's 18px right padding — and the corner radius is 26px. The sliver is narrower than the radius,
+so what you see is "the right edge of one card", not "another card". Now `gap:12px`.
+
+⚠️ After adding the gap, `heroStep()` has to include it in the offset, or every page turn falls
+12px short and the third card ends up 24px off. Measured: before the fix card 3 stopped at x=38.2
+(should be 18); after, exactly x=18.
+
+**Grey band**: `overflow:hidden` was there to hide the next card horizontally, but it cropped
+vertically too. The card shadow `0 20px 40px -26px` extends about 34px below the card, while the
+stage bottom is only 16px below it — so the shadow got cut into a straight edge at the stage bottom.
+
+Pixel measurements (500×644 viewport, card bottom 270.9, stage bottom 286.9):
+
+| | Behaviour |
+|---|---|
+| `overflow:visible` | from y271, 209 fades smoothly to 241 (the background) at y305 |
+| `overflow:hidden` | at y287, 226 **jumps straight** to 241 — a grey band on screen |
+
+The fix is `overflow:visible` plus `clip-path:inset(-8px 0 -48px 0)`: `inset` accepts negative
+values, so the negative top/bottom extend the clip region down far enough for the shadow to fade
+out naturally, while left/right stay 0 and the next card is still hidden. After the fix the fade
+region went from 16px to 42px with no jump.
+
+### ⑩ The membership badge dragged a long tail
+
+`.acct .who span{display:block}` is a **descendant** selector, and it matched the
+`<span class="badge">` after the nickname. On specificity, `.acct .who span` (0-2-1) beats
+`.acct .badge` (0-2-0), so the badge was stretched into a block box.
+
+Measured at 390 width: the badge box was **326px** wide while the text "Vinyl VIP V3" inside it was
+56.6px — the other 270px was all gold background.
+
+Changed to `.acct .who > span` (direct child). After the fix the badge is 64.5px (48.5 text plus
+16 padding) and `display` is back to `inline-flex`.
+
+This is the **same class of bug** as `.r-tx span` matching the separator in 1.6.0: a descendant
+selector written too broadly, swallowing another layer of the structure.
+
+### ⑪ Genre browsing was on the wrong page
+
+On Discover it sat between the "Recommended playlists" and "Charts" carousels, reading as a third
+content block. But it is a **filter** — the same kind of thing as All / Lossless / Local / Online.
+Moved under those four chips in the library, where it becomes recognisable.
+
+Removing the block also orphaned the standalone "All ›" button, so the chip row now ends with an
+"All genres" chip; otherwise the full catalogue would have no entry point.
+
+### ⑫ The New button sat higher than the text on its right
+
+Not a margin problem. `.sec-head{align-items:baseline}` met two elements whose **baselines come from
+different places**:
+
+- "＋ New" is a `<button>` containing an svg (12×12) plus text. A button's baseline is the baseline
+  of its last line box, and the svg is a replaced element aligned to the bottom by default — it
+  makes the line box taller, pushing the text baseline down, and the whole button with it.
+- "Sign in to see this" is a plain text `<span>`, whose baseline is just the text baseline.
+
+Measured: the button's text box at y=445.4, the hint's at y=449.4 — 4px apart.
+
+The fix is `align-items:center` on that row (`.sec-head-ctr`) plus `display:block` on the svg.
+After the fix the centre-line difference is 0.5px.
+
+⚠️ `:has()` **cannot** be used here: it needs Chrome 105+, the minSdk is 24, and on an old WebView
+the whole selector silently fails — the symptom returns exactly as before, with no error. An
+explicit class name is used instead.
+
+### ⑬ This release touched no backend interface
+
+All eight items are front-end fixes. One test guards that fact: `hot_search` still points at
+`hotsearchlist/get` on all three backends, and must not be switched to another upstream path just
+to "make hot searches look better".
+
+### ⑭ The hero changed height three times while the first screen loaded
+
+What the user sees is "the home header jumps when the app opens, leaving odd gaps below". Frame-by-frame sampling in a real browser (reading `getBoundingClientRect` every 8ms) found **three independent causes**, each contributing its own jump:
+
+| Time | stageH | What changed |
+|---|---|---|
+| t=551ms | 205.5 | Initial: kicker is the Latin "Daily Mix", subtitle "正在读取你的口味…" is one line |
+| t=1314ms | 227.0 | kicker becomes the Chinese "无限漫游"; subtitle becomes the fallback copy, **wrapping to two lines** |
+| t=2059ms | 207.5 | subtitle becomes "title · artist", back to one line |
+| t=2405ms | 223.5 | the second and third cards arrive and the **dot row goes from hidden to shown** |
+
+The three causes:
+
+**① Subtitle line count** (19.5 ↔ 39.1px). The content is swapped asynchronously: placeholder (one line), fallback copy (two lines), track name (one line). The fix gives `.hero p` a `min-height:39.1px` (two lines), leaving whitespace when it is one line. Single-line truncation was not used — it would cut off the artist name, which is exactly what tells the user whether they want to listen.
+
+**② Dot row visibility** (0 ↔ 16px). `#heroDots` was toggled with `hidden` in 1.6.0: `display:none` whenever there were one or fewer cards. The fix keeps the container **always in the layout** (CSS gives it a fixed `height:6px` plus 10px top margin), and JS only adds or removes the `<i>` children, never touching the container's visibility.
+
+**③ The kicker's line box differs by 2px** — the subtlest one. `.hero .kicker` used `line-height:normal`, so the line box height came from the **current font's metrics**: a Chinese fallback font has larger ascent/descent than a Latin one, measured at 11px for Latin and 13px for Chinese at a 9px font size. The initial HTML says `Daily Mix`, it gets swapped for Chinese at runtime, and the hero grows 2px. The fix pins `line-height:13px` (the larger of the two) — pinned rather than `normal` because *which* is larger depends on which fonts the user has installed; on a device without Chinese fonts the Chinese text may fall back differently.
+
+Fixing only the first two still left a measured 2px jump, so all three had to be fixed together. Afterwards, from the first frame until all three cards are ready, `stageH` stays at 243.0 and `roamH` at 227.03 — zero movement.
+
+The guards are three separate tests (⑩-①②③), each mutation-verified: removing `min-height` → ① red; removing the container `height` or restoring `dots.hidden` → ② red; going back to `line-height:normal` → ③ red.
+
+### Version and tests
+
+- JS tests 616 → **691**
+- Rust unit tests **38**, unchanged
+- 36 new guards in this release (`tests/release-1.6.0.test.js`: 15 for the new features, 21 for the on-device fixes)
+  > Note: this line is the count as recorded at the time. The measured value at 1.6.0 freeze is **37** (16 + 14 + 7); the summary at the top of this file and `scripts/test-count.js` are authoritative.
+
+### (15)–(20) Fourth round of on-device feedback: six independent defects
+
+**(15) The genre strip could be dragged vertically.** The chip's 44px touch target is a
+pseudo-element overflowing 9px at each end; `overflow-x:auto` implicitly makes `overflow-y`
+`auto`, so the container gained scrollable content. Measured `clientHeight 30 / scrollHeight 35`
+— exactly 5px of drag. Fixed by restoring 11px of vertical padding and cancelling the space
+with an equal negative margin (the same numbers `.chiprow` already uses).
+
+**(16) "Try these" was empty before any song had been played.** It read `Store.all()` (the
+library), which is blank on a fresh install; more importantly the semantics were wrong — this
+block exists to answer "I don't know what to search for, just play me something", so it must
+not depend on private data. It now reads chart hits (`toplist` for the chart, then
+`playlistTracks` for the tracks — `toplist()` only returns summaries, no tracks), falling back
+to play history and then the library offline. The playback context is now "the list on screen",
+matching play history.
+
+**(17) Artist cards ran off the right edge.** `.grid`'s `1fr` has an implicit `min-content`
+floor, and artist cards contain a 56px round avatar plus a non-breaking subtitle, so the column
+stretched past the container. Measured (462px content): columns computed to `231.016 / 237.922`,
+the second column's right edge at 499 — past the container's 481. With `minmax(0,1fr)` the two
+columns split evenly (225.5 / 225.5) and land exactly on 481.
+
+**(18) The switcher under the hero displayed incorrectly.** The dot template was written as
+`<i data-hi="${i}"${…}</i>` — **missing the `>`** between the count interpolation and the
+class condition. The browser parsed the output as "one `<i>` whose attributes contain `<` and
+`i`", making the last two dots children of the first: three dots in the source, one in the DOM,
+and that one was the 16px-wide active pill. Adding the `>` fixes it. Worth recording: guard
+⑩-② checks that the *container* has a fixed height, and it stayed green on this bug — so the
+new guard measures the template string's shape directly.
+
+**(19) The hero buttons on the three cards were not aligned.** The titles differ in line count
+(card 1 has a `<br>` so it is always two lines; card 3 "Radar" is one), and the hero's height is
+content-driven, so one fewer title line moved the subtitle and buttons up a line. Measured
+button y: `roam 219.3 / relax 190.3 / radar 219.3` — a 29px gap. Pinning `.hero h2` to two lines
+tall (in `em`, so it follows the responsive font size) puts all three at 219.
+
+**(20) The QR dialog's "Sign in with the app" button: built, then withdrawn (on-device proof it cannot work).**
+
+This one deserves its own write-up because it was **implemented and then removed**, and the reason
+was on-device evidence, not a hunch.
+
+The idea: Ripple runs *on* the phone, yet scanning requires a *second* device. On the same device
+the user has to bring the NetEase app forward and point it at the screen, and most ROM scanners
+cannot scan their own display. So when the client was installed, hand
+`https://music.163.com/login?codekey=<unikey>` to it and let it show its own confirmation page.
+
+On-device testing (this phone, current NetEase client) disproved that assumption with three
+independent pieces of evidence:
+
+1. `cmd package query-activities -a VIEW -c BROWSABLE -d "https://music.163.com/login?codekey=…"`
+   matches only a **browser** — zero NetEase entries. Its https intent-filter declares
+   `audio/*`-style MIME types only, so a plain https link does not match.
+2. Even forcing the link at `com.netease.cloudmusic/.activity.RedirectActivity` with
+   `am start -n` makes it **hand the link to the browser** (landing on
+   `c.163.com/m/login?codekey=…`) — it never shows its own confirmation page.
+3. `orpheus://login?codekey=…` does match and does launch the client, but it stops at the splash
+   ad and then the main screen — **no login confirmation page**.
+
+Conclusion: the client only accepts codes produced by its own scanner; it does **not** consume a
+login link handed to it by another app. The button promised something the client cannot do —
+lit, but opening a browser, which is worse than absent. The feature is therefore not shown: the
+front-end button, the bridge methods and the native implementation are all removed together, and
+guard ⑪-⑥ now holds the opposite line — "do not add this back".
+
+> A fact only the device revealed: even adding the Android 11+ `<queries>` element so that
+> `queryIntentActivities` can see the client would just make the button light up — tapping it
+> would still open a browser. Package visibility decides whether you can *see* the client; the
+> real problem here is that the client does not consume the link at all.
+
+All six guards (⑪-①～⑥) were mutation-verified: reverting the chip padding → (1) red;
+`renderSearchDefaults` back to writing `Store.all()` → (2) red; `repeat(…,1fr)` → (3) red;
+removing the `>` → (4) red; deleting `min-height` → (5) red; adding the button or bridge method
+back → (6) red (verified separately for the front end and the native side).
+
+> (6) was **green** on the first mutation attempt — it asserted on the word
+> `queryIntentActivities` appearing somewhere in the file, and a comment inside the
+> implementation happens to contain it. It only went red after tightening to "must actually
+> `return` its result". That "the guard asserted on a comment" false-green is the one failure
+> mode only mutation testing catches.
+
+---
+
+### (21)–(22) Fifth round of on-device feedback: the artist name on the player page is not tappable
+
+**(21) The artist name on the player page is plain text.** The previous round (⑧) had already
+switched `#npArtist` to render via `artistLinkHTML(t)`, yet on the device it still did not respond.
+The root cause was **not** in the rendering layer — the data had been stripped:
+
+`rememberOnline()` copied only 11 fields into the `onlineCache` record, dropping `albumId` and
+`artistIds`. `findTrack()` searches `onlineCache` early in its order — so **once a track has been
+played**, the player page receives that id-less object, and `artistLinkHTML()` falls back to plain
+text by design (better no entry than a link that does nothing). The rendering code was right; the
+input was wrong.
+
+Both halves had to be fixed:
+
+- **Write side**: `rememberOnline()` now copies `albumId` / `artistIds` into the cache record.
+- **Read side**: `renderNP()` asynchronously backfills a missing id via `song_detail` and repaints
+  in place — otherwise **records already on disk** from before the upgrade could never be fixed.
+  A `_npArtistSeq` token invalidates stale backfills so fast track switching cannot paint one
+  track's data onto another.
+
+**(22) The artist name's rendering was extracted into `paintNpArtist()`.** That line now has to
+both *decide* text-vs-link from the data and *repaint in place* after the ids arrive. Keeping the
+predicate and the paint in two places drifts into "the predicate says tappable, the paint emits
+text", so `hasArtistIds()` and `paintNpArtist()` each have exactly one implementation.
+
+Guard ⑪-⑦ is **behavioural**: it extracts `artistLinkHTML` / `hasArtistIds` / `rememberOnline`,
+feeds them a real track object, actually runs `rememberOnline`, then checks whether the record it
+wrote can render a tappable `<a>`. Grepping the source cannot prove the fields were really copied
+in — that was exactly the blind spot in the previous round's "the code looks like it's there".
+
+Both mutations go red: deleting `albumId`/`artistIds` from the cache record → red; deleting the
+read-side `ensureTrackIds` backfill → red. The guard also holds the opposite line: **a track with
+no ids must fall back to plain text** — never emit an `<a>` just to make it "tappable", since a
+dead link is worse than no entry at all.
+
+
 ## 1.5.5 — Twenty-ninth Version
 
 - **Charts no longer look "cut in half" in low-quality mode**: the low-quality mode stacked an extra layer of background glow, so the chart page drifted toward teal from the cover downward; both modes now share one background stack

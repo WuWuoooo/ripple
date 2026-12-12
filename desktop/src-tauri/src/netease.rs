@@ -571,7 +571,17 @@ impl Client {
                     .and_then(Value::as_i64);
                 if let Some(uid) = uid {
                     let mut extra = serde_json::Map::new();
-                    if let Ok(v) = self.post("vip/info/v2", Value::Object(Default::default())) {
+                    /*
+                     * 1.6.0：`vip/info/v2` 已下线（实测 404「接口未找到」）。
+                     * 症状是「VIP 徽章 / 等级 / 到期时间永远为空」，且下面
+                     * 三条各自 if let Ok，所以这一条失败只丢 vip、不丢其余两项 ——
+                     * 但前端 status() 拿 extra.vip 为 None 时徽章就是空的。
+                     * 新路径取自 NeteaseCloudMusicApi 4.34.1 module/vip_info_v2.js。
+                     */
+                    if let Ok(v) = self.post(
+                        "music-vip-membership/client/vip/info",
+                        Value::Object(Default::default()),
+                    ) {
                         extra.insert("vip".into(), serde_json::from_str(&v).unwrap_or(Value::Null));
                     }
                     if let Ok(v) = self.post("user/level", Value::Object(Default::default())) {
@@ -848,7 +858,12 @@ impl Client {
                 serde_json::json!({ "limit": i("limit", 12), "total": true, "n": 1000 }),
             ),
 
-            "hot_search" => self.post("search/hot/detail", Value::Object(Default::default())),
+            /*
+             * 1.6.0：`search/hot/detail` 已下线（实测 404）。改用
+             * `hotsearchlist/get`（参考实现 module/search_hot_detail.js 的路径）。
+             * 三端必须一致，checker 的 [B] 段守着。
+             */
+            "hot_search" => self.post("hotsearchlist/get", Value::Object(Default::default())),
 
             "heart_mode" => self.post(
                 "playmode/intelligence/list",
@@ -1084,6 +1099,156 @@ impl Client {
 
             "personal_fm" => self.post("v1/radio/get", Value::Object(Default::default())),
 
+            /* ================= 1.6.0 新接的读接口 ================= */
+            "playlist_catalogue" => self.post("playlist/catalogue", Value::Object(Default::default())),
+            "playlist_hot_tags" => self.post("playlist/hottags", Value::Object(Default::default())),
+
+            "playlist_category_list" => self.post(
+                "playlist/category/list",
+                serde_json::json!({
+                    "cat": clamp_cat(&s("cat")),
+                    "limit": clamp_i(i("limit", 24), 1, 100),
+                    "offset": clamp_i(i("offset", 0), 0, 10000),
+                    "newStyle": true,
+                }),
+            ),
+
+            "top_playlist" => self.post(
+                "playlist/list",
+                serde_json::json!({
+                    "cat": clamp_cat(&s("cat")),
+                    "order": if s("order") == "new" { "new" } else { "hot" },
+                    "limit": clamp_i(i("limit", 30), 1, 100),
+                    "offset": clamp_i(i("offset", 0), 0, 10000),
+                    "total": true,
+                }),
+            ),
+
+            "toplist_detail" => self.post("toplist/detail", Value::Object(Default::default())),
+            "homepage_block" => self.post("homepage/block/page", Value::Object(Default::default())),
+
+            "artist_top_song" => self.post(
+                "artist/top/song",
+                serde_json::json!({ "id": require_id(&s("id"))? }),
+            ),
+
+            "artist_songs" => self.post(
+                "v1/artist/songs",
+                serde_json::json!({
+                    "id": require_id(&s("id"))?,
+                    "private_cloud": "true",
+                    "work_type": 1,
+                    "order": if s("order") == "time" { "time" } else { "hot" },
+                    "offset": clamp_i(i("offset", 0), 0, 100000),
+                    "limit": clamp_i(i("limit", 50), 1, 200),
+                }),
+            ),
+
+            "artist_albums" => {
+                let arid = require_id(&s("id"))?;
+                self.post(
+                    &format!("artist/albums/{arid}"),
+                    serde_json::json!({
+                        "limit": clamp_i(i("limit", 30), 1, 100),
+                        "offset": clamp_i(i("offset", 0), 0, 10000),
+                        "total": true,
+                    }),
+                )
+            }
+
+            "artist_intro" => self.post(
+                "artist/introduction",
+                serde_json::json!({ "id": require_id(&s("id"))? }),
+            ),
+
+            "simi_artist" => self.post(
+                "discovery/simiArtist",
+                serde_json::json!({ "artistid": require_id(&s("id"))? }),
+            ),
+
+            /* ================= 1.6.0 歌单管理（写操作） ================= */
+            "playlist_create" => {
+                let name = require_text(&s("name"), 40)?;
+                let privacy = if s("privacy") == "10" { "10" } else { "0" };
+                self.post(
+                    "playlist/create",
+                    serde_json::json!({ "name": name, "privacy": privacy, "type": "NORMAL" }),
+                )
+            }
+
+            "playlist_delete" => {
+                let pid = require_id(&s("id"))?;
+                self.post(
+                    "playlist/remove",
+                    serde_json::json!({ "ids": format!("[{pid}]") }),
+                )
+            }
+
+            "playlist_name_update" => {
+                let pid = require_id(&s("id"))?;
+                let name = require_text(&s("name"), 40)?;
+                self.post(
+                    "playlist/update/name",
+                    serde_json::json!({ "id": pid, "name": name }),
+                )
+            }
+
+            "playlist_desc_update" => {
+                let pid = require_id(&s("id"))?;
+                let mut desc = s("desc");
+                if desc.chars().count() > 1000 {
+                    desc = desc.chars().take(1000).collect();
+                }
+                self.post(
+                    "playlist/desc/update",
+                    serde_json::json!({ "id": pid, "desc": desc }),
+                )
+            }
+
+            "playlist_tracks_op" => {
+                let pid = require_id(&s("id"))?;
+                let op = if s("op") == "del" { "del" } else { "add" };
+                let ids = require_id_list(p.get("ids"))?;
+                self.post(
+                    "playlist/manipulate/tracks",
+                    serde_json::json!({
+                        "op": op,
+                        "pid": pid,
+                        "trackIds": serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into()),
+                        "imme": "true",
+                    }),
+                )
+            }
+
+            "playlist_order_update" => {
+                let ids = require_id_list(p.get("ids"))?;
+                self.post(
+                    "playlist/order/update",
+                    serde_json::json!({
+                        "ids": serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into()),
+                    }),
+                )
+            }
+
+            "playlist_privacy" => {
+                let pid = require_id(&s("id"))?;
+                let raw = s("private");
+                let want_private = raw == "true" || raw == "1";
+                /*
+                 * H-2：唯一存在的可见性路径是 playlist/update/privacy，
+                 * 没有 playlist/update（后者实测 code=404「接口未找到！」）。
+                 * 两个方向打同一条 path，只靠 privacy 取值区分：10 私密 / 0 公开。
+                 * 三端（server.js / NeteaseClient.java / 这里）必须逐字一致。
+                 */
+                self.post(
+                    "playlist/update/privacy",
+                    serde_json::json!({
+                        "id": pid,
+                        "privacy": if want_private { 10 } else { 0 },
+                    }),
+                )
+            }
+
             /*
              * 1.4.0 听歌识曲。**必须与 server.js 的 `case 'audio_match'`
              * 和 NeteaseClient 的 `case "audio_match"` 逐字段对齐。**
@@ -1201,6 +1366,108 @@ fn or_default(v: &str, d: &str) -> String {
     } else {
         v.to_string()
     }
+}
+
+/* ---------------------------------------------------------------
+ * 1.6.0 歌单管理 / 歌手页的参数校验
+ *
+ * 与 server.js 的 reqNumericId / reqText / reqTrackIds、以及
+ * NeteaseClient.java 的 requireId / requireText / requireIdArray
+ * **一一对应**。三端判据必须一样，否则同一个错误输入在 APK 里是 400、
+ * 在桌面端是另一种提示，排查时对不上。
+ *
+ * 错误文案走 i18n::t（与文件里其余错误一致），不硬编码中文 ——
+ * 这几条 message 会被前端 toast 出来，用户看得见。
+ * --------------------------------------------------------------- */
+
+/// 纯数字 id；不合法就报错。长度上限 18 是防 long 溢出（网易云 id 远小于此）。
+fn require_id(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    let ok = !t.is_empty()
+        && t.len() <= 18
+        && t.bytes().all(|b| b.is_ascii_digit());
+    if !ok {
+        return Err(i18n::t("id 不合法", "Invalid id").to_string());
+    }
+    Ok(t.to_string())
+}
+
+/// 文本字段：去首尾空白后判空、判长（按字符数，不是字节数）
+fn require_text(raw: &str, max: usize) -> Result<String, String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err(i18n::t("此项不能为空", "Required field is empty").to_string());
+    }
+    if t.chars().count() > max {
+        return Err(i18n::tf(
+            "最多 {n} 字",
+            "At most {n} characters",
+            &[("n", max.to_string())],
+        ));
+    }
+    Ok(t.to_string())
+}
+
+/// id 列表：接受 JSON 数组或逗号串，去重保序，上限 1000。
+fn require_id_list(raw: Option<&Value>) -> Result<Vec<u64>, String> {
+    let mut out: Vec<u64> = Vec::new();
+    let mut push = |s: &str| -> Result<(), String> {
+        let t = s.trim();
+        if t.is_empty() {
+            return Ok(());
+        }
+        let ok = t.len() <= 18 && t.bytes().all(|b| b.is_ascii_digit());
+        if !ok {
+            return Err(i18n::t("列表里有不合法的 id", "Invalid id in list").to_string());
+        }
+        let n: u64 = t
+            .parse()
+            .map_err(|_| i18n::t("列表里有不合法的 id", "Invalid id in list").to_string())?;
+        if !out.contains(&n) {
+            out.push(n);
+        }
+        Ok(())
+    };
+    match raw {
+        Some(Value::Array(a)) => {
+            for v in a {
+                let t = match v {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    _ => String::new(),
+                };
+                push(&t)?;
+            }
+        }
+        Some(Value::String(s)) => {
+            for part in s.split(',') {
+                push(part)?;
+            }
+        }
+        Some(Value::Number(n)) => push(&n.to_string())?,
+        _ => {}
+    }
+    if out.is_empty() {
+        return Err(i18n::t("此项不能为空", "Required field is empty").to_string());
+    }
+    if out.len() > 1000 {
+        return Err(i18n::t("一次最多 1000 项", "At most 1000 items").to_string());
+    }
+    Ok(out)
+}
+
+/// 分类名：去空白、限长 40；空则回落「全部」
+fn clamp_cat(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "全部".to_string();
+    }
+    t.chars().take(40).collect()
+}
+
+/// 夹取整数到 [min, max]
+fn clamp_i(v: i64, min: i64, max: i64) -> i64 {
+    v.max(min).min(max)
 }
 
 #[cfg(test)]

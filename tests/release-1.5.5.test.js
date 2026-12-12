@@ -777,7 +777,71 @@ test('⑤ 分组折叠收起时，圆角不能在第 1 帧就跳回终值（「�
 
       /* 先展开 */
       await ev(`document.querySelector('.set-group[data-grp-name="netease"] > .grp-head').click(); 1`);
-      await sleep(1100);
+
+      /*
+       * ===== 等「真的稳定」，不是等一个写死的毫秒数（1.6.0 审查 D-3 二次修）=====
+       *
+       * 这里原来是 await sleep(1100)。单个跑时够用，但**并发负载下**一次
+       * 520ms 的过渡会被拉长到 1s 以上 —— 于是下面那句「展开态折叠头的
+       * 下圆角必须是 0」读到的是过渡中间值（实测 0.28px / 3.85px），
+       * 报出来的错误信息像产品坏了，其实是采样早了。
+       *
+       * 改成轮询到「身体高度与头部下圆角连续两次读数不变」，最多等 4 秒。
+       * 判据因此不再依赖机器快慢：慢机器只是等得久一点，读到的仍是终态。
+       */
+      const waitStable = async (maxMs) => {
+        /*
+         * 先等它**真的开始长出来**：点击是异步的（事件 → class 切换 → 过渡起播），
+         * 点完立刻进稳定性轮询，很可能两次都读到「还没开始」的同一个 0px，
+         * 于是提前判定稳定（本轮实测踩到的就是这一条：报「展开后高度只有 0px」）。
+         *
+         * ⚠️ 不能用 grp-open / body.open 当判据：那两个 class 在点击的**同步**
+         * 阶段就切好了（setGrpOpen 里 classList.toggle 立刻生效），而过渡还要
+         * 等下一次样式重算才开始 —— 等 class 等于没等。
+         * 唯一可靠的信号是**高度本身离开 0**。
+         */
+        const tStart = Date.now();
+        while (Date.now() - tStart < 3000) {
+          const h = await ev(`(function(){
+            var b=document.querySelector('.set-group[data-grp-name="netease"] > .grp-body');
+            return b ? +b.getBoundingClientRect().height.toFixed(1) : 0;
+          })()`);
+          if (h > 5) break;
+          await sleep(60);
+        }
+        /*
+         * 稳定性判据必须同时看**高度**与**头部下圆角**：
+         * 两段过渡的时长不同（高度用 --dur，圆角用 --dur-l），高度先到终值时
+         * 圆角可能还差一点（实测 0.57px）。只看高度会提前返回。
+         * 而且「终态」要求下圆角真的是 0 —— 只等「不再变化」仍可能等到
+         * 一个中间平台，所以最后再要求 r 里没有非零的下圆角。
+         */
+        const t0 = Date.now();
+        let prev = null;
+        let stableCount = 0;
+        while (Date.now() - t0 < maxMs) {
+          const snap = await ev(`(function(){
+            var grp=document.querySelector('.set-group[data-grp-name="netease"]');
+            var body=grp.querySelector(':scope > .grp-body');
+            var head=grp.querySelector(':scope > .grp-head');
+            var cs=getComputedStyle(head);
+            return { h:+body.getBoundingClientRect().height.toFixed(1),
+              r:cs.borderRadius, open:grp.classList.contains('grp-open') };
+          })()`);
+          if (snap && prev && snap.h === prev.h && snap.r === prev.r) {
+            stableCount++;
+            /* 连续 3 次不变（约 360ms 静止）才算真的结束 */
+            if (stableCount >= 3) return snap;
+          } else {
+            stableCount = 0;
+          }
+          prev = snap;
+          await sleep(120);
+        }
+        return prev;
+      };
+      await waitStable(4000);
+      await sleep(60);
 
       const expanded = await ev(`(function(){
         var grp=document.querySelector('.set-group[data-grp-name="netease"]');
@@ -804,19 +868,30 @@ test('⑤ 分组折叠收起时，圆角不能在第 1 帧就跳回终值（「�
        * 主线程，但 getComputedStyle 会强制样式重算 —— 过渡的每一帧
        * 值都能被读到，这正是我们要的。
        */
-      const frames = await ev(`new Promise(function(res){
+      /*
+       * ===== 采样器（1.6.0 审查 D-3 重写）=====
+       *
+       * 旧写法纯靠 rAF 循环，判据是「采到的帧数 >= 10」。这条在**负载高时**
+       * 会随机红：rAF 在 headless Chrome 里被节流，机器越忙帧越少，
+       * 一次 900ms 的过渡可能只拿到 5 帧 —— 报出来的却是「太少无法判断」，
+       * 读起来像产品坏了，实际是环境噪声（基线 HEAD 上同样红，非 1.6.0 回归）。
+       *
+       * 现在两处改：
+       *   ① 采样**同时挂 rAF 与 setInterval**。rAF 被节流时定时器还在跑，
+       *      getComputedStyle 会强制样式重算，读到的就是该时刻的过渡中间值 ——
+       *      过渡值只依赖当前时间，不依赖「在 rAF 回调里读」，所以定时器采样有效。
+       *   ② 判据从「帧数 >= 10」改成**时长**：首末帧时间跨度必须 >= 400ms
+       *      （过渡本身是 520ms，够采到中间段）。帧数只是采样密度的副产品，
+       *      拿它当判据等于把「机器有多快」写进断言。
+       */
+      const sampleCollapse = () => ev(`new Promise(function(res){
         var grp=document.querySelector('.set-group[data-grp-name="netease"]');
         var body=grp.querySelector(':scope > .grp-body');
         var head=grp.querySelector(':scope > .grp-head');
         var card=body.querySelector('.set-card');
-        var out=[]; var started=false; var t0=0;
-        /*
-         * 用 rAF 循环，**不能用同步 for 循环**：同步循环不让出主线程，
-         * 样式只会重算一次、过渡一帧都不推进，采到的全是同一个初值
-         * （第一版就是这么写的，采到 0 个中间帧）。rAF 在这里实测
-         * 520ms 能拿到 20 帧，足够判「圆角有没有跟着高度一起动」。
-         */
-        function loop(){
+        var out=[]; var started=false; var t0=0; var done=false;
+        function sample(){
+          if(done) return;
           if(!started){ started=true; t0=performance.now(); head.click(); }
           out.push({
             t:+(performance.now()-t0).toFixed(1),
@@ -825,24 +900,86 @@ test('⑤ 分组折叠收起时，圆角不能在第 1 帧就跳回终值（「�
             headR:getComputedStyle(head).borderRadius,
             cardR:getComputedStyle(card).borderRadius,
           });
-          if(performance.now()-t0 < 900) requestAnimationFrame(loop);
-          else res(out);
         }
+        function finish(){
+          if(done) return;
+          done=true;
+          clearInterval(iv);
+          res(out);
+        }
+        function loop(){
+          if(done) return;
+          sample();
+          if(performance.now()-t0 < 900) requestAnimationFrame(loop);
+        }
+        /*
+         * 定时器兜底：rAF 被节流时它是唯一还能持续采样的通路。
+         * 它同时也是**收尾**通路 —— 到点就 finish()，所以 rAF 全被节流时
+         * 也能在 900ms 交出采样结果，不用等一个额外的超时护栏。
+         */
+        var iv=setInterval(function(){
+          if(done) return;
+          sample();
+          if(performance.now()-t0 >= 900) finish();
+        }, 8);
+        /* 硬护栏：万一定时器也被冻住，1.4s 后一定返回，别把整个用例挂死 */
+        setTimeout(finish, 1400);
         requestAnimationFrame(loop);
       })`);
-      /* 再等一会儿让过渡彻底跑完，确认它真的收起了 */
-      await sleep(900);
-
-      assert.ok(frames.length >= 10,
-        '逐帧采样只拿到 ' + frames.length + ' 帧，太少无法判断（headless 太慢？）');
 
       /*
-       * 找「高度还在明显收缩」的帧（bodyH 在 5 与 展开高度 * 0.7 之间），
+       * 采样不足就重试，最多 2 次（共 3 次机会）。
+       *
+       * 判「采样不足」用的两个**充分性**条件（不是产品判据）：
+       *   · 时间跨度 >= 400ms：过渡 520ms，跨度 400ms 才说明真的横跨了中间段；
+       *   · 中间帧 >= 2 帧：没有中间帧就无从判断圆角是否同步。
+       *
+       * 这两个条件不满足 → 重试；三次都不满足 → 才红，并在报错里写清
+       * 「这是采样环境问题，不是产品行为」—— 让下一个人一眼分清该修谁。
+       * 不能改成 skip：tests/run.sh 的 skip 闸默认上限 0，skip 会直接把
+       * 全量测试判红，只是把随机红挪了个地方。
+       */
+      let frames = [];
+      let span = 0;
+      let mid = [];
+      let attemptLog = [];
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        /* 每次重试都先把分组重新展开（上一轮已经把它收起了） */
+        await ev(`(function(){
+          var grp=document.querySelector('.set-group[data-grp-name="netease"]');
+          var head=grp.querySelector(':scope > .grp-head');
+          if(!grp.classList.contains('grp-open')) head.click();
+          return 1;
+        })()`);
+        await sleep(1100);
+        frames = await sampleCollapse();
+        /* 再等一会儿让过渡彻底跑完，确认它真的收起了 */
+        await sleep(900);
+        span = frames.length ? frames[frames.length - 1].t - frames[0].t : 0;
+        mid = frames.filter((f) => f.bodyH > 20 && f.bodyH < expanded.bodyH * 0.9);
+        attemptLog.push('第 ' + attempt + ' 次：帧 ' + frames.length
+          + ' / 跨度 ' + span.toFixed(0) + 'ms / 中间帧 ' + mid.length);
+        if (span >= 400 && mid.length >= 2) break;
+        if (attempt < 3) {
+          console.error('⑤ 采样不足，重试（' + attemptLog[attemptLog.length - 1] + '）');
+        }
+      }
+
+      assert.ok(span >= 400,
+        '逐帧采样的时间跨度只有 ' + span.toFixed(0) + 'ms（要求 >= 400ms，'
+        + '重试 2 次后仍不足）—— 这是**采样环境**问题：headless Chrome 的 '
+        + 'rAF 与定时器在机器负载高时被节流，不是产品行为。'
+        + '采样记录：' + attemptLog.join('；'));
+
+      /*
+       * 找「高度还在明显收缩」的帧（bodyH 在 20 与 展开高度 * 0.9 之间），
        * 那时圆角必须**还没到终值**。终值 = 全 18px（收起后是独立卡片）。
        */
-      const mid = frames.filter((f) => f.bodyH > 20 && f.bodyH < expanded.bodyH * 0.9);
       assert.ok(mid.length >= 2,
-        '没采到「高度正在收缩」的中间帧（' + mid.length + ' 帧），无法验证圆角是否同步');
+        '没采到「高度正在收缩」的中间帧（' + mid.length + ' 帧，重试 2 次后仍不足）'
+        + ' —— 采样记录：' + attemptLog.join('；')
+        + '。若跨度已经 >= 400ms 而中间帧仍为 0，说明过渡**没有分帧推进**'
+        + '（CSS 没生效），这才是产品问题。');
 
       const jumped = mid.filter((f) => /^18px$/.test(f.headR.replace(/\s+/g, ' ').trim()
         .replace(/(\d+px)( \1)+/g, '$1')) || f.headR === '18px');

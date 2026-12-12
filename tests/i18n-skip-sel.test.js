@@ -636,6 +636,39 @@ test('H-1 元测试：所有写远程数据的容器都必须落在剪枝规则�
     'npQueueCount', 'railSub',
     /* 评论「发送」按钮、搜索结果「已经到底了」按钮：本地 TT() 文案 */
     'cmtSend',
+    /*
+     * 1.6.0 新增登记。
+     *
+     * arIntroMore 是歌手页简介标题右侧的「展开 / 收起」——写的是
+     * `TT('展开')` / `TT('收起')`，本地界面文案，应当可被翻译。
+     *
+     * 歌手页 / 分类页里**装远程数据**的容器（arName / arSub / arList /
+     * arIntro / arSimi / catTitle / catCount / catGrid / catChips）走的是
+     * setMaybeRemoteText($('#id'), text, true) 这条通道，写入时自己挂
+     * data-i18n-skip，所以不出现在这两张名单里 —— 它们不在本元测试的
+     * 「用变量写 textContent」取样范围内。
+     */
+    'arIntroMore',
+    /*
+     * arMoreSongs：歌手页「全部歌曲」tab 里的「加载更多」按钮 ——
+     * 写的是 TT('加载更多') / TT('读取中…') / TT('加载更多')，本地文案。
+     * pickN：「选择要加入的歌」对话框里的选中计数 —— 写的是纯数字，
+     * 且它整块在刚创建的 overlay 里（不落在任何远程数据容器中）。
+     */
+    'arMoreSongs', 'pickN',
+    /*
+     * recTriesSub：「试试这些」标题右侧的来源说明，**一个容器两种来源**。
+     *
+     *   · 拿到榜单热歌时写 `setMaybeRemoteText(sub, 榜单名, true)` ——
+     *     榜单名是上游数据（「飙升榜」），写入时自己挂 data-i18n-skip；
+     *   · 退到播放历史 / 曲库时写 `TT('本地')` —— 这是本 App 的文案，
+     *     必须能被翻译。
+     *
+     * 所以它登记在 LOCAL（语义是「允许被翻译」）：本地那条分支需要翻，
+     * 远程那条分支由它自己的 data-i18n-skip 保护，两者不冲突。
+     * 这也是它静态看起来「会被翻译」却不算泄漏的原因。
+     */
+    'recTriesSub',
 
     /*
      * 动态创建、index.html 里没有的四项。
@@ -880,4 +913,430 @@ test('H-1 元测试：所有写远程数据的容器都必须落在剪枝规则�
   assert.deepEqual(localOverProtected, [],
     '以下容器装的是本 App 界面文案，却被剪枝规则挡住了 —— 英文界面下它们会一直是中文：\n  '
     + localOverProtected.join('\n  '));
+});
+
+/* ============================================================
+   H-3（1.6.0 审查 blocker）：远程容器的判据必须落在**调用点**上
+   ============================================================
+
+   1.6.0 引入本仓库史上最大一批「装远程数据」的 DOM（歌手页 9 个 +
+   分类页 5 个 + hero 3 个）。它们不走 `setMaybeRemoteText` 之外的通路，
+   而元测试的三种取样只认 `X.textContent = <变量> / = <字面量>` ——
+   `setMaybeRemoteText` 内部写的是**形参** `el.textContent = text`，
+   于是形参被归进 `UNRESOLVED_OK['el']` 静默免检。
+
+   后果（审查报告的变异实验 M23，组长已复现）：
+   把 `setMaybeRemoteText($('#arName'), …, true)` 的 `true` 改成 `false`，
+   `i18n-skip-sel` + `i18n.test` + `release-1.6.0` 三套共 75 条**全绿**。
+
+   这一段的判据不看「容器在不在名单里」（那是被判定不可持续的手写清单模式），
+   而是**解析每一个调用点的实参**：凡往「远程容器」写内容的调用点，
+   第三参必须是 `true`。这样
+     · 漏挂 skip（true → false）→ 红；
+     · 新写一个往同一容器写本地文案的调用点 → 必须在下面登记理由，否则红；
+     · 不依赖行号（行号会漂移），也不依赖函数的书写形态（组长改 H-7 后仍是
+       `setMaybeRemoteText($('#arSub'), …, true)`，判据照样成立）。
+
+   ⚠️ 解析器要求 `setMaybeRemoteText` 的调用是**单条语句**（以 `;` 结尾、
+   实参里没有跨语句的 `,`）。app.js 现在全部 45 个调用点都满足。
+   哪天有人写成多语句嵌套，本判据会把它算成「解析失败」并报红 ——
+   失败方向是保守的（宁可让人来登记，也不静默放过）。 */
+
+/**
+ * 从 `<name>(` 的 `(` 起按括号/引号配平切实参。
+ *
+ * 为什么必须自己切而不是用正则：实参里既有 `'` 引号串（含转义 `\'`）、
+ * 又有模板串（含 `${…}` 嵌套），还有多层括号 `TT('{n} 张专辑', {n: x})`。
+ * 正则数不清这些层级 —— 本仓库已经因为「正则数括号」栽过两次。
+ *
+ * 返回 null 表示没找到配平的右括号（被截断了），调用方按解析失败报红。
+ */
+function splitCallArgs(code, openPos) {
+  let i = openPos + 1;
+  let cur = '';
+  /*
+   * 三种嵌套都要数：圆括号（函数调用）、方括号（数组字面量）、花括号（对象字面量）。
+   * 只数圆括号是错的 —— 实测就栽过：`$('#plSub'), [data.creator, data.sub, data.desc]`
+   * 里数组的逗号把第二个实参切成了三截，第三参被读成 `data.sub`，
+   * 于是「明明是 true 的调用点」被误报成漏挂 skip。
+   * 误报比漏报更糟：它会训练人往例外名单里加条目，把判据慢慢掏空。
+   */
+  let pdepth = 0;
+  let bdepth = 0;
+  let cdepth = 0;
+  const args = [];
+  /* 词法栈：'q' 引号串 / 'tmpl' 模板串 / 'brace' ${…} 内部 */
+  const stack = [];
+  while (i < code.length) {
+    const c = code[i];
+    const top = stack[stack.length - 1];
+    if (top && top.t === 'q') {
+      if (c === '\\') { cur += c + (code[i + 1] || ''); i += 2; continue; }
+      cur += c;
+      if (c === top.q) stack.pop();
+      i += 1; continue;
+    }
+    if (top && top.t === 'tmpl') {
+      if (c === '\\') { cur += c + (code[i + 1] || ''); i += 2; continue; }
+      if (c === '`') { stack.pop(); cur += c; i += 1; continue; }
+      if (c === '$' && code[i + 1] === '{') {
+        stack.push({ t: 'brace', depth: 1 }); cur += '${'; i += 2; continue;
+      }
+      cur += c; i += 1; continue;
+    }
+    if (top && top.t === 'brace') {
+      if (c === '{') top.depth += 1;
+      cur += c;
+      if (c === '}') { top.depth -= 1; if (top.depth === 0) stack.pop(); }
+      i += 1; continue;
+    }
+    if (c === '\'' || c === '"') { stack.push({ t: 'q', q: c }); cur += c; i += 1; continue; }
+    if (c === '`') { stack.push({ t: 'tmpl' }); cur += c; i += 1; continue; }
+    if (c === '(') { pdepth += 1; cur += c; i += 1; continue; }
+    if (c === ')') {
+      if (pdepth === 0) { args.push(cur.trim()); return args; }
+      pdepth -= 1; cur += c; i += 1; continue;
+    }
+    if (c === '[') { bdepth += 1; cur += c; i += 1; continue; }
+    if (c === ']') { bdepth -= 1; cur += c; i += 1; continue; }
+    if (c === '{') { cdepth += 1; cur += c; i += 1; continue; }
+    if (c === '}') { cdepth -= 1; cur += c; i += 1; continue; }
+    if (c === ',' && pdepth === 0 && bdepth === 0 && cdepth === 0) {
+      args.push(cur.trim()); cur = ''; i += 1; continue;
+    }
+    cur += c; i += 1;
+  }
+  return null;
+}
+
+/**
+ * 把「接收元素」这个实参解析成一个 DOM id。
+ *
+ *   · `$('#arName')`            → 'arName'
+ *   · `title` / `sub` 这类变量   → 就近回溯 `const X = $('#id')` 得到 id
+ *   · `$('[data-h]', sec)` 等    → null（不是 id 容器，下面按未解析登记）
+ *
+ * 为什么「就近」而不建全局映射：同一个变量名（`box` / `title`）在 app.js 里
+ * 被绑到过好几个不同容器，全局映射必然张冠李戴。就近回溯符合真实词法作用域。
+ */
+function resolveContainerId(code, expr, at) {
+  const direct = /^\$\('#([\w-]+)'\)$/.exec(expr);
+  if (direct) return direct[1];
+  if (!/^[A-Za-z_$][\w$]*$/.test(expr)) return null;
+  const seg = code.slice(Math.max(0, at - 12000), at);
+  const re = new RegExp(
+    '(?:const|let|var)\\s+' + expr.replace(/\$/g, '\\$')
+    + "\\s*=\\s*\\$\\('#([\\w-]+)'\\)", 'g');
+  let m;
+  let last = null;
+  while ((m = re.exec(seg)) !== null) last = m[1];
+  return last;
+}
+
+/** 扫出 app.js 里全部 setMaybeRemoteText 调用点（去注释后，行号对齐原文件）。 */
+function collectRemoteTextCalls(code) {
+  const out = [];
+  let from = 0;
+  while ((from = code.indexOf('setMaybeRemoteText(', from)) >= 0) {
+    const before = code.slice(Math.max(0, from - 12), from);
+    const open = from + 'setMaybeRemoteText'.length;
+    /* 跳过函数声明本体（`function setMaybeRemoteText(el, text, isRemote)`） */
+    if (/function\s*$/.test(before)) { from = open + 1; continue; }
+    const args = splitCallArgs(code, open);
+    if (args && args.length >= 3) {
+      out.push({
+        line: code.slice(0, from).split('\n').length,
+        receiver: args[0],
+        id: resolveContainerId(code, args[0], from),
+        third: args[2].replace(/\s+/g, ' '),
+      });
+    } else {
+      out.push({
+        line: code.slice(0, from).split('\n').length,
+        receiver: args ? args[0] : '（实参切不开）',
+        id: null,
+        third: null,
+      });
+    }
+    from = open + 1;
+  }
+  return out;
+}
+
+test('H-3 远程容器的每个写入点第三参都必须是 true（挡住「漏挂 skip」这一类回归）', () => {
+  const { stripJs } = require(path.join(ROOT, 'scripts', 'strip-comments.js'));
+  /*
+   * keep-lines：注释换成等量换行，**行号与 app.js 完全对齐**，
+   * 报错时给出的行号可以直接点开。默认的 collapse 模式会压行，行号会漂。
+   */
+  const APP_CODE = stripJs(APP_JS, 'keep-lines');
+
+  /*
+   * 装**远程数据**的容器 id：写进去的是上游数据（歌手名 / 分类名 / 歌名 /
+   * 专辑数），英文界面下不能被词典翻译。
+   *
+   * 名单来源：1.6.0 的歌手页 / 分类页 / hero 卡片 + 之前几版的远程容器。
+   * 判据对**每个调用点**逐一检查，不只是「至少有一处 true」——
+   * 这正是审查报告 M23 那个假绿的形状：`arName` 两处都写 true，
+   * 只把其中一处改成 false，旧判据无感。
+   */
+  const REMOTE_CONTAINERS = new Set([
+    /* 歌手页（1.6.0） */
+    'arName', 'arSub',
+    /* 分类页（1.6.0） */
+    'catTitle', 'catCount',
+    /* hero 三张卡（1.6.0 起的远程标题/副行） */
+    'heroSub', 'heroRelaxTitle', 'heroRadarTitle', 'heroRelaxSub',
+    /* 既有远程容器（1.4.x～1.5.x，同一条通道） */
+    'plTitle', 'plSub',
+  ]);
+
+  /*
+   * ============ 为什么 arList / arIntro / arSimi / catGrid 不在这份名单里 ============
+   *
+   * 报告 H-3 的建议清单把「歌手页 9 个 + 分类页 5 个」都列进了 REMOTE_CONTAINERS，
+   * 但判据的**形状**不同：上面那 11 个是「用 setMaybeRemoteText 写**文本**」，
+   * 可以逐调用点查第三参；而下面这 4 个是「用 innerHTML 写**行/卡片**」，
+   * 它们没有第三参可查，保护机制是另一套：
+   *
+   *   · arList（歌手页曲目 / 专辑行）—— 行模板用 `.row` / `.plrow`，
+   *     都在 SKIP_SEL 里，整行子树被剪枝；
+   *   · arIntro（歌手简介）—— renderArIntro 里显式
+   *     `box.setAttribute('data-i18n-skip', '')`，且逐段用 createTextNode；
+   *   · arSimi（相似歌手）—— 卡片模板用 `.c-card`，在 SKIP_SEL 里；
+   *   · catGrid（分类页歌单网格）—— 卡片模板用 `.gcard`，在 SKIP_SEL 里。
+   *
+   * 把它们硬塞进「第三参必须 true」的判据只会误报（它们压根没有第三参）。
+   * 所以下面单独断言「这四条的**保护机制仍然在位**」——
+   * 机制被拿掉时同样会红，只是判据读的是它们真正的保护方式。
+   */
+  /*
+   * 每条 = [容器 id, 它用的**行/卡片模板函数**, 那个模板产出时必须带的 class,
+   *         为什么这个 class 足够]。
+   *
+   * 为什么要落到「模板函数」上：容器里的行不是直接在渲染函数里拼 HTML，
+   * 而是调 rowHTML / plRowHTML 这类模板函数。所以「换模板类名会导致剪枝失效」
+   * 这件事发生在**模板函数**里，判据必须去看模板函数产出的类，
+   * 而不是容器渲染函数里有没有 `.row` 字样（那里根本没有）。
+   */
+  const INNERHTML_REMOTE = [
+    ['arList', 'rowHTML', 'row', '歌行模板的根元素 class 是 row，SKIP_SEL 里以 .row 整行剪枝'],
+    ['arSimi', 'renderArSimi', 'c-card', '相似歌手卡在 renderArSimi 里内联拼，根 class 是 c-card'],
+    ['catGrid', 'plGridHTML', 'gcard', '歌单格子模板的根 class 是 gcard，SKIP_SEL 里以 .gcard 剪枝'],
+  ];
+
+  /*
+   * 允许的例外：**同一个远程容器里写本地/占位文案的分支**。
+   *
+   * 每一条都必须写清「为什么这里可以是 false」，而且判据仍然要求：
+   *   · 这个 id 在别处**至少有一个** true 的调用点（否则它根本不是远程容器，
+   *     应当从 REMOTE_CONTAINERS 里拿掉，而不是靠例外放行）；
+   *   · 例外条目的字面内容必须与源码里的实参逐字一致（写错就红）——
+   *     防止「有人把 true 改成 false 之后顺手往这里加一行例外」蒙混过关。
+   */
+  const LOCAL_BRANCH_OK = [
+    {
+      id: 'arSub',
+      /* 组长在 H-7 里确定的形态：真实数据那条仍标 true，只有这个占位是 false */
+      third: 'false',
+      why: 'openArtist 打开瞬间的占位副行（写的是列表页带来的空串 m.sub），'
+        + '真实专辑/歌曲数要等 loadArtist 回来才写，那一处是 true',
+    },
+    {
+      id: 'catCount',
+      third: 'false',
+      why: '分类页加载前的占位「歌单」（本地文案）；数据回来那条写 TT(\'{n} 张\') 后仍标 true',
+    },
+    {
+      id: 'plTitle',
+      third: 'false',
+      why: '歌单页切页时先清空上一张歌单的残留标题（写的是本地占位），数据回来那条是 true',
+    },
+    {
+      id: 'plSub',
+      third: 'false',
+      why: '同上：清残留用 false，真实创建者/简介那条是 true',
+    },
+  ];
+
+  const calls = collectRemoteTextCalls(APP_CODE);
+
+  /* ---- 反向自证①：解析器没瞎 ---- */
+  const parsed = calls.filter((c) => c.id);
+  assert.ok(parsed.length >= 20,
+    '只解析出 ' + parsed.length + ' 个带 id 的调用点（预期 ≥20）—— '
+    + '解析器已经匹配不上 app.js 的写法了，本判据失去意义。'
+    + '请检查 splitCallArgs / resolveContainerId 是否跟产品代码同步');
+  for (const id of REMOTE_CONTAINERS) {
+    assert.ok(calls.some((c) => c.id === id),
+      '「' + id + '」登记成远程容器，但整个 app.js 里没有任何一处 '
+      + 'setMaybeRemoteText($(\'#' + id + '\'), …) 调用 —— '
+      + '要么它改名了，要么 go 掉了。请同步 REMOTE_CONTAINERS，'
+      + '或把它从名单里删掉（登记一个不存在的容器等于留一道空气防线）');
+  }
+
+  /* ---- 主判据：每个远程容器的写入点，第三参必须是 true ---- */
+  const bad = [];
+  for (const id of REMOTE_CONTAINERS) {
+    const mine = calls.filter((c) => c.id === id);
+    const hasRemote = mine.some((c) => c.third === 'true');
+    assert.ok(hasRemote,
+      '远程容器「' + id + '」**没有任何一处**调用点把第三参写成 true —— '
+      + '那它写进去的远程数据会被 i18n 观察器翻译（歌名「深」→ "Dark"）。'
+      + '实测调用点：' + mine.map((c) => 'L' + c.line + ':' + c.third).join(' / '));
+    for (const c of mine) {
+      if (c.third === 'true') continue;
+      const ex = LOCAL_BRANCH_OK.find((e) => e.id === id && e.third === c.third);
+      if (ex) continue;
+      bad.push(id + ' L' + c.line + ' 第三参 = ' + c.third
+        + '（' + c.receiver + '）');
+    }
+  }
+  assert.deepEqual(bad, [],
+    '以下调用点往「远程容器」写内容却没有声明远程（第三参必须是 true）：\n  '
+    + bad.join('\n  ')
+    + '\n\n远程数据被当成界面文案去查词典的后果：英文界面里歌手名「深」变成 '
+    + '"Dark"、分类名「流行」变成 "Pop"。\n'
+    + '如果某个 false 确实是「同一容器里写本地占位」的分支，'
+    + '在 LOCAL_BRANCH_OK 里登记它并写清理由 —— 那条名单本身也是判据的一部分。');
+
+  /* ---- 另一套保护机制：innerHTML 写的远程容器 ---- */
+  /*
+   * 函数体用本文件顶部那个 extractFunctionBody（按大括号配平）来摘 ——
+   * 它已经在本模块作用域里，直接用即可。
+   */
+  /*
+   * SKIP_SEL 的原文（从 i18n.js 里取出那份字符串，不是复制一份）——
+   * 「模板类名在名单里」这件事必须问**真实现**，不能靠测试自己再写一遍清单。
+   */
+  const skipSelMatch = /(?:const|let|var)\s+SKIP_SEL\s*=\s*\[([\s\S]*?)\]\.join/.exec(I18N_JS);
+  assert.ok(skipSelMatch, '找不到 SKIP_SEL 的定义 —— i18n.js 的结构变了，请同步本用例');
+  const SKIP_SEL_SRC = skipSelMatch[1];
+
+  const mechBad = [];
+  for (const [id, fnName, cls, why] of INNERHTML_REMOTE) {
+    const body = extractFunctionBody(APP_JS, 'function ' + fnName + '(')
+      || extractFunctionBody(APP_JS, 'async function ' + fnName + '(');
+    assert.ok(body, '抽不到模板函数 ' + fnName + ' —— 它被改名/挪走了。'
+      + '「' + id + '」的保护完全依赖它产出的 ' + cls + '，请同步本用例');
+    /*
+     * 「模板产出这个类」的判据：把函数体里每个 class 属性的**值**取出来，
+     * 按空白切成 token，看有没有一个 token 等于 cls 或以 cls 开头
+     * （模板里是 `class="row${isOn ? ' on' : ''}"`，token 是 `row${isOn`）。
+     *
+     * 为什么不能直接对函数体 `includes('.row')`：模板里写的是 class 属性值
+     * （没有前导点号），`includes('.row')` 永远不命中 —— 踩过一次，误报 3 条。
+     * 也不能用 `\brow\b` 之类的词边界：`c-card` 带连字符，
+     * 而 `class="ar-card"` 里的 card 会被 `\bcard\b` 误命中。
+     */
+    const produces = [...body.matchAll(/class="([^"]*)"/g)].some((cm) =>
+      cm[1].split(/\s+/).some((tok) => tok === cls || tok.startsWith(cls + '$')));
+    if (!produces) {
+      mechBad.push(id + '：模板函数 ' + fnName + ' 不再产出 class="' + cls
+        + '…"（' + why + '）');
+      continue;
+    }
+    /* 类名还必须真的在 SKIP_SEL 里 —— 模板对了但名单被删也会漏 */
+    if (!SKIP_SEL_SRC.includes('.' + cls)) {
+      mechBad.push(id + '：.' + cls + ' 已不在 SKIP_SEL 里（' + why + '）');
+    }
+  }
+  /*
+   * arIntro 单独一条：它不是靠模板类名，而是容器自己挂 data-i18n-skip，
+   * 且逐段用 createTextNode 写入（不拼 innerHTML，避开 XSS 与取样）。
+   */
+  const arIntroBody = extractFunctionBody(APP_JS, 'function renderArIntro(');
+  assert.ok(arIntroBody, '抽不到 renderArIntro —— 它被改名/挪走了');
+  if (!/setAttribute\('data-i18n-skip'/.test(arIntroBody)) {
+    mechBad.push('arIntro：不再显式挂 data-i18n-skip（歌手简介整段是上游文本）');
+  }
+  if (!/createTextNode/.test(arIntroBody)) {
+    mechBad.push('arIntro：不再用 createTextNode 写正文（会退回 innerHTML 拼串）');
+  }
+
+  assert.deepEqual(mechBad, [],
+    '以下 1.6.0 新增的 innerHTML 远程容器，保护机制不见了：\n  '
+    + mechBad.join('\n  ')
+    + '\n它们没有 setMaybeRemoteText 的第三参可查，保护靠「子元素模板命中 '
+    + 'SKIP_SEL」或「容器显式挂 data-i18n-skip」—— 一旦换成别的模板类名'
+    + '（比如把 .row 改成 .track-row），剪枝就失效，英文界面里歌名会被翻成词典词。');
+
+  /* ---- 反向自证②：例外条目必须仍然存在且内容吻合 ---- */
+  for (const ex of LOCAL_BRANCH_OK) {
+    assert.ok(calls.some((c) => c.id === ex.id && c.third === ex.third),
+      'LOCAL_BRANCH_OK 里登记的例外「' + ex.id + ' 第三参 = ' + ex.third
+      + '」在源码里找不到了 —— 产品已经改了形状（比如 H-7 之后 arSub 不再有 '
+      + 'false 分支），对应例外必须删掉，否则它会变成一张「以后有人把 true 改成 '
+      + 'false 也照样放行」的空头支票。');
+  }
+});
+
+test('H-3 分类 chip 条的两个渲染函数都必须给分类名挂 data-i18n-skip', {
+  skip: SKIP_JSDOM ? '找不到 jsdom' : false,
+}, async () => {
+  /*
+   * 分类名是**上游数据**，而且恰好就是词典词 —— en.js 里有
+   * "流行": "Pop" / "摇滚": "Rock" / "全部": "All"。所以这两条 chip 条
+   * （分类页 #catChips、曲库入口 #catHotChips）漏挂 skip 时，
+   * 英文界面会直接显示 "Pop / Rock / All"。实测过：未挂 skip 时
+   * jsdom 读回 ['Pop','Rock','All']，挂上后是原文。
+   *
+   * 判据跑**真实的渲染函数**（从 app.js 按大括号配平抽出，一行不改），
+   * 而不是 grep 源码里有没有 "data-i18n-skip" 字样 —— 后者会被注释骗过，
+   * 也分不清是哪个函数挂的。抽出后喂真分类名，交给真 i18n 观察器判定。
+   */
+  const APP_SRC = fs.readFileSync(path.join(ROOT, 'app', 'js', 'app.js'), 'utf8');
+  const fnCat = extractFunctionBody(APP_SRC, 'function renderCatChips(');
+  const fnHome = extractFunctionBody(APP_SRC, 'function renderHomeCategoryChips(');
+  assert.ok(fnCat, '抽不到 renderCatChips —— 函数被改名/挪走了，请同步本用例');
+  assert.ok(fnHome, '抽不到 renderHomeCategoryChips —— 同上');
+
+  const dom = makeI18nDom(
+    '<div class="chiprow" id="catChips"></div>'
+    + '<div class="chiprow" id="catHotChips" hidden></div>'
+  );
+  const w = dom.window;
+  const I = w.I18n;
+  I.setLang('en', true);
+  /* 词典前提：这三条不成立的话整条用例是空的（分类名本来就不会被翻） */
+  assert.equal(I.T('流行'), 'Pop', 'en.js 里没有「流行 → Pop」，用例前提不成立');
+  assert.equal(I.T('摇滚'), 'Rock', 'en.js 里没有「摇滚 → Rock」，用例前提不成立');
+
+  const $ = (sel) => w.document.querySelector(sel);
+  const TT = (s, vars) => I.T(s, vars);
+
+  /*
+   * 渲染函数用到的自由变量：$（查容器）、esc（转义）、TT（翻本地文案）、
+   * _catList / _catCur（分类页的数据与当前分类）。用 new Function 显式列形参，
+   * 产品哪天多借一个变量这里会 ReferenceError —— 比 eval 悄悄借到强。
+   */
+  const CATS = ['流行', '摇滚', '全部'];
+  const runCat = new Function('window', 'document', '$', 'esc', 'TT', '_catList', '_catCur',
+    'return ' + fnCat + '\nreturn renderCatChips;')(
+    w, w.document, $, (s) => String(s == null ? '' : s), TT, CATS, '流行');
+  const runHome = new Function('window', 'document', '$', 'esc', 'TT',
+    'return ' + fnHome + '\nreturn renderHomeCategoryChips;')(
+    w, w.document, $, (s) => String(s == null ? '' : s), TT);
+
+  runCat();
+  runHome(CATS);
+  await new Promise((r) => setTimeout(r, 100));
+
+  /*
+   * 只读**分类数据**那几颗（[data-cat]）。chip 条末尾的「全部分类」是本 App
+   * 的界面文案，走 TT('全部分类') 翻成 "All genres" 是**正确**行为 ——
+   * 把它一起算进来会让判据因为「该翻的翻了」而红。
+   */
+  const readChips = (id) => [...w.document.querySelectorAll('#' + id + ' .chip[data-cat]')]
+    .map((b) => b.textContent);
+  const gotCat = readChips('catChips');
+  const gotHome = readChips('catHotChips');
+
+  assert.deepEqual(gotCat, CATS,
+    '#catChips 里的分类名被翻译了（读回 ' + JSON.stringify(gotCat) + '）—— '
+    + 'renderCatChips 生成的 chip 必须挂 data-i18n-skip。'
+    + '分类名「流行 / 摇滚」正是词典词，英文界面下会变成 Pop / Rock。');
+  assert.deepEqual(gotHome, CATS,
+    '#catHotChips 里的分类名被翻译了（读回 ' + JSON.stringify(gotHome) + '）—— '
+    + 'renderHomeCategoryChips 生成的 chip 必须挂 data-i18n-skip');
 });

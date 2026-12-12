@@ -1,8 +1,8 @@
 # Code Review Report Archive
 
 This is the English translation of the Chinese archive in `../zh/` — the two trees map one to one.
-It contains Ripple's historical external code review reports from 1.0.0 to 1.4.5:
-14 formal reports, two raw per-module report directories, one Linux hands-on review,
+It contains Ripple's historical code review reports from 1.0.0 to 1.6.0:
+18 formal reports, two raw per-module report directories, one Linux hands-on review,
 and (from 1.4.5) a desktop field review together with its review reply.
 
 > **Version coverage**: 1.4.2 and 1.4.3 have no external review reports (those rounds were
@@ -19,6 +19,21 @@ and (from 1.4.5) a desktop field review together with its review reply.
 > files (the original report and the reply) are kept, because "the process of one side
 > admitting it was wrong" is worth more to read than "a list with the correct conclusions".
 > The data is in `docs/measurements/en/measurement-record_1.4.6.md`.
+>
+> 1.5.0 / 1.5.2 / 1.5.3 were **internal multi-reviewer rounds** (not external reviews);
+> 1.5.4 / 1.5.5 have no standalone review reports (those rounds were driven by on-device
+> feedback and self-review). 1.6.0 was covered by **four independent-context reviewers in
+> parallel** (front-end UI/CSS, interface layer, Android+desktop native, test guards /
+> i18n / docs), with the Lead re-verifying every item against source and running
+> reproducible experiments personally, plus one external review used for cross-validation.
+> The 1.6.0 report has 32 items: 3 blocker / 6 high / 9 medium / 10 low / 4 docs-tests-build.
+> What is most worth keeping from that round is the **guardrail quality** (22 of 24
+> mutation experiments produced a red test, and the assertions depend on no font, no
+> browser, no network and no timing) — set against the **three blockers** it also exposed
+> (the artist page's track rows are dead; "set to private" posts to a path that does not
+> exist upstream; the i18n meta-test is blind to the remote containers 1.6.0 added). The
+> latter two are the "all three ends changed to the same wrong path" / "new code stepped
+> outside an existing defence" shapes.
 
 ## First, Clarify What These Files Are
 

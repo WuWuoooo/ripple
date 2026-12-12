@@ -69,7 +69,28 @@ while IFS= read -r f; do
     # 症状辨识度很高：**单独跑必绿、全量跑偶发红**，而且红出来的数值
     # 正好等于展开态高度。1.5.0 发版时我把它当成「偶发噪声」放过去了，
     # 这次查清楚根因是并发资源竞争，不是产品问题，但也不能再留着重跑。
-    */desktop-ui-700.test.js|*/accordion-collapse-height.test.js) heavy+=("$f") ;;
+    # 1.6.0 第三轮：release-1.5.5.test.js 也进独占组。
+    #
+    # 它第 ⑤ 条要逐帧采「分组折叠收起」的中间帧（要求 ≥2 帧落在高度还在
+    # 收缩的区间）。rAF 在 headless Chrome 里会被节流，**机器负载越高帧越少**；
+    # 而它一直跑在并行段，与其它起 Chrome 的文件抢 CPU。
+    #
+    # 实测（2026-12-12）：单独跑 2/2 绿；全量跑连续 3 次都红，
+    # 失败信息是「没采到「高度正在收缩」的中间帧（0 帧）」——
+    # 也就是过渡还没推进就采完了，不是产品行为变了。
+    #
+    # 这与上面 accordion-collapse-height 记的是同一个根因（第 3 次复发），
+    # 所以按同一套办法处理：归进 heavy 组，串行独占跑。
+    #
+    # ⚠️ 1.6.0 代码审查 D-3 的复核结论：**归进 heavy 组并没有根治它**。
+    # heavy 组解决的是「跨文件抢 CPU」，而单文件内的 rAF 节流不受它影响 ——
+    # 审查实测在同一台机器上连续跑 3 次仍有 2 次红（基线 HEAD 上同样红，
+    # 所以不是 1.6.0 回归，但会让 1.6.0 的 CI 随机变红）。
+    #
+    # 真正的修法在那条用例内部（已改）：采样改成 rAF + setInterval 双通道，
+    # 判据从「帧数 >= 10」改成「首末帧时间跨度 >= 400ms」，采样不足时重试
+    # 最多 2 次。heavy 组保留 —— 两个手段各治一半，不互相替代。
+    */desktop-ui-700.test.js|*/accordion-collapse-height.test.js|*/release-1.5.5.test.js|*/real-browser-token.test.js) heavy+=("$f") ;;
     *) files+=("$f") ;;
   esac
 done < <(find tests -type f -name '*.test.js' | sort)
