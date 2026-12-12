@@ -84,6 +84,25 @@ function stripComments(src, opts) {
   return out;
 }
 
+
+/*
+ * YAML 专用去注释：**只删整行注释**，不碰引号。
+ *
+ * 为什么不能用上面的 stripComments({hash:true})：它把 ' 和 " 当字符串起点，
+ * 而 workflow 里到处都是 shell 片段（`if [ "$COUNT" -lt 7 ]`、
+ * `sed -n 's/...'`）—— 一个撇号就会让扫描器把后面几十行当成字符串吞掉，
+ * 于是 job 切分整体错位、断言拿到空字符串（本条第一版就踩了）。
+ *
+ * YAML 里 `#` 只有在行首（或空白后）才是注释，而行内 `#` 在引号里是正文。
+ * 按整行删是最省事且不会误伤的写法。
+ */
+function stripYamlComments(src) {
+  return src
+    .split('\n')
+    .map((line) => (/^\s*#/.test(line) ? '' : line))
+    .join('\n');
+}
+
 /* ============================================================
    ① 移动端的硬前提：入口必须来自 lib，且 crate-type 含 staticlib
    ============================================================
@@ -530,4 +549,56 @@ test('⑯ 两个 workflow 都必须能被 feat/ios-* 分支触发', () => {
       + '否则往 iOS 分支推送时这个 workflow 完全不触发，'
       + '表现为「推成功了但 Actions 里什么都没有」。');
   }
+});
+
+test('⑰ Rust 测试 job 必须先组装前端（generate_context! 编译期需要 dist/）', () => {
+  /* 用 YAML 专用的整行去注释 —— 理由见 stripYamlComments 的注释 */
+  const wf = stripYamlComments(read(WORKFLOW));
+
+  /*
+   * 这条是 1.6.1 在 CI 上真真实实踩到的坑，值得单独记：
+   *
+   * 1.6.0 及以前 `tauri::generate_context!()` 写在 main.rs（bin）里，
+   * 而 CI 的 Rust 测试 job 跑的是 `cargo test --lib` —— **bin 不参与编译**，
+   * 所以「测试 job 不需要组装前端」这个前提一直成立。
+   *
+   * 1.6.1 按官方移动端结构把入口搬进 lib.rs 之后，这条前提失效了：
+   * lib 里现在有 generate_context!()，它**编译期**就要读 frontendDist
+   * （默认 ../dist）。目录不存在 → proc macro panic：
+   *   "The `frontendDist` configuration is set to `../dist` but this path doesn't exist"
+   *
+   * 三个平台的 Rust 测试 job 一起红，而**本机测不出来** —— 因为本机
+   * desktop/dist/ 是之前构建留下的、恰好存在。这正是「本机能跑 ≠ CI 能跑」。
+   *
+   * 修法不是把 generate_context 塞进 cfg(test) 绕过去（那是掩盖依赖），
+   * 而是在测试前组装前端 —— Context 本来就是三端共用的真实依赖。
+   *
+   * 变异方向：删掉 test job 里的组装步骤，本条红。
+   */
+  /*
+   * ⚠️ `\s+` 里的 \s 会匹配**换行**，所以 `search(/^\s+test:/m)` 会把锚点
+   * 定在 job 名字前面好几个空行的开头 —— 而从那个位置开始切，
+   * 切出来的前 7 个字符全是换行，后面一截反而被切给了下一个 job
+   * （本条第一版就是这样拿到空字符串、误报「没有 build-frontend.sh」的）。
+   * 所以这里用 `[ \t]+`（不含换行），锚点才真正落在 job 名字那一行。
+   */
+  const testAt = wf.search(/^[ \t]+test:[ \t]*$/m);
+  assert.ok(testAt >= 0, '找不到 test job');
+  const nextJob = wf.slice(testAt + 6).search(/^[ \t]{2}[a-z][a-z-]*:[ \t]*$/m);
+  const testJob = wf.slice(testAt, nextJob > 0 ? testAt + 6 + nextJob : undefined);
+  assert.ok(testJob.includes('cargo test'),
+    '切出来的 test job 片段里没有 cargo test —— job 切分逻辑坏了');
+
+  assert.match(testJob, /build-frontend\.sh/,
+    'test job 必须跑 desktop/build-frontend.sh —— lib.rs 里的 generate_context!() '
+    + '编译期要读 frontendDist（../dist），目录不存在会 proc macro panic。'
+    + '1.6.1 在 CI 上三个平台一起红过，而本机因为 dist/ 恰好存在而没发现。');
+  assert.match(testJob, /setup-node/,
+    'test job 需要 node —— build-frontend.sh 用 scripts/strip-comments.js 处理前端');
+
+  /* 顺序：组装必须在 cargo test 之前，否则等于没装 */
+  const buildIdx = testJob.indexOf('build-frontend.sh');
+  const cargoIdx = testJob.indexOf('cargo test');
+  assert.ok(cargoIdx > buildIdx,
+    '组装前端必须在 cargo test **之前** —— 反过来跑，编译时 dist/ 还不存在，照样 panic');
 });

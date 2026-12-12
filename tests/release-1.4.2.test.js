@@ -36,7 +36,18 @@ const APP_JS = read('app', 'js', 'app.js');
 const I18N = read('app', 'js', 'i18n.js');
 const EN_JS = read('app', 'js', 'lang', 'en.js');
 const BRIDGE = read('desktop', 'bridge.js');
-const MAIN_RS = read('desktop', 'src-tauri', 'src', 'main.rs');
+/*
+ * 原生层全部 Rust 源码（拼接）。理由同 release-1.4.1.test.js 同名常量：
+ * 1.6.1 把 main.rs 拆成 lib/app/lyric/main 四个文件，而本文件下面
+ * L-3 那条判据查的 prefer_opaque 现在住在 lyric.rs。
+ * 读整个原生层才不会让「重构挪文件」把历史护栏撞红。
+ */
+const NATIVE_RS = ['lib.rs', 'app.rs', 'lyric.rs', 'main.rs']
+  .map((f) => {
+    try { return read('desktop', 'src-tauri', 'src', f); } catch (e) { return ''; }
+  })
+  .join('\n');
+const MAIN_RS = NATIVE_RS;
 const NETEASE_RS = read('desktop', 'src-tauri', 'src', 'netease.rs');
 const SERVER_JS = read('server.js');
 const NETEASE_JAVA = read('android', 'app', 'src', 'main', 'java', 'com', 'ripple', 'app',
@@ -756,7 +767,7 @@ test('M-5：当前版本 CHANGELOG 里的测试数字必须与仓库实际一致
     return n + (body.match(/^test\(/gm) || []).length;
   }, 0);
 
-  const rustFiles = ['audio_capture.rs', 'i18n.rs', 'lib.rs', 'main.rs', 'netease.rs', 'weapi.rs'];
+  const rustFiles = ['app.rs', 'audio_capture.rs', 'i18n.rs', 'lib.rs', 'lyric.rs', 'main.rs', 'netease.rs', 'weapi.rs'];
   const rustTotal = rustFiles.reduce((n, f) => {
     const body = fs.readFileSync(path.join(ROOT, 'desktop', 'src-tauri', 'src', f), 'utf8');
     return n + (body.match(/#\[test\]/g) || []).length;

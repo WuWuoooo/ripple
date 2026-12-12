@@ -101,6 +101,25 @@ jobs:
         with:
           workspaces: desktop/src-tauri
 
+      # 测试对象是 weapi / netease 这些纯逻辑模块，但**lib 里还有
+      # generate_context!()** —— 它在编译期就要读 frontendDist（默认 ../dist），
+      # 目录不存在会直接 proc macro panic：
+      #   "The `frontendDist` configuration is set to `../dist` but this path doesn't exist"
+      #
+      # 1.6.0 及以前这段代码在 main.rs（bin），`cargo test --lib` 不编译 bin，
+      # 所以「测试 job 不需要前端」一直成立。1.6.1 按官方移动端结构把入口搬进
+      # lib 之后，这条前提失效了 —— CI 三个平台一起红，而本机因为 dist/ 是
+      # 之前构建留下的、恰好存在，所以测不出来。这正是「本机能跑 ≠ CI 能跑」。
+      #
+      # 修法不是让测试绕过（把 generate_context 挪进 cfg(test) 之类的 hack），
+      # 而是**先组装前端**：Context 本来就是三端共用的真实依赖。
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - name: 组装前端（generate_context! 编译期需要 dist/）
+        run: bash desktop/build-frontend.sh
+
       # 只测 weapi / netease 这两个纯逻辑模块：
       # 它们不依赖 webview，能在任何平台上跑，是「加密对不对」的核心。
       - name: cargo test

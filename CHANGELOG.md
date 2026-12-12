@@ -87,10 +87,10 @@ iDroid 的校验函数只查三件事：有 arm64 slice、文件未被截断、�
 
 ### 版本与测试
 
-- JS 测试 **694 → 710** 条（本轮只改桌面端与原生层，没有新增 JS 用例；新增的护栏见下）
+- JS 测试 694 → **711** 条（本轮只改桌面端与原生层；新增 16 条护栏见下）
 - Rust 单测 **38** 条（`cargo test --lib` 全绿）
 - Java 测试 **32** 条
-- 新增护栏 `release-1.6.1.test.js` 共 **16** 条，其中 5 条做过变异验证（删 `staticlib`、去 `mobile_entry_point`、`platform` 写回 `'desktop'`、门槛改回 6 —— 逐条确认变红后才算数）。钉住：重构后的文件结构、`crate-type` 含 `staticlib`、`mobile_entry_point` 在 lib、命令表按 cfg 开合、CI 的 iOS job 形状、IPA 必须进 Release 收拢、产物门槛涨到 7、`platform` 不许写死、`isDesktopShell` 与 `isNativeNonAndroidShell` 不许合并、`Info.ios.plist` 必须有 `NSMicrophoneUsageDescription`（缺了 iOS 申请麦克风会**直接终止进程**）
+- 新增护栏 `release-1.6.1.test.js` 共 **17** 条，其中 6 条做过变异验证（删 `staticlib`、去 `mobile_entry_point`、`platform` 写回 `'desktop'`、门槛改回 6 —— 逐条确认变红后才算数）。钉住：重构后的文件结构、`crate-type` 含 `staticlib`、`mobile_entry_point` 在 lib、命令表按 cfg 开合、CI 的 iOS job 形状、IPA 必须进 Release 收拢、产物门槛涨到 7、`platform` 不许写死、`isDesktopShell` 与 `isNativeNonAndroidShell` 不许合并、`Info.ios.plist` 必须有 `NSMicrophoneUsageDescription`（缺了 iOS 申请麦克风会**直接终止进程**）
 
 ## 1.6.0 — 第三十个版本
 

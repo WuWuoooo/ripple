@@ -35,7 +35,28 @@ const read = (...p) => fs.readFileSync(path.join(ROOT, ...p), 'utf8');
 
 const APP_JS = read('app', 'js', 'app.js');
 const NET_EASE = read('app', 'js', 'netease.js');
-const MAIN_RS = read('desktop', 'src-tauri', 'src', 'main.rs');
+/*
+ * 原生层的**全部** Rust 源码（拼接）。
+ *
+ * ===== 为什么不再只读 main.rs（1.6.1 重构）=====
+ *
+ * 1.6.1 按 Tauri 官方移动端结构把 2030 行的 main.rs 拆成了四个文件：
+ *   lib.rs（组装 + run）、app.rs（三端共用命令）、lyric.rs（桌面歌词窗）、
+ *   main.rs（12 行，只调 run）。
+ *
+ * 本文件下面几条判据查的是「原生层里有没有这段逻辑」（prefer_opaque /
+ * linux_has_compositor 的降级），那段逻辑现在住在 lyric.rs。写死 main.rs
+ * 会让这些历史护栏在重构时**毫无征兆地变红** —— 而它们要守的事实并没有变。
+ *
+ * 所以改成读整个原生层：判据仍然有效，且以后再怎么挪文件都不用改这里。
+ * ⚠️ 不要退回去写死单个文件名 —— 那正是「判据跟着实现位置漂移」的老毛病。
+ */
+const NATIVE_RS = ['lib.rs', 'app.rs', 'lyric.rs', 'main.rs']
+  .map((f) => {
+    try { return read('desktop', 'src-tauri', 'src', f); } catch (e) { return ''; }
+  })
+  .join('\n');
+const MAIN_RS = NATIVE_RS;
 const NETEASE_RS = read('desktop', 'src-tauri', 'src', 'netease.rs');
 const LYRIC_HTML = read('desktop', 'lyric.html');
 const SERVER_JS = read('server.js');
@@ -843,7 +864,7 @@ test('窗口按钮容器必须从 --safe-t 起算，与页面顶栏共用同一�
 });
 
 test('Linux 上探测不到合成器时必须降级为不透明歌词窗', () => {
-  const rs = stripComments(read('desktop', 'src-tauri', 'src', 'main.rs'));
+  const rs = stripComments(NATIVE_RS);   /* 1.6.1：原生层已拆成四个文件，见上方 NATIVE_RS 注释 */
 
   /*
    * 本轮实机测试抓到：Xvfb（没有 compositor）上歌词窗是一块黑板。
