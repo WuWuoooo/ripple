@@ -509,3 +509,25 @@ test('⑮ iOS 不从 Info.plist 塞 scene 配置（单窗口应用，歌词窗�
     + '本项目在 iOS 上是单窗口（歌词窗是 desktop-only），加了 scene 配置'
     + '只会增加维护面，不会带来任何功能。');
 });
+
+test('⑯ 两个 workflow 都必须能被 feat/ios-* 分支触发', () => {
+  /*
+   * 这条防的是「推上去了，但 CI 一次都没跑」。
+   * 1.6.1 的分支叫 feat/ios-1.6.1，而两个 workflow 原来的分支过滤里只有
+   * feat/desktop-*。不补的话：push 成功、远程有分支、看起来一切正常，
+   * 但 desktop / build 两个 workflow 都不会被触发 ——
+   * 用户去 Actions 页面看到的是一片空白，而不是红。
+   *
+   * 变异方向：删掉任一 workflow 的 feat/ios-* 触发，本条红。
+   */
+  for (const [label, file] of [
+    ['desktop-build.yml', '.github/workflows/desktop-build.yml'],
+    ['build.yml', '.github/workflows/build.yml'],
+  ]) {
+    const wf = stripComments(read(file), { hash: true });
+    assert.match(wf, /feat\/ios-\*/,
+      `${label} 的 push.branches 必须有 'feat/ios-*' —— `
+      + '否则往 iOS 分支推送时这个 workflow 完全不触发，'
+      + '表现为「推成功了但 Actions 里什么都没有」。');
+  }
+});

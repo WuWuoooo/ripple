@@ -10,6 +10,9 @@ on:
       # 推 8 次 CI 一次都不会验证 Android 还能不能编译。
       # 加上它以后，"桌面端没有破坏 Android" 才是一个被机器守住的结论。
       - 'feat/desktop-*'
+      # 同理：iOS 分支也要跑 Android 检查 —— 它改的是原生层与共享前端，
+      # 而 Android 完全依赖共享前端（app/）与自己的 Java 壳。
+      - 'feat/ios-*'
   pull_request:
   workflow_dispatch:
 

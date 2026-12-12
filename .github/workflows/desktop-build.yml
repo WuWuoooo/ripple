@@ -26,6 +26,11 @@ on:
       - main
       - feat/desktop-tauri
       - feat/desktop-*
+      # 1.6.1 起 iOS 包也在本 workflow 里产出（独立 ios job），
+      # 所以桌面/移动端的分支约定统一成 feat/desktop-* 与 feat/ios-*。
+      # 不加这条的话，推 feat/ios-1.6.1 不会触发任何打包 —— 看起来「推上去了」，
+      # 实际 CI 一次都没跑。
+      - feat/ios-*
     paths:
       - 'desktop/**'
       - 'app/**'

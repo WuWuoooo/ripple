@@ -80,10 +80,10 @@ At the same time the "Android-only" criterion was split out of `isDesktopShell()
 
 ### Version and tests
 
-- JS tests **694 → 709** (this round only touched the desktop and native layers; the new guards are listed below)
+- JS tests **694 → 710** (this round only touched the desktop and native layers; the new guards are listed below)
 - Rust unit tests **38** (`cargo test --lib`, all green)
 - Java tests **32**
-- New guard file `release-1.6.1.test.js`, **15** tests, four of them mutation-verified (removing `staticlib`, dropping `mobile_entry_point`, hard-coding `platform` back to `'desktop'`, lowering the threshold back to 6 — each was confirmed red before being trusted). They pin: the post-restructure file layout, `crate-type` containing `staticlib`, `mobile_entry_point` living in the lib, the command table opening per cfg, the shape of the CI iOS job, the IPA being collected into the Release, the artifact-count threshold rising to 7, `platform` not being hard-coded, `isDesktopShell` / `isNativeNonAndroidShell` staying separate, and `Info.ios.plist` carrying `NSMicrophoneUsageDescription` (without it, requesting the microphone on iOS **terminates the process**)
+- New guard file `release-1.6.1.test.js`, **16** tests, five of them mutation-verified (removing `staticlib`, dropping `mobile_entry_point`, hard-coding `platform` back to `'desktop'`, lowering the threshold back to 6, dropping the `feat/ios-*` trigger — each was confirmed red before being trusted). They pin: the post-restructure file layout, `crate-type` containing `staticlib`, `mobile_entry_point` living in the lib, the command table opening per cfg, the shape of the CI iOS job, the IPA being collected into the Release, the artifact-count threshold rising to 7, `platform` not being hard-coded, `isDesktopShell` / `isNativeNonAndroidShell` staying separate, and `Info.ios.plist` carrying `NSMicrophoneUsageDescription` (without it, requesting the microphone on iOS **terminates the process**)
 
 ## 1.6.0 — Thirtieth Version
 
