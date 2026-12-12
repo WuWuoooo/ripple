@@ -158,7 +158,8 @@ Android.
 |---|---|---|
 | System tray / SMTC / MPRIS media controls | Not done | Each platform needs its own native API; significant work |
 | System notifications | Not done | Same; `notify()` always returns `false`, so the frontend takes its fallback path |
-| macOS build | Not shipped | CI can build it, but an unsigned bundle is blocked by Gatekeeper; double-clickable needs an Apple Developer account ($99/yr) + notarisation, and it cannot be verified on this machine |
+| iOS separate lyric window | Not done | iOS forbids one app drawing a floating window over another (not "we did not request it" — there is no such permission). Lyrics still show on the player page |
+| iOS "open external link" | Not done | Needs `UIApplication.openURL`, which means tauri-plugin-opener or hand-written objc2; the command is not registered on iOS and the call site catches, so it fails silently |
 
 > D-11 (review report, 1.3.4): this section used to say "nothing at present that
 > should exist but doesn't", while the same document listed "media controls (to do)"
@@ -362,6 +363,7 @@ Far faster than push-and-pray.
 | Windows | `.exe` (NSIS) | Installer wizard |
 | macOS | `.dmg` | Apple Silicon; mount and drag `Ripple.app` into Applications |
 | macOS | `.tar.gz` | Contains `Ripple.app`; for environments with no DMG mount |
+| iOS | `.ipa` | arm64, **unsigned**; install with iDroid **v0.6+** (see below) |
 
 `tar.gz` / `zip` are not native Tauri formats; CI generates them after bundling.
 They contain only the executable plus a README, **with no runtime bundled**
@@ -400,11 +402,48 @@ arm64 only: there is no Intel hardware to verify on. A universal build would nee
 `lipo` to merge two sets of artifacts and the Intel half would be equally unverified,
 which conflicts with the "don't ship unverified artifacts" principle.
 
+### iOS (from 1.6.1): the same Tauri shell, a third target
+
+An iOS build is not "add a target". It first requires restructuring to Tauri's official
+mobile layout:
+
+| Requirement | State at 1.6.0 | Consequence |
+|---|---|---|
+| Entry symbol from **lib** (`#[cfg_attr(mobile, tauri::mobile_entry_point)]`) | everything in `main.rs` (a bin) | the CLI cannot find `start_app`; the Xcode project has nothing to link |
+| `[lib] crate-type` includes `staticlib` | only `cdylib` + `rlib` | the CLI reports "Library not found … has staticlib" |
+
+So `main.rs` became three files: `lib.rs` (assembly + `run()`), `app.rs` (commands shared
+by all platforms), `lyric.rs` (the desktop-only lyric window, `#[cfg(desktop)]`). This is a
+**hard mobile requirement**, not a style preference.
+
+**Why the IPA is unsigned, and why unsigned still works**:
+
+- no Apple Developer account means no certificate and no provisioning profile;
+- `tauri ios build --no-sign` never runs `xcodebuild -exportArchive`; it zips the `.app`
+  out of the `.xcarchive` into `Payload/xxx.app` itself (tauri-cli's `build.rs` plus
+  `create_ipa()`), so this path needs no certificate, no team and no `ExportOptions.plist`;
+- the install side uses [iDroid](https://github.com/tiann/iDroid), which since **v0.6**
+  **adds an ad-hoc signature itself** to unsigned arm64 binaries at install time
+  (PR #543). On v0.5 and earlier the app installs and then crashes on launch.
+
+**Known limitation**: unsigned means no entitlements, and the keychain is unreadable
+under iDroid (issue #891 is still open). Ripple does not use the keychain for login
+state, so it is unaffected in practice.
+
+**One piece of wrong knowledge to correct**: do not write "Tauri mobile has no
+multi-window". Since **2.11.0** mobile supports multiple windows (Android Activity
+Embedding / iOS scenes) and `WebviewWindowBuilder` / `get_webview_window` /
+`scale_factor()` all work there. iOS has no separate lyric window because that window's
+shape depends on `transparent` / `always_on_top` and other `#[cfg(desktop)]`-only APIs,
+plus iOS forbids floating a window over other apps — the reasoning is in the
+`lyric.rs` file header.
+
 ## Current CI status (verified working)
 
 | Gate | Content | Result |
 |---|---|---|
 | Rust unit tests | Linux + Windows + **macOS** matrix, weapi known-answer vectors | Pass |
+| iOS packaging | separate job: `tauri ios init` + `build --no-sign` → unsigned IPA | Pending first real run |
 | Frontend assembly | bridge.js injection point, sw.js exclusion, syntax check | Pass |
 | Bundling | Linux-x64 (deb/appimage/tar.gz) + Windows-x64 (nsis/zip) + macOS-arm64 (dmg/tar.gz) | Pass (macOS pending first real run) |
 

@@ -415,6 +415,149 @@ jobs:
             echo "[→ Artifacts 列表](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
           } >> "$GITHUB_STEP_SUMMARY"
 
+  # ================= iOS：按 Tauri 官方流程出未签名 IPA =================
+  #
+  # 为什么单独一个 job，而不是塞进上面的 bundle matrix：
+  #   两者产物路径与命令**完全不同** —— bundle 走 `cargo tauri build`
+  #   （桌面 bundler：deb/AppImage/nsis/dmg），iOS 走 `tauri ios init` +
+  #   `tauri ios build`（Xcode 工程 + .xcarchive + IPA）。放进同一矩阵会让
+  #   「打包（macOS）」那一步在 iOS 条目上一起跑，两条路径互相打架。
+  #
+  # ===== 为什么是未签名，以及未签名为什么能用（实测结论，别想当然）=====
+  #
+  #   · 没有 Apple Developer 账号 → 没证书、没描述文件，签名这条走不通；
+  #   · `tauri ios build --no-sign` 在 tauri-cli 2.13.0 的实现
+  #     （crates/tauri-cli/src/mobile/ios/build.rs）里：给 xcodebuild 传
+  #     CODE_SIGNING_REQUIRED=NO / CODE_SIGNING_ALLOWED=NO / CODE_SIGN_IDENTITY=""
+  #     （cargo-mobile2 的 apple/target.rs:186-199），然后**不走 xcodebuild
+  #     -exportArchive**，而是自己用 Rust 的 zip 把 .xcarchive 里的 .app
+  #     打成 Payload/xxx.app 的 IPA（build.rs:530-546 + create_ipa()）。
+  #     这条路径不需要证书、不需要 DEVELOPMENT_TEAM、不需要 ExportOptions.plist。
+  #   · 用户侧用 iDroid（在 Android 上原生跑 iOS 的项目）安装。iDroid v0.6 起
+  #     在安装时会对未签名 arm64 Mach-O **自动补 ad-hoc 签名**
+  #     （guest/installer/idroid-installd.m 的 adhoc_sign_file()，PR #543）；
+  #     v0.5 及更早会「装得上但启动崩在 dyld: missing code signature」。
+  #     所以 README 里要写明「需要 iDroid ≥ v0.6」。
+  #
+  # ===== 已知限制（必须写进 README，不装作完整）=====
+  #   · 未签名 = 没有 entitlements。这类构建在 iDroid 里读不到 keychain
+  #     （errSecMissingEntitlement -34018）。Ripple 的登录态存在自己的配置目录
+  #     里、不走 keychain，所以不受影响 —— 但这条要写下来，别让后来的人
+  #     在真机上查半天。
+  #   · iOS 上不存在「跨 App 浮窗」，所以没有桌面端那种独立歌词窗；
+  #     歌词仍在播放页内显示（对应命令在 iOS 上不注册，前端自动降级）。
+  ios:
+    name: 打包（iOS-arm64 · 未签名 IPA）
+    needs: [frontend]
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri
+
+      # xcodegen 是 `tauri ios init` 的硬前置：它负责把 project.yml 生成
+      # Xcode 工程（tauri-cli/src/mobile/ios/project.rs 里无条件调用）。
+      # GitHub 的 macOS runner 预装了 CocoaPods 但**没有** xcodegen，
+      # 而 tauri-cli 自带的自动安装会在 CI 里走 brew reinstall，容易超时；
+      # 显式装一次更可控。
+      - name: 安装 xcodegen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      # 先确认 Xcode 与 iPhoneOS SDK 真的可用 —— 后面 tauri 会跑
+      # `xcrun --sdk iphoneos --show-sdk-path`，缺了会直接失败。
+      # 在这里单独一步探明，报错比它在 cargo 输出里更能定位。
+      - name: 校验 Xcode 与 iPhoneOS SDK
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: 组装前端
+        run: bash desktop/build-frontend.sh
+
+      - name: 安装 tauri-cli
+        run: |
+          cargo install tauri-cli --version "^2" --locked || cargo install tauri-cli --version "^2"
+
+      # 官方流程第 1 步：初始化 iOS 工程（生成 gen/apple/ 下的 Xcode 工程）。
+      # --ci 跳过所有交互式提问（它等价于 non_interactive，不是「以 CI 身份运行」）。
+      - name: tauri ios init
+        working-directory: desktop/src-tauri
+        env:
+          CI: "true"
+        run: cargo tauri ios init --ci --verbose
+
+      # 官方流程第 2 步：出 IPA。--no-sign 见 job 头部的长注释。
+      - name: tauri ios build（未签名）
+        working-directory: desktop/src-tauri
+        env:
+          CI: "true"
+          # 显式声明「不签名」，避免 tauri 去找钥匙串里的证书。
+          TAURI_SIGNING_PRIVATE_KEY: ''
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+        run: |
+          cargo tauri ios build --no-sign --verbose --target aarch64
+          echo "=== 产物 ==="
+          find gen/apple -name '*.ipa' -exec ls -lh {} \; 2>/dev/null || true
+
+      # 把 IPA 收拢到工作区根，和桌面端产物同样的取用习惯
+      - name: 收拢 IPA
+        shell: bash
+        run: |
+          set -e
+          VN=$(sed -n 's/.*"versionName"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' version.json | head -1)
+          IPA=$(find desktop/src-tauri/gen/apple -name '*.ipa' -type f | head -1)
+          if [ -z "$IPA" ]; then
+            echo "::error::没找到 IPA —— tauri ios build 没有产出物"
+            find desktop/src-tauri/gen -maxdepth 4 -type d | head -40
+            exit 1
+          fi
+          echo "找到 IPA: $IPA"
+          cp "$IPA" "Ripple-${VN}-ios-arm64.ipa"
+          ls -lh "Ripple-${VN}-ios-arm64.ipa"
+          # 打印一份结构清单进日志，便于事后核对（不是签名包也要能看出
+          # Payload/ 里确实有 .app 和可执行文件）
+          unzip -l "Ripple-${VN}-ios-arm64.ipa" | head -30
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ripple-desktop-ios-arm64
+          path: Ripple-*-ios-arm64.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 写入 Job 摘要
+        shell: bash
+        run: |
+          {
+            echo "## Ripple · iOS-arm64（未签名 IPA）"
+            echo ""
+            echo "> 这是**未签名**的 IPA，用 iDroid（Android 上原生跑 iOS 的项目）安装。"
+            echo "> 需要 iDroid **v0.6 或更新**：v0.6 起安装时会给未签名二进制自动补 ad-hoc 签名。"
+            echo "> v0.5 及更早会「装得上但一点开就闪退」，不是包坏了。"
+            echo ""
+            echo "### 已知限制"
+            echo ""
+            echo "- 未签名 → 没有 entitlements → 读不到 keychain（Ripple 不走 keychain，无影响）"
+            echo "- iOS 不允许跨 App 浮窗，所以没有桌面端那种独立歌词窗；歌词仍在播放页内"
+            echo ""
+            echo "[→ Artifacts 列表](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # ================= 发布到 GitHub Release =================
   #
   # 只有在 main 分支上手动 dispatch 才会发布。
@@ -426,7 +569,7 @@ jobs:
   #   写资产，并发冲突。这里用一个 job 把所有产物下载齐、一次性上传。
   release:
     name: 发布三端 Release
-    needs: [bundle]
+    needs: [bundle, ios]
     if: github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-22.04
     permissions:
@@ -494,6 +637,10 @@ jobs:
           mkdir -p release
           # 先收工作区根上的便携包（bundle job 用 $GITHUB_WORKSPACE 生成）
           cp -v dist/Ripple-*.tar.gz dist/Ripple-*.zip release/ 2>/dev/null || true
+          # iOS 的 IPA 也落在 artifact 根上（ios job 用 $GITHUB_WORKSPACE 命名）。
+          # 单独一行而不是并进上面那条通配：ipa 从 1.6.1 才开始有，
+          # 合并写会让「以前没有 ipa」的那几个版本看起来像漏收了。
+          cp -v dist/Ripple-*.ipa release/ 2>/dev/null || true
           # 再递归捞 bundle 目录里的真正安装包（deb / AppImage / nsis）
           #
           # ⚠️ 1.4.1 修的：这里必须排除 bundle/appimage/tools/。
@@ -525,13 +672,15 @@ jobs:
           ls -lh release/ || true
           COUNT=$(find release -maxdepth 1 -type f | wc -l)
           echo "文件数：$COUNT"
-          # 少于 5 个说明有平台没产物，别静默发一个残缺的 Release
-          # 1.6.0：macOS 加入后预期 7 个
-          # （apk / linux tar.gz / windows zip / deb / AppImage / exe / dmg）。
-          # 门槛设 6 而不是 7：某个平台临时挂了还没到「必须拦住」的程度，
-          # 但比 5 更能暴露「macOS 那趟整个没产物」这种新问题。
-          if [ "$COUNT" -lt 6 ]; then
-            echo "::error::产物只有 $COUNT 个，预期至少 6 个（apk/linux tar.gz/windows zip/deb/AppImage/exe/dmg）。请检查上一步的收拢日志。"
+          # 少于预期说明有平台没产物，别静默发一个残缺的 Release
+          # 1.6.1：iOS 加入后预期 8 个
+          # （apk / linux tar.gz / windows zip / deb / AppImage / exe / dmg / ipa）。
+          # 门槛设 7 而不是 8：某个平台临时挂了还没到「必须拦住」的程度，
+          # 但比 7→6 更能暴露「新加的 iOS 那趟整个没产物」这种新问题。
+          # ⚠️ 这个数字必须跟着平台数涨 —— 门槛不涨，新平台静默丢产物就是绿的
+          # （1.6.0 加 macOS 时就是这个坑：门槛还是 5 的话 dmg 全丢也测不出来）。
+          if [ "$COUNT" -lt 7 ]; then
+            echo "::error::产物只有 $COUNT 个，预期至少 7 个（apk/linux tar.gz/windows zip/deb/AppImage/exe/dmg/ipa）。请检查上一步的收拢日志。"
             exit 1
           fi
 
@@ -564,6 +713,7 @@ jobs:
             ls -1 release/ | sed 's/^/| | `&` |/'
             echo ""
             echo "> 桌面端为未签名包，用户侧需要在系统提示里手动放行。"
+            echo "> IPA 同样未签名：用 iDroid **v0.6+** 安装（v0.6 起会给未签名二进制自动补 ad-hoc 签名）。"
             echo ""
             echo "[→ Release](https://github.com/${{ github.repository }}/releases/tag/${{ steps.meta.outputs.tag }})"
           } >> "$GITHUB_STEP_SUMMARY"

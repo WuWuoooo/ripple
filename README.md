@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>macOS arm64</b> · <b>浏览器 / PWA</b>
+  <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>macOS arm64</b> · <b>iOS arm64</b> · <b>浏览器 / PWA</b>
   <br>
   <b>APK 0.62 MB</b> · <b>无 Gradle</b> · <b>无 AndroidX</b> · <b>MIT</b>
 </p>
@@ -23,7 +23,7 @@
 
 **Ripple（涟漪）是一个第三方网易云音乐客户端**，支持登录自己的账号，界面是自绘的液态玻璃风格。
 
-三端共用同一个前端：**Android App（0.62 MB）· 浏览器 / PWA · 桌面端（Windows / Linux / macOS）**。
+同一个前端跑在四种壳里：**Android App（0.62 MB）· 浏览器 / PWA · 桌面端（Windows / Linux / macOS）· iOS（IPA，未签名）**。
 
 > 在线内容走网易云**真实 weapi 协议**（AES-128-CBC 双层 + textbook RSA），
 > 不是抓公开接口凑合 —— 所以搜索、歌单、每日推荐、我喜欢的表现和官方一致。
@@ -105,6 +105,31 @@
 > 桌面端没有通知栏媒体控制与系统托盘（计划做 MPRIS / SMTC）。
 > macOS 版只出 arm64（Intel 机器没有条件验证）。
 > 完整对照表见 [desktop/README.md](desktop/README.md)。
+
+### iOS（IPA，未签名）
+
+同样在 **[Releases](../../releases)** 里，文件名是 `Ripple-x.y.z-ios-arm64.ipa`。
+
+安装需要一个能在 Android 上原生跑 iOS 的环境 —— 本项目验证用的是
+**[iDroid](https://github.com/tiann/iDroid)**，**要求 v0.6 或更新**：
+
+> **为什么必须 v0.6**：这个 IPA **没有代码签名**（没有 Apple Developer 账号）。
+> iDroid v0.6 起在安装时会给未签名的二进制**自动补一个 ad-hoc 签名**，
+> 所以能装、能启动。v0.5 及更早的行为是「装得上，但一点开就闪退」——
+> 那不是包坏了，是 dyld 拒绝加载没有签名的二进制。
+
+> **为什么不做签名**：iOS 应用要真签名，需要 99 美元/年的开发者账号 +
+> 证书 + 描述文件，而且签名只能在 macOS 上做。与桌面端同一原则 ——
+> **如实告知，而不是假装安全**。
+
+**iOS 版已知限制（如实写明，不装作完整）**：
+
+| 限制 | 原因 | 影响 |
+|---|---|---|
+| 没有独立歌词小窗 | iOS 不允许一个 App 画浮窗盖在别的 App 上（不是没申请权限，是没这个权限） | 歌词仍在播放页内显示，只是不能「切到别的 App 还看歌词」 |
+| 「打开外部链接」点了没反应 | 这条命令要 `UIApplication.openURL`，得引新依赖；iOS 上未注册该命令 | 只影响「检查更新 → 打开 Release 页」，会静默无反应 |
+| 读不到 keychain | 未签名 = 无 entitlements（iDroid 那边 issue #891 仍未合并） | Ripple 的登录态存在自己的配置目录，不走 keychain，**实际不受影响** |
+| 未在真机 iPhone 上验证过 | 没有 Apple 设备，走的是 iDroid 的 iOS 运行时 | 遇到问题请提 issue，附上「我的 → 软件日志」导出的日志 |
 
 ### 网页版 / PWA
 

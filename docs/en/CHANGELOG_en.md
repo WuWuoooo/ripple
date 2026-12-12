@@ -8,6 +8,83 @@ The single source of truth for the version number is `version.json` in the root 
 
 ---
 
+## 1.6.1 — Thirty-first Version
+
+- **iOS build (IPA)**: after restructuring to Tauri's official mobile layout we now ship an arm64, **unsigned** IPA alongside the APK, Windows, Linux and macOS packages in the same Release. Install it with [iDroid](https://github.com/tiann/iDroid) **v0.6 or newer** — since v0.6 iDroid ad-hoc signs unsigned binaries at install time; on v0.5 and earlier the app installs but crashes on launch
+- **Native layer split the official way**: the 2030-line `main.rs` became `lib.rs` (assembly + startup) + `app.rs` (commands shared by all platforms) + `lyric.rs` (desktop lyric window). This is a **hard requirement** for mobile builds, not a style preference — mobile links the lib, the bin never enters the Xcode project
+- **No dead buttons on iOS**: the desktop window controls (minimise / maximise / close) are no longer injected on iOS, and the Android-only settings rows (notification playback controls, request notification permission, send test notification) are hidden there too
+- **Song recognition on iOS uses the web microphone**: the desktop Rust loopback capture returns `unsupported` on iOS, so the path is now chosen per platform instead of failing after a full 6-second recording
+- **Corrected a piece of wrong knowledge that would have misled the next person**: a comment claimed "Tauri mobile has no multi-window". That is false — since Tauri 2.11 mobile supports multiple windows (Android Activity Embedding / iOS scenes). iOS has no separate lyric window because that window's shape depends on `transparent` / `always_on_top` and other desktop-only APIs, and because iOS forbids floating a window over other apps
+
+## 1.6.1 details (technical record)
+
+### (1) Why a restructure was required before an iOS build could exist
+
+An iOS build is not "add a target". Tauri 2 imposes two hard requirements that this repository met neither of at 1.6.0:
+
+| Requirement | State at 1.6.0 | Consequence |
+|---|---|---|
+| Entry symbol must come from **lib** (`#[cfg_attr(mobile, tauri::mobile_entry_point)]`) | everything lived in `main.rs` (a bin) | the CLI cannot find `start_app`; the Xcode project has nothing to link |
+| `[lib] crate-type` must include `staticlib` | only `cdylib` + `rlib` | the CLI reports "Library not found … Make sure your Cargo.toml has staticlib" |
+
+`staticlib` is the hard requirement for iOS (Xcode links a `.a` static library); `cdylib` is the hard requirement for Android. This project only ships iOS right now (Android goes through the older WebView + Java path, not Tauri), but keeping both means a future Android build needs no second restructure.
+
+The resulting layout:
+
+| File | Contents | Platforms |
+|---|---|---|
+| `lib.rs` | Builder assembly, the `generate_handler!` command table, `run()` | all three |
+| `app.rs` | network commands, logging, language, permissions, audio capture, single-instance lock | all three |
+| `lyric.rs` | the separate lyric window (7 commands on `LYRIC_WINDOW`) | `#[cfg(desktop)]` |
+| `main.rs` | 12 lines, just calls `ripple_desktop::run()` | desktop |
+
+Every arm of `generate_handler!` carries `#[cfg(desktop)]` where relevant. That is a supported tauri idiom (the macro copies the command's attributes onto the match arm). Measured locally: **cfg strips the whole arm before the macro is resolved**, so a cfg'd-out command does not fail because "that macro does not exist". That detail is what makes "one command table, opened per platform" viable instead of requiring two tables.
+
+### (2) Why iOS has no separate lyric window (a wrong comment almost became tech debt)
+
+While restructuring I wrote, from intuition, "Tauri mobile has no multi-window, so the lyric window is desktop-only". Reading the upstream source proved that **wrong**:
+
+- Since **2.11.0** Tauri supports mobile multi-window (changelog #14484: "Support creating multiple windows on Android (Activity Embedding) and iOS (scenes)"; present in 2.12.7)
+- `WebviewWindowBuilder::new`, `Manager::get_webview_window` and `scale_factor()` all **compile and run** on mobile (`tauri-2.12.7/src/lib.rs:602-627`, `webview_window.rs:101`)
+- What really is desktop-only is the whole "Desktop APIs" impl block of `WebviewWindowBuilder` (`webview_window.rs:495-497`): `transparent` / `always_on_top` / `decorations` / `skip_taskbar` / `set_ignore_cursor_events`
+
+The lyric window's shape depends entirely on those methods. More fundamental still is the product boundary: iOS does not allow one app to draw a floating window over another — not "we did not request the permission" but "there is no such permission".
+
+So the conclusion stands (no lyric window on iOS) while the **reason changed**. Getting the reason right matters: with the wrong reason written down, the next person concludes "this will work once Tauri supports multi-window", which will never arrive.
+
+### (3) Why an unsigned IPA is usable (this had to be proven before writing code)
+
+"Unsigned" sounds like "cannot install". Both ends were checked first:
+
+**Build side**: `tauri ios build --no-sign` in tauri-cli 2.13.0 passes `CODE_SIGNING_REQUIRED=NO / CODE_SIGNING_ALLOWED=NO / CODE_SIGN_IDENTITY=""` to xcodebuild, then **never runs `xcodebuild -exportArchive`** — it zips the `.app` out of the `.xcarchive` into `Payload/xxx.app` itself with Rust's zip crate (`crates/tauri-cli/src/mobile/ios/build.rs:530-546` plus `create_ipa()`). That path needs no certificate, no team, no `ExportOptions.plist`.
+
+**Install side**: users install with iDroid (native iOS on Android). Since iDroid **v0.6** (PR #543, merged 2026-12-12) it **ad-hoc signs unsigned arm64 Mach-O binaries at install time** (`guest/installer/idroid-installd.m`, `adhoc_sign_file()`, appending a minimal `LC_CODE_SIGNATURE`). On v0.5 and earlier the app installs but crashes on launch with `dyld: missing code signature` — which is exactly why the version requirement belongs in the README rather than a vague "install it with iDroid".
+
+iDroid's validation only checks three things: an arm64 slice exists, the file is not truncated, and there is no `LC_ENCRYPTION_INFO_64`. **The constraint is "must not be encrypted", not "must be signed".**
+
+**Known limitation (written into the README rather than glossed over)**: unsigned means no entitlements, and such builds cannot read the keychain under iDroid (`errSecMissingEntitlement -34018`; issue #891 is still open). Ripple keeps its login state in its own config directory and does not use the keychain, so it is unaffected.
+
+### (4) One shell, two systems: `platform` cannot be hard-coded
+
+`bridge.js` used to hard-code `platform` as `'desktop'`, because only a desktop shell existed. From 1.6.1 the same Tauri shell also produces an iOS build, and hard-coding causes three real defects:
+
+| Site | Consequence of hard-coding `'desktop'` |
+|---|---|
+| Window control injection | iOS is full-screen and undecorated, so the result is three dead buttons that also cover the page's own top-right buttons |
+| Four Android-only settings rows (notification playback controls etc.) | the frontend hides them by "not Android", so on iOS they reappear and do nothing when toggled |
+| Song recognition | iOS is judged desktop → goes through Rust `captureAudio` → `audio_capture` returns `unsupported` on iOS → **fails only after a full 6-second recording** |
+
+The criterion uses the UA (WKWebView always carries iPhone/iPad/iPod; iPadOS 13+ masquerades as Mac in its desktop UA, so "Mac + more than one touch point" covers iPad).
+
+At the same time the "Android-only" criterion was split out of `isDesktopShell()` into `isNativeNonAndroidShell()`: the former means **desktop** (used for "collapse low-frequency groups" — a wide desktop should not collapse, an iOS phone screen should, the two are opposite), the latter means **any non-Android native shell**. One predicate serving two opposite meanings was the easiest trap to leave in this release.
+
+### Version and tests
+
+- JS tests **694 → 709** (this round only touched the desktop and native layers; the new guards are listed below)
+- Rust unit tests **38** (`cargo test --lib`, all green)
+- Java tests **32**
+- New guard file `release-1.6.1.test.js`, **15** tests, four of them mutation-verified (removing `staticlib`, dropping `mobile_entry_point`, hard-coding `platform` back to `'desktop'`, lowering the threshold back to 6 — each was confirmed red before being trusted). They pin: the post-restructure file layout, `crate-type` containing `staticlib`, `mobile_entry_point` living in the lib, the command table opening per cfg, the shape of the CI iOS job, the IPA being collected into the Release, the artifact-count threshold rising to 7, `platform` not being hard-coded, `isDesktopShell` / `isNativeNonAndroidShell` staying separate, and `Info.ios.plist` carrying `NSMicrophoneUsageDescription` (without it, requesting the microphone on iOS **terminates the process**)
+
 ## 1.6.0 — Thirtieth Version
 
 - **Artist pages**: tap an artist name in any track row or search result to open one. Three sections — top 50 / all songs / albums — plus a segmented biography and similar artists. The back button returns to wherever you came from. Search also gained an Artists section

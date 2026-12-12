@@ -15,6 +15,83 @@ Gradle / Java / 网页 / Service Worker 缓存名（`app/sw.js` 的 `CACHE`）�
   再写一个同名小节就重复了。摘要直接列条目即可。
 -->
 
+## 1.6.1 — 第三十一个版本
+
+- **来了 iOS 版（IPA）**：按 Tauri 官方移动端流程重构后产出 arm64 的未签名 IPA，和 APK、Windows、Linux、macOS 包放在同一个 Release 里。用 [iDroid](https://github.com/tiann/iDroid) **v0.6 或更新**安装（v0.6 起会给未签名二进制自动补 ad-hoc 签名；v0.5 及更早会「装得上但一点开就闪退」）
+- **原生层按官方结构拆开了**：2030 行的 `main.rs` 拆成 `lib.rs`（组装与启动）+ `app.rs`（三端共用命令）+ `lyric.rs`（桌面端歌词窗）。这只是移动端能编译的**硬前提**，不是代码风格偏好 —— 移动端链接的是 lib，bin 不进 Xcode 工程
+- **iOS 上没有「装了却点不动」的按钮**：桌面端的窗口按钮（最小化/最大化/关闭）不再注入到 iOS；「通知栏播放控件 / 请求通知权限 / 发送测试通知」这些 Android 专属行在 iOS 上也一并隐藏
+- **iOS 的听歌识曲走网页层麦克风**：桌面端那条 Rust 环回采集在 iOS 上会返回 unsupported，现在按平台分流，不会出现「录满 6 秒才失败」
+- **修掉一处会误导后来人的错误知识**：原注释写「Tauri 移动端没有多窗口」，这句是错的 —— 从 Tauri 2.11 起移动端支持多窗口（Android Activity Embedding / iOS scenes）。iOS 之所以没有独立歌词窗，是因为窗口形态依赖 `transparent` / `always_on_top` 等 desktop-only API，且 iOS 不允许跨 App 浮窗
+
+## 1.6.1 详情（技术记录）
+
+### ① 为什么必须重构才能出 iOS 包
+
+iOS 包不是「加个 target 就能出」。Tauri 2 的移动端有两种硬要求，本仓库在 1.6.0 全都不满足：
+
+| 要求 | 1.6.0 的状态 | 后果 |
+|---|---|---|
+| 入口符号来自 **lib**（`#[cfg_attr(mobile, tauri::mobile_entry_point)]`）| 全在 `main.rs`（bin）| CLI 报找不到 `start_app`，Xcode 工程链接不到 |
+| `[lib] crate-type` 含 `staticlib` | 只有 `cdylib` + `rlib` | CLI 报 "Library not found … Make sure your Cargo.toml has staticlib" |
+
+`staticlib` 是 iOS 的硬要求（Xcode 需要一个 `.a` 静态库去链接），`cdylib` 是 Android 的硬要求。本仓库目前只发 iOS（Android 那边走的是 WebView + Java 的老路，不是 Tauri），但两个一起留着，将来补 Android 版不用再改一次。
+
+重构后的结构：
+
+| 文件 | 内容 | 平台 |
+|---|---|---|
+| `lib.rs` | Builder 组装、`generate_handler!` 命令表、`run()` | 三端 |
+| `app.rs` | 网络命令、日志、语言、权限、音频采集、单实例锁 | 三端 |
+| `lyric.rs` | 独立歌词窗（`LYRIC_WINDOW` 的 7 条命令） | `#[cfg(desktop)]` |
+| `main.rs` | 12 行，只调 `ripple_desktop::run()` | 桌面 |
+
+`generate_handler!` 的每个命令臂带 `#[cfg(desktop)]` —— 这是 tauri 支持的写法（宏把命令上的属性原样贴到 match 臂上）。本机实测：**cfg 在宏解析前就把整臂删掉了**，所以被 cfg 掉的命令不会因为「那个宏不存在」而报错。这个细节决定了「一份命令表按平台开合」是可行的，而不是要写两份。
+
+### ② iOS 为什么没有独立歌词窗（一句错注释差点变成技术债）
+
+重构时我按直觉写下「Tauri 移动端没有多窗口，所以歌词窗只能桌面」。查上游源码后这句是**错的**：
+
+- Tauri **2.11.0** 起支持移动端多窗口（changelog #14484："Support creating multiple windows on Android (Activity Embedding) and iOS (scenes)"，2.12.7 已含）
+- `WebviewWindowBuilder::new`、`Manager::get_webview_window`、`scale_factor()` 在移动端**都能编译、能跑**（`tauri-2.12.7/src/lib.rs:602-627`、`webview_window.rs:101`）
+- 真正 desktop-only 的是 `WebviewWindowBuilder` 的「Desktop APIs」整块 impl（`webview_window.rs:495-497`）：`transparent` / `always_on_top` / `decorations` / `skip_taskbar` / `set_ignore_cursor_events`
+
+而歌词窗的形态**全靠那几个方法**。更根本的是产品边界：iOS 不允许一个 App 画一层浮窗盖在别的 App 上面 —— 这不是「没申请权限」，是「没有这个权限」。
+
+所以结论没变（iOS 不出歌词窗），但**理由变了**。把理由写对很重要：按错误理由写注释，下一个人会得出「等 Tauri 支持多窗口就好了」这个永远等不到的结论。
+
+### ③ 未签名 IPA 为什么能用（这件事必须先证实再动手）
+
+「未签名」听起来等于「装不上」。动手前先查清楚了两端：
+
+**产出侧**：`tauri ios build --no-sign` 在 tauri-cli 2.13.0 的实现里给 xcodebuild 传 `CODE_SIGNING_REQUIRED=NO / CODE_SIGNING_ALLOWED=NO / CODE_SIGN_IDENTITY=""`，然后**根本不走 `xcodebuild -exportArchive`**，而是自己用 Rust 的 zip 把 `.xcarchive` 里的 `.app` 打成 `Payload/xxx.app`（`crates/tauri-cli/src/mobile/ios/build.rs:530-546` + `create_ipa()`）。所以这条路径不需要证书、不需要 team、不需要 `ExportOptions.plist`。
+
+**安装侧**：用户用 iDroid（在 Android 上原生跑 iOS）安装。iDroid **v0.6**（PR #543，合并于 2026-12-12）起在安装时对未签名的 arm64 Mach-O **自动补 ad-hoc 签名**（`guest/installer/idroid-installd.m` 的 `adhoc_sign_file()`，只追加最小 `LC_CODE_SIGNATURE`）。v0.5 及更早是「装得上但启动崩在 dyld: missing code signature」—— 这解释了为什么版本要求必须写进 README，而不是含糊说「用 iDroid 装」。
+
+iDroid 的校验函数只查三件事：有 arm64 slice、文件未被截断、无 `LC_ENCRYPTION_INFO_64`。**限制是「不能加密」，不是「必须签名」**。
+
+**已知限制（写进 README，不装作完整）**：未签名 = 没有 entitlements，这类构建在 iDroid 里读不到 keychain（`errSecMissingEntitlement -34018`，对应 issue #891 仍未合并）。Ripple 的登录态存在自己的配置目录、不走 keychain，所以不受影响。
+
+### ④ 同一个壳、两个系统：`platform` 不能写死
+
+`bridge.js` 原来把 `platform` 写死成 `'desktop'`，因为以前只有桌面端这一种可能。1.6.1 起同一个 Tauri 壳也出 iOS 包，写死会造成三处真实坏体验：
+
+| 位置 | 写死 `'desktop'` 的后果 |
+|---|---|
+| 窗口按钮注入 | iOS 是全屏无边框，注入后是三颗点了没反应、还挡住右上角页面按钮的死按钮 |
+| 4 行 Android 专属设置（通知栏播放控件等）| 前端判「不是 Android 就隐藏」，iOS 上这些行会冒出来且拨了无效 |
+| 听歌识曲 | iOS 会被判成桌面端 → 走 Rust 的 `captureAudio` → `audio_capture` 在 iOS 上返回 `unsupported` → **录满 6 秒才失败** |
+
+判据用 UA（WKWebView 必带 iPhone/iPad/iPod；iPadOS 13+ 桌面版 UA 会伪装成 Mac，所以补一条「Mac + 多点触控 > 1」兜住 iPad）。
+
+同时把「Android 专属」的判据从 `isDesktopShell()` 拆成 `isNativeNonAndroidShell()`：前者语义是**桌面端**（用于「折叠低频分组」—— 桌面宽屏不该折，iOS 手机屏该折，两者相反），后者语义是**任何非 Android 原生壳**。一个判据同时服务两种相反语义，是这版最容易埋雷的地方。
+
+### 版本与测试
+
+- JS 测试 **694 → 709** 条（本轮只改桌面端与原生层，没有新增 JS 用例；新增的护栏见下）
+- Rust 单测 **38** 条（`cargo test --lib` 全绿）
+- Java 测试 **32** 条
+- 新增护栏 `release-1.6.1.test.js` 共 **15** 条，其中 4 条做过变异验证（删 `staticlib`、去 `mobile_entry_point`、`platform` 写回 `'desktop'`、门槛改回 6 —— 逐条确认变红后才算数）。钉住：重构后的文件结构、`crate-type` 含 `staticlib`、`mobile_entry_point` 在 lib、命令表按 cfg 开合、CI 的 iOS job 形状、IPA 必须进 Release 收拢、产物门槛涨到 7、`platform` 不许写死、`isDesktopShell` 与 `isNativeNonAndroidShell` 不许合并、`Info.ios.plist` 必须有 `NSMicrophoneUsageDescription`（缺了 iOS 申请麦克风会**直接终止进程**）
+
 ## 1.6.0 — 第三十个版本
 
 - **歌手页**：点歌曲行或搜索结果里的歌手名就能进。热门 50 首 / 全部歌曲 / 专辑三个分组，另有分段式简介与相似歌手；返回遵循「从哪来去哪」。搜索里也新增了「歌手」分区

@@ -24,6 +24,39 @@
   const invoke = TAURI.core.invoke;
   const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
 
+  /* ================= 这个壳跑在哪个系统上（1.6.1 加 iOS 时补） =================
+   *
+   * 以前这里只有桌面端一种可能，`platform` 直接写死 'desktop'。
+   * 1.6.1 起同一个 Tauri 壳也产出 iOS 包，两者有一批真实行为差异，
+   * 靠一个固定的 'desktop' 会让 iOS 上出现「开关能拨但什么都不会发生」：
+   *
+   *   · 窗口按钮（最小化 / 最大化 / 关闭）—— iOS 是全屏无边框，
+   *     没有标题栏也没有「最小化」这个概念，注入了就是三颗死按钮；
+   *   · 通知栏播放控件 / 请求通知权限 / 发送测试通知 —— 全是 Android 专属，
+   *     前端用 platform 判「不是 Android」来隐藏这些行，iOS 也要隐藏；
+   *   · 听歌识曲 —— 桌面端走 Rust 的环回/麦克风采集（captureAudio），
+   *     但 audio_capture 只在 Linux/Windows 有实现，iOS 上它会返回
+   *     kind:"unsupported"。iOS 应该走网页层 getUserMedia（WKWebView 支持，
+   *     需要 Info.plist 的 NSMicrophoneUsageDescription），
+   *     所以 iOS 绝不能把 platform 报成 'desktop' —— 那会让
+   *     recognize.js 的 desktopCaptureReady() 抢走这条链路，最后一步才失败。
+   *
+   * 判据用 UA：WKWebView 的 UA 一定带 iPhone / iPad / iPod；
+   * iPadOS 13+ 的桌面版 UA 会伪装成 Mac，所以补一条
+   * 「Mac + 多点触控」来兜住 iPad（Mac 上的 WKWebView 也没有多点触控）。
+   */
+  const IS_IOS = (function () {
+    try {
+      const ua = String((g.navigator && g.navigator.userAgent) || '');
+      if (/iPad|iPhone|iPod/.test(ua)) return true;
+      return /Macintosh/.test(ua) && (g.navigator.maxTouchPoints || 0) > 1;
+    } catch (e) {
+      return false;
+    }
+  })();
+  /** 平台标记：'ios' 或 'desktop'。前端只用它区分「是哪一类原生壳」。 */
+  const SHELL_PLATFORM = IS_IOS ? 'ios' : 'desktop';
+
   /*
    * 前端 → Rust 的调用约定保持与 Android 完全一致的「异步回调」形状：
    *   netease(cmd, paramsJson, cbId) 立刻返回，结果稍后走 __rippleNativeResult(cbId, text)
@@ -355,7 +388,7 @@
      * 靠探测会被这些占位实现骗过去，判断不出真实能力；而且以后补一个
      * 真实现就会悄悄改变布局。显式标记不会。
      */
-    platform: 'desktop',
+    platform: SHELL_PLATFORM,
 
     /**
      * 界面语言同步（1.3.5）。
@@ -423,7 +456,7 @@
    */
   (function applyDesktopInsets() {
     if (!document.documentElement) return;
-    document.documentElement.setAttribute('data-plat', 'desktop');
+    document.documentElement.setAttribute('data-plat', SHELL_PLATFORM);
   })();
 
   /* ================= 歌词窗创建失败 → 用户可见的提示 =================
@@ -778,10 +811,17 @@
     });
   }
 
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', injectTitlebar, { once: true });
-  } else {
-    injectTitlebar();
+  /*
+   * 窗口按钮只在**真桌面**注入。
+   * iOS 是全屏无边框应用，没有最小化 / 最大化，也没有可拖动的标题栏 ——
+   * 注入了就是三颗点了没反应的按钮（而且会挡住右上角页面自己的按钮）。
+   */
+  if (!IS_IOS) {
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', injectTitlebar, { once: true });
+    } else {
+      injectTitlebar();
+    }
   }
 
   // 桌面端不需要 Service Worker（没有「离线打开」的场景，且 SW 会缓存旧壳）

@@ -9047,6 +9047,28 @@
   }
 
   /**
+   * 「跑在原生壳里，但不是 Android」—— 桌面端（'desktop'）与 iOS（'ios'）。
+   *
+   * ===== 为什么不能复用 isDesktopShell()（1.6.1 加 iOS 包时补）=====
+   *
+   * isDesktopShell() 的语义是**桌面端**，它被两类完全不同的判断用着：
+   *   ① 「这一行只有 Android 才有」→ 桌面端和 iOS 都该藏；
+   *   ② 「折叠低频设置分组」→ 桌面端**不该折**（宽屏、空间足），
+   *      而 iOS 是手机屏，**该折**。
+   *
+   * 两者语义相反。以前只有桌面端一种原生壳，用一个判据刚好糊过去；
+   * 1.6.1 起同一个 Tauri 壳也产出 iOS 包，再用 isDesktopShell() 判 ①，
+   * iOS 上就会冒出「通知栏播放控件 / 请求通知权限 / 发送测试通知」
+   * 这些 Android 专属行 —— 拨了开关什么都不会发生（notify 在原生壳里恒返回 false）。
+   *
+   * 所以 ① 改用本函数，② 仍然用 isDesktopShell()，两者不要合并。
+   */
+  function isNativeNonAndroidShell() {
+    const plat = window.RippleNative && window.RippleNative.platform;
+    return plat === 'desktop' || plat === 'ios';
+  }
+
+  /**
    * 视口是不是「够宽」—— 宽到这里就不该再把设置折叠起来。
    *
    * ===== 只判 innerWidth，绝对不能用 max(innerWidth, innerHeight) =====
@@ -9259,6 +9281,12 @@
      *
      * 判据见上面 isDesktop 的定义（显式 platform 标记，不做能力探测）。
      */
+    /*
+     * 判据用 isNativeNonAndroidShell() 而不是 isDesktop：
+     * 这四行是 **Android 专属**（依赖 PlaybackService / POST_NOTIFICATIONS），
+     * 桌面端和 iOS 都没有，所以两边都该藏。理由见 isNativeNonAndroidShell 的注释。
+     */
+    const hideAndroidOnly = isNativeNonAndroidShell();
     [
       'rowMediaSession',   // 通知栏播放控件
       'rowNotifyQuiet',    // 通知不打断播放
@@ -9266,7 +9294,7 @@
       'rowPerm',           // 请求通知权限
     ].forEach((id) => {
       const row = document.getElementById(id);
-      if (row) row.hidden = isDesktop;
+      if (row) row.hidden = hideAndroidOnly;
     });
     /*
      * 审查 D-06：改用声明式标记，「状态栏歌词」两行以前漏在名单外。
@@ -9278,7 +9306,11 @@
      *
      * 现在改成从 DOM 读名单（data-desktop-hide），以后加这类行只要标一下。
      */
-    $$('[data-desktop-hide]').forEach((row) => { row.hidden = isDesktop; });
+    /*
+     * 同样走 isNativeNonAndroidShell()：这些行标的是「Android 专属」，
+     * 不是「桌面端专属」—— 属性名带 desktop 是历史叫法（见 index.html 的 D-06 注释）。
+     */
+    $$('[data-desktop-hide]').forEach((row) => { row.hidden = hideAndroidOnly; });
     /*
      * 不要隐藏整个 #grpNotify 分组 ——「软件内通知」是纯前端 toast，
      * 桌面端照样有效，藏掉分组会把它一起藏了。

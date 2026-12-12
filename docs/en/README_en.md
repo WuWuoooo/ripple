@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>macOS arm64</b> · <b>browser / PWA</b>
+  <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>macOS arm64</b> · <b>iOS arm64</b> · <b>browser / PWA</b>
   <br>
   <b>APK 0.62 MB</b> · <b>no Gradle</b> · <b>no AndroidX</b> · <b>MIT</b>
 </p>
@@ -24,8 +24,8 @@
 **Ripple is a third-party NetEase Cloud Music client.** Log in with your own account;
 the interface is a hand-drawn liquid-glass design.
 
-All three platforms share one frontend: **Android app (0.62 MB) · browser / PWA ·
-desktop (Windows / Linux / macOS)**.
+One frontend runs in four shells: **Android app (0.62 MB) · browser / PWA ·
+desktop (Windows / Linux / macOS) · iOS (IPA, unsigned)**.
 
 > Online content goes through NetEase's **real weapi protocol** (double AES-128-CBC plus
 > textbook RSA), not a scrape of public endpoints — so search, playlists, Daily
@@ -114,6 +114,32 @@ Also in **[Releases](../../../releases)**, next to the APK:
 > The desktop build has no notification media controls and no system tray (MPRIS / SMTC is
 > planned). The macOS build is arm64 only (no Intel hardware to verify on).
 > Full comparison in [desktop/README_en.md](../../desktop/README_en.md).
+
+### iOS (IPA, unsigned)
+
+Also in **[Releases](../../releases)**, named `Ripple-x.y.z-ios-arm64.ipa`.
+
+Installing needs an environment that runs iOS natively on Android. This project verifies
+with **[iDroid](https://github.com/tiann/iDroid)**, and **requires v0.6 or newer**:
+
+> **Why v0.6 is required**: this IPA is **not code signed** (there is no Apple Developer
+> account). Since iDroid v0.6 the installer **adds an ad-hoc signature itself** to unsigned
+> binaries, so the app installs and launches. On v0.5 and earlier the behaviour is
+> "installs, then crashes the instant you open it" — the package is not broken, dyld simply
+> refuses to load a binary with no signature.
+
+> **Why it is not signed**: properly signing an iOS app needs a $99/year developer account,
+> a certificate and a provisioning profile, and signing can only be done on macOS. Same
+> principle as the desktop packages — **tell the truth rather than pretend it is secure**.
+
+**Known limitations on iOS (stated plainly, not glossed over)**:
+
+| Limitation | Cause | Impact |
+|---|---|---|
+| No separate lyric window | iOS forbids one app drawing a floating window over another (not "we did not request it", there is no such permission) | Lyrics still show on the player page, just not "keep reading lyrics after switching to another app" |
+| "Open external link" does nothing | That command needs `UIApplication.openURL`, which needs a new dependency; the command is not registered on iOS | Only affects "check for updates → open the Release page", which fails silently |
+| Keychain is unreadable | Unsigned means no entitlements (iDroid issue #891 is still open) | Ripple keeps login state in its own config directory and does not use the keychain, so **this does not affect it in practice** |
+| Not verified on a real iPhone | No Apple hardware available; it runs on iDroid's iOS runtime | Please file an issue with the log exported from "Me → App log" |
 
 ### Browser / PWA
 

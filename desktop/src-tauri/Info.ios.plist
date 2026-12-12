@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  iOS 专属的 Info.plist 片段。Tauri 会把它合并进最终的 Info.plist
+  （取证：tauri-cli 2.13.0 的 crates/tauri-cli/src/mobile/ios/build.rs
+   在合并 src_plists 时显式检查 src-tauri/Info.ios.plist 是否存在）。
+
+  ===== 为什么必须有 NSMicrophoneUsageDescription =====
+
+  这不是「要不要写说明文案」的礼貌问题：iOS 上申请麦克风权限时，
+  如果 Info.plist 里没有这一项，系统会**直接终止进程**（不是拒绝，
+  是 crash）。听歌识曲要录 6 秒音频，所以不写这一项 = 点一下识曲按钮就闪退。
+
+  桌面端没有这个要求（Linux 没有运行时权限模型，Windows 走系统隐私设置），
+  所以这条是 iOS 独有的硬性配置，不能照搬到另外两端。
+
+  ===== 为什么没有 UIApplicationSceneManifest =====
+
+  Tauri 2.11+ 支持移动端多窗口（iOS 走 scenes），但**单窗口应用不需要**
+  这个键 —— 本项目在 iOS 上只有主窗口（歌词窗是 desktop-only，见 lyric.rs
+  文件头）。加上它反而要多维护一套 scene 配置。
+
+  ===== 为什么没有 ITSAppUsesNonExemptEncryption =====
+
+  那个键是上架 App Store 时回答「是否使用受出口管制的加密」用的。
+  本项目不走 App Store（未签名 IPA，用户侧用 iDroid 安装），所以不需要。
+-->
+<plist version="1.0">
+<dict>
+    <!--
+      听歌识曲：录 6 秒音频算指纹。文案会原样显示在系统的授权弹窗里，
+      所以用「做什么用」而不是「需要权限」这种空话（App Store 审核同样
+      要求说明用途，虽然本项目不上架，但这句文案是给真实用户看的）。
+    -->
+    <key>NSMicrophoneUsageDescription</key>
+    <string>用于听歌识曲：录制 6 秒音频并计算音频指纹来识别正在播放的歌曲。</string>
+</dict>
+</plist>

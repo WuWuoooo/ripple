@@ -148,7 +148,8 @@ Android 没有公开的「往状态栏里写东西」接口，所谓状态栏歌
 |---|---|---|
 | 系统托盘 / SMTC / MPRIS 媒体控制 | 未做 | 三平台各需一套原生 API，工作量大 |
 | 系统通知 | 未做 | 同上；`notify()` 恒返回 `false`，前端走降级路径 |
-| macOS 构建 | 不发 | CI 能编，但未签名包会被 Gatekeeper 拦；要能双击打开需要 Apple Developer（$99/年）+ 公证，且本机无法验证 |
+| iOS 独立歌词窗 | 不做 | iOS 不允许 App 画浮窗盖在别的 App 上（不是没申请权限，是没有这个权限）。歌词仍在播放页内显示 |
+| iOS「打开外部链接」 | 未做 | 要 `UIApplication.openURL`，得引 tauri-plugin-opener 或自己写 objc2；该命令在 iOS 上未注册，调用点有 catch 所以静默 |
 
 > D-11（审查报告，1.3.4）：这里以前写的是「目前没有本该有但没做的功能项」，
 > 而同一篇文档上面列的「媒体控制（待做）」「系统通知不支持」就是未实现项 ——
@@ -361,6 +362,7 @@ curl -X POST -H "Authorization: token $GH_TOKEN" \
 | Windows | `.exe` (NSIS) | 安装向导 |
 | macOS | `.dmg` | Apple Silicon，挂载后把 `Ripple.app` 拖进「应用程序」 |
 | macOS | `.tar.gz` | 内含 `Ripple.app`，解压即用（无 DMG 挂载权限的环境用它） |
+| iOS | `.ipa` | arm64，**未签名**；用 iDroid **v0.6+** 安装（见下） |
 
 `tar.gz` / `zip` 不是 Tauri 原生格式，由 CI 在打包后额外生成：
 里面只有可执行文件 + 一份说明，**不带任何运行时**（WebView 用系统自带的）。
@@ -393,13 +395,45 @@ target」是硬失败而不是跳过 —— 写进去会让 Linux 与 Windows �
 只出 arm64：没有 Intel 机器可验证。要出 universal 需要 `lipo` 合并两套
 编译产物，而 Intel 那一半同样无人验证，和「不出未验证产物」的原则冲突。
 
+### iOS（1.6.1 起）：同一个 Tauri 壳，第三个目标
+
+iOS 包不是「加个 target」。它要求先按 Tauri 官方移动端结构重构：
+
+| 要求 | 1.6.0 的状态 | 后果 |
+|---|---|---|
+| 入口符号来自 **lib**（`#[cfg_attr(mobile, tauri::mobile_entry_point)]`） | 全在 `main.rs`（bin） | CLI 找不到 `start_app`，Xcode 工程链接不到 |
+| `[lib] crate-type` 含 `staticlib` | 只有 `cdylib` + `rlib` | CLI 报 "Library not found … has staticlib" |
+
+所以 `main.rs` 拆成了三个文件：`lib.rs`（组装 + `run()`）、`app.rs`（三端共用命令）、
+`lyric.rs`（桌面专属歌词窗，`#[cfg(desktop)]`）。这是**移动端的硬前提**，不是风格偏好。
+
+**为什么 IPA 未签名、未签名为什么能用**：
+
+- 没有 Apple Developer 账号 → 没证书、没描述文件；
+- `tauri ios build --no-sign` 不走 `xcodebuild -exportArchive`，而是自己把 `.xcarchive`
+  里的 `.app` 打成 `Payload/xxx.app`（tauri-cli 的 `build.rs` + `create_ipa()`），
+  所以这条路径不需要证书 / team / `ExportOptions.plist`；
+- 安装侧用 [iDroid](https://github.com/tiann/iDroid)，**v0.6 起**会在安装时给未签名
+  的 arm64 二进制**自动补 ad-hoc 签名**（PR #543）。v0.5 及更早是「装得上但
+  一点开就闪退」。
+
+**已知限制**：未签名 = 无 entitlements，iDroid 里读不到 keychain
+（issue #891 仍未合并）。Ripple 的登录态不走 keychain，实际不受影响。
+
+**一个必须纠正的错误知识**：不要写「Tauri 移动端没有多窗口」。从 **2.11.0** 起
+移动端支持多窗口（Android Activity Embedding / iOS scenes），
+`WebviewWindowBuilder` / `get_webview_window` / `scale_factor()` 在移动端都能用。
+iOS 之所以没有独立歌词窗，是因为窗口形态依赖 `transparent` / `always_on_top` 等
+`#[cfg(desktop)]` 专属 API，加上 iOS 不允许跨 App 浮窗 —— 理由写在 `lyric.rs` 文件头。
+
 ## 当前 CI 状态（已验证可用）
 
 | 关卡 | 内容 | 结果 |
 |---|---|---|
 | Rust 单测 | Linux + Windows + **macOS** 矩阵，weapi 固定向量 | ✅ |
 | 前端组装 | bridge.js 注入位置、sw.js 排除、语法检查 | ✅ |
-| 打包 | Linux-x64（deb/appimage/tar.gz）+ Windows-x64（nsis/zip）+ macOS-arm64（dmg/tar.gz） | ✅（macOS 待首次实跑确认） |
+| 打包 | Linux-x64（deb/appimage/tar.gz）+ Windows-x64（nsis/zip）+ macOS-arm64（dmg/tar.gz） | ✅ |
+| iOS 打包 | 独立 job：`tauri ios init` + `build --no-sign` → 未签名 IPA | ⏳ 待首次实跑确认 |
 
 ---
 
