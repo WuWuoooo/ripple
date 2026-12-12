@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>browser / PWA</b>
+  <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>macOS arm64</b> · <b>browser / PWA</b>
   <br>
   <b>APK 0.62 MB</b> · <b>no Gradle</b> · <b>no AndroidX</b> · <b>MIT</b>
 </p>
@@ -25,7 +25,7 @@
 the interface is a hand-drawn liquid-glass design.
 
 All three platforms share one frontend: **Android app (0.62 MB) · browser / PWA ·
-desktop (Windows / Linux)**.
+desktop (Windows / Linux / macOS)**.
 
 > Online content goes through NetEase's **real weapi protocol** (double AES-128-CBC plus
 > textbook RSA), not a scrape of public endpoints — so search, playlists, Daily
@@ -80,7 +80,7 @@ Grab `Ripple-x.y.z.apk` from **[Releases](../../../releases)** and install it on
 > otherwise you hand someone else the ability to overwrite and upgrade your Ripple.
 > Details in [SECURITY_en.md](./SECURITY_en.md).
 
-### Desktop (Windows / Linux)
+### Desktop (Windows / Linux / macOS)
 
 Also in **[Releases](../../../releases)**, next to the APK:
 
@@ -91,15 +91,29 @@ Also in **[Releases](../../../releases)**, next to the APK:
 | Linux | `.tar.gz` | Portable archive; extract and run |
 | Windows | `-setup.exe` | NSIS installer |
 | Windows | `.zip` | Portable; extract and run |
+| macOS | `.dmg` | Apple Silicon (arm64); mount and drag into Applications |
+| macOS | `.tar.gz` | Portable archive containing `Ripple.app` |
 
-> The packages are **not code-signed** (a Windows certificate costs money and this project
-> does not buy one). SmartScreen will block the first run; the bypass is documented in
-> [desktop/README_en.md](../../desktop/README_en.md) — **told honestly, not papered over**.
+> Every desktop package is **unsigned** (a Windows certificate and an Apple Developer
+> account both cost money, and this project does not buy either).
+>
+> - **Windows**: SmartScreen blocks the first run — click "More info → Run anyway".
+> - **macOS**: unsigned and not notarised, so Gatekeeper blocks it. If you get
+>   "is damaged and can't be opened", clear the quarantine flag and open it again:
+>
+>   ```bash
+>   xattr -dr com.apple.quarantine /Applications/Ripple.app
+>   ```
+>
+>   Since macOS 15, right-click → Open **no longer works** for a quarantined unsigned
+>   bundle; the command above is required.
+>
+> The bypass is also documented in [desktop/README_en.md](../../desktop/README_en.md) —
+> **told honestly, not papered over**.
 >
 > The desktop build has no notification media controls and no system tray (MPRIS / SMTC is
-> planned), and there is no macOS build (it needs the Apple SDK and signing certificates,
-> which cannot be produced or verified here). Full comparison in
-> [desktop/README_en.md](../../desktop/README_en.md).
+> planned). The macOS build is arm64 only (no Intel hardware to verify on).
+> Full comparison in [desktop/README_en.md](../../desktop/README_en.md).
 
 ### Browser / PWA
 

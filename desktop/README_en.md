@@ -360,29 +360,53 @@ Far faster than push-and-pray.
 | Linux | `.AppImage` | Single file, chmod +x and run |
 | Windows | `.zip` | Contains `Ripple.exe`, unpack and run |
 | Windows | `.exe` (NSIS) | Installer wizard |
+| macOS | `.dmg` | Apple Silicon; mount and drag `Ripple.app` into Applications |
+| macOS | `.tar.gz` | Contains `Ripple.app`; for environments with no DMG mount |
 
 `tar.gz` / `zip` are not native Tauri formats; CI generates them after bundling.
 They contain only the executable plus a README, **with no runtime bundled**
 (WebView comes from the system). The reason is that "unpack and run" is a much lower
 barrier than "install a package manager dependency first".
 
-### Why no macOS
+### macOS: why the answer changed (1.6.0)
 
-CI can compile it, but **nobody can test it** — an unsigned package is blocked
-outright by Gatekeeper ("is damaged and can't be opened"), and being double-clickable
-requires an Apple Developer account ($99/year) plus notarization. An artifact that
-"builds but won't open and was never verified" is worse than not shipping it.
+From 1.3.x through 1.5.x this was **built but never shipped**. The reasoning then was:
 
-When there is a way to verify it, add it back: one line `macos-latest` in
-`matrix.include`.
+> Nobody can test it — an unsigned package is blocked outright by Gatekeeper
+> ("is damaged and can't be opened"), and being double-clickable requires an Apple
+> Developer account ($99/year) plus notarization. An artifact that "builds but won't
+> open and was never verified" is worse than not shipping it.
+
+What changed in 1.6.0 is the **second half** of that premise: there is now a channel
+that can verify it. The first half (the package is still unsigned and Gatekeeper still
+blocks it) **still holds**, so the honest notification changed shape rather than
+disappearing:
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Ripple.app
+```
+
+Since macOS 15, right-click → Open **no longer works** for a quarantined unsigned
+bundle; the command above is required. It is not a trick to slip past security — it is
+Apple's own way of clearing the quarantine flag, and the cost is that the user has to
+acknowledge once "I know this is unsigned".
+
+The `.dmg` / `.app` targets are passed on the CLI via `--bundles` and are **not written
+into `tauri.conf.json`**: that config is shared by all three platforms, and Tauri treats
+an unsupported target as a hard failure rather than a skip — putting them there would
+turn the Linux and Windows bundling red in the bundler stage.
+
+arm64 only: there is no Intel hardware to verify on. A universal build would need
+`lipo` to merge two sets of artifacts and the Intel half would be equally unverified,
+which conflicts with the "don't ship unverified artifacts" principle.
 
 ## Current CI status (verified working)
 
 | Gate | Content | Result |
 |---|---|---|
-| Rust unit tests | Linux + Windows matrix, weapi known-answer vectors | Pass |
+| Rust unit tests | Linux + Windows + **macOS** matrix, weapi known-answer vectors | Pass |
 | Frontend assembly | bridge.js injection point, sw.js exclusion, syntax check | Pass |
-| Bundling | Linux-x64 (deb/appimage/tar.gz) + Windows-x64 (nsis/zip) | Pass |
+| Bundling | Linux-x64 (deb/appimage/tar.gz) + Windows-x64 (nsis/zip) + macOS-arm64 (dmg/tar.gz) | Pass (macOS pending first real run) |
 
 ---
 

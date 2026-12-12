@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>浏览器 / PWA</b>
+  <b>Android 7.0+</b> · <b>Windows x64</b> · <b>Linux x64</b> · <b>macOS arm64</b> · <b>浏览器 / PWA</b>
   <br>
   <b>APK 0.62 MB</b> · <b>无 Gradle</b> · <b>无 AndroidX</b> · <b>MIT</b>
 </p>
@@ -23,7 +23,7 @@
 
 **Ripple（涟漪）是一个第三方网易云音乐客户端**，支持登录自己的账号，界面是自绘的液态玻璃风格。
 
-三端共用同一个前端：**Android App（0.62 MB）· 浏览器 / PWA · 桌面端（Windows / Linux）**。
+三端共用同一个前端：**Android App（0.62 MB）· 浏览器 / PWA · 桌面端（Windows / Linux / macOS）**。
 
 > 在线内容走网易云**真实 weapi 协议**（AES-128-CBC 双层 + textbook RSA），
 > 不是抓公开接口凑合 —— 所以搜索、歌单、每日推荐、我喜欢的表现和官方一致。
@@ -74,7 +74,7 @@
 > `android`），任何人拿它都能签出同包名的 APK。请**只从本仓库 Releases 安装** ——
 > 否则等于把「能覆盖升级你的 Ripple」的权限交给别人。详见 [SECURITY.md](SECURITY.md)。
 
-### 桌面端（Windows / Linux）
+### 桌面端（Windows / Linux / macOS）
 
 同样在 **[Releases](../../releases)** 里，和 APK 放在一起：
 
@@ -85,12 +85,25 @@
 | Linux | `.tar.gz` | 便携版，解压即用 |
 | Windows | `-setup.exe` | NSIS 安装包 |
 | Windows | `.zip` | 绿色版，解压即用 |
+| macOS | `.dmg` | Apple Silicon（arm64），挂载后拖进「应用程序」 |
+| macOS | `.tar.gz` | 便携版，内含 `Ripple.app`，解压即用 |
 
-> 包**未做代码签名**（Windows 证书要花钱，本项目不做）。首次运行会被 SmartScreen 拦，
-> 绕过方法写在 [desktop/README.md](desktop/README.md) —— **如实告知，而不是假装安全**。
+> 所有桌面包**都未做代码签名**（Windows 证书与 Apple Developer 都要花钱，本项目不做）。
 >
-> 桌面端没有通知栏媒体控制与系统托盘（计划做 MPRIS / SMTC），
-> 也没有 macOS 版（需要 Apple SDK + 签名证书，无法产出也无法验证）。
+> - **Windows**：首次运行被 SmartScreen 拦，点「更多信息 → 仍要运行」。
+> - **macOS**：未签名 + 未公证，Gatekeeper 会拦。若双击提示「已损坏，无法打开」，
+>   在终端执行下面这条清掉隔离标记，再双击即可：
+>
+>   ```bash
+>   xattr -dr com.apple.quarantine /Applications/Ripple.app
+>   ```
+>
+>   macOS 15 起「右键 → 打开」对已隔离的未签名包**不再有效**，必须用上面这条命令。
+>
+> 绕过方法也写在 [desktop/README.md](desktop/README.md) —— **如实告知，而不是假装安全**。
+>
+> 桌面端没有通知栏媒体控制与系统托盘（计划做 MPRIS / SMTC）。
+> macOS 版只出 arm64（Intel 机器没有条件验证）。
 > 完整对照表见 [desktop/README.md](desktop/README.md)。
 
 ### 网页版 / PWA

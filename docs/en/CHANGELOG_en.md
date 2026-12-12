@@ -19,6 +19,7 @@ The single source of truth for the version number is `version.json` in the root 
 - **Hot searches are no longer six hard-coded words**: the previous release only rewired the endpoint; this one connects the live list
 - **The first screen no longer jumps, and several misalignments are fixed**: the hero changed height three times while the app loaded (subtitle line count, dot row appearing, font metrics); the hero buttons differed by 29px between cards; a missing `>` in the dot template parsed three dots into one; artist cards ran off the right edge; the membership badge's gold background filled the whole row; the New playlist button was not aligned with the count on its right; the genre strip in the library could be dragged up and down
 - **The artist name on the player page is now actually tappable**: the rendering code in the previous release was right, but the cache stripped `artistIds` from any track that had been played — the input was wrong. The cache no longer loses those fields, and older tracks backfill them automatically
+- **macOS build added**: Apple Silicon (arm64) `.dmg` and `.app.tar.gz`, in the same Release as the APK, Windows and Linux packages. The package is neither signed nor notarised; if opening it says "is damaged", clear the quarantine flag with `xattr -dr com.apple.quarantine /Applications/Ripple.app` (since macOS 15, right-click → Open no longer works for a quarantined unsigned bundle)
 
 ## 1.6.0 details (technical record)
 
@@ -28,7 +29,7 @@ Before release, 1.6.0 went through a full code review. The report lives at
 `docs/code_review_record/zh/代码审查_1.6.0.md` (English: `docs/code_review_record/en/Code_review_1.6.0.md`).
 Four independent reviewers read the diff in parallel, the lead re-checked every item against the
 source, and 23 mutation experiments were run. 31 findings total: **3 blocker / 6 high / 9 medium /
-10 low / 3 docs-and-tests**. All are fixed in this release; guards went from 653 to **691**.
+10 low / 3 docs-and-tests**. All are fixed in this release; guards went from 653 to **692**.
 
 **The three blockers**
 
@@ -342,7 +343,7 @@ The guards are three separate tests (⑩-①②③), each mutation-verified: rem
 
 ### Version and tests
 
-- JS tests 616 → **691**
+- JS tests 616 → **692**
 - Rust unit tests **38**, unchanged
 - 36 new guards in this release (`tests/release-1.6.0.test.js`: 15 for the new features, 21 for the on-device fixes)
   > Note: this line is the count as recorded at the time. The measured value at 1.6.0 freeze is **37** (16 + 14 + 7); the summary at the top of this file and `scripts/test-count.js` are authoritative.
@@ -464,6 +465,61 @@ read-side `ensureTrackIds` backfill → red. The guard also holds the opposite l
 no ids must fall back to plain text** — never emit an `<a>` just to make it "tappable", since a
 dead link is worse than no entry at all.
 
+
+### (23) macOS package: from "not shipped" to "shipped"
+
+From 1.3.x through 1.5.x the desktop README carried an explicit judgement:
+
+> there is no macOS build (it needs the Apple SDK and signing certificates,
+> which cannot be produced or verified here).
+
+That sentence bundled **two reasons of very different kinds**:
+
+| Reason | State at 1.6.0 |
+|---|---|
+| "Cannot be produced" — needs the Apple SDK / Xcode | `macos-latest` runners ship with it, so it **can** be produced |
+| "Cannot be verified" — nobody could install and run it | there is a verification channel now |
+| "Unsigned packages are blocked by Gatekeeper" | **still true** — but that is something to disclose, not a reason not to ship |
+
+So this release overturns the last two while keeping the third exactly as it was;
+the handling changes from "don't publish" to "publish, and document the bypass clearly":
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Ripple.app
+```
+
+That command is worth spelling out rather than glossing over: **since macOS 15,
+right-click → Open no longer works** for a quarantined unsigned bundle, and telling
+users only "right-click and open" would make them think the package is actually broken.
+`xattr` is Apple's own way of clearing the quarantine flag; the cost is that the user
+has to confirm once that they know it is unsigned.
+
+**A technical detail: `dmg` / `app` must not go into `tauri.conf.json`.**
+That config is **shared by all three platforms**, and Tauri treats a target the platform
+cannot build as a **hard failure**, not a skip. Putting `dmg` into `bundle.targets` turns
+the Linux and Windows bundlers red — a change meant to "get macOS building" would break
+all three platforms. So the two macOS targets are passed on the CLI as
+`--bundles app,dmg` and the config is left untouched.
+
+**arm64 only**: there is no Intel hardware to verify on. A universal build needs `lipo`
+to merge two sets of artifacts and the Intel half would be equally unverified, which
+conflicts with the "don't ship unverified artifacts" principle.
+
+Guard `(13)` pins four things (all four mutation-tested; reverting any one turns it red):
+the matrix must contain `macos-latest`; `dmg`/`app` must **not** appear in the shared
+`tauri.conf.json`; the Release gather `find` must collect `*.dmg`; and **the artifact
+count threshold must rise from 5 to 6**. That last one is the real defence against
+"silently losing a platform": with the threshold still at 5, even a completely missing
+dmg passes, because `apk + linux tar.gz + windows zip + deb + AppImage + exe` is exactly 5.
+
+> **iOS (IPA) is deferred to 1.6.1.** It was assessed for this release and blocked on a
+> hard prerequisite: a Tauri iOS build requires cross-compiling with the Apple SDK
+> (on this machine `cargo check --target aarch64-apple-ios` fails outright with
+> `failed to find tool "xcrun"`), and it requires restructuring `main.rs` from a
+> "single binary" into a "`staticlib` + `mobile_entry_point`" shape — the desktop-only
+> lyric overlay window, the single-instance lock and `open_external` all need `cfg`
+> gates plus mobile fallbacks. That is not "add one target" work, so it becomes its own
+> release rather than being crammed into 1.6.0.
 
 ## 1.5.5 — Twenty-ninth Version
 

@@ -359,26 +359,47 @@ curl -X POST -H "Authorization: token $GH_TOKEN" \
 | Linux | `.AppImage` | 单文件，chmod +x 直接跑 |
 | Windows | `.zip` | 内含 `Ripple.exe`，解压即用 |
 | Windows | `.exe` (NSIS) | 安装向导 |
+| macOS | `.dmg` | Apple Silicon，挂载后把 `Ripple.app` 拖进「应用程序」 |
+| macOS | `.tar.gz` | 内含 `Ripple.app`，解压即用（无 DMG 挂载权限的环境用它） |
 
 `tar.gz` / `zip` 不是 Tauri 原生格式，由 CI 在打包后额外生成：
 里面只有可执行文件 + 一份说明，**不带任何运行时**（WebView 用系统自带的）。
 这样做的理由是「解压即用」比「先装包管理器依赖」低得多。
 
-### 为什么没有 macOS
+### macOS：从「不出」到「出」的理由变化（1.6.0）
 
-CI 能编译，但**没人能测** —— 未签名包会被 Gatekeeper 直接拦掉
-（「已损坏，无法打开」），要真正能双击需要 Apple Developer（$99/年）+ 公证流程。
-一个「能编出来但打不开、也没人验证过」的产物，不如不发布。
+1.3.x～1.5.x 一直是**能编但不发**。当时的判断是：
 
-等有条件验证时再加回来：`matrix.include` 里补一行 `macos-latest` 即可。
+> 没人能测 —— 未签名包会被 Gatekeeper 直接拦掉（「已损坏，无法打开」），
+> 要真正能双击需要 Apple Developer（$99/年）+ 公证流程。
+> 一个「能编出来但打不开、也没人验证过」的产物，不如不发布。
+
+1.6.0 改变的是这个前提的**后半句**：现在有可用的验证渠道了。前提的前半句
+（包仍未签名、仍会被 Gatekeeper 拦）**依然成立**，所以诚实告知的方式变了，
+而不是消失：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Ripple.app
+```
+
+macOS 15 起「右键 → 打开」对已隔离的未签名包**不再有效**，必须用上面这条。
+这条命令不是绕过安全机制的花招，它就是 macOS 官方的隔离标记清除方式；
+代价是用户必须自己确认一次「我知道这是个未签名包」。
+
+`.dmg` / `.app` 两个 target 通过 CLI 的 `--bundles` 传，**不写进
+`tauri.conf.json`**：那份 conf 是三平台共用的，而 tauri 对「本平台不支持的
+target」是硬失败而不是跳过 —— 写进去会让 Linux 与 Windows 的打包红在 bundler 阶段。
+
+只出 arm64：没有 Intel 机器可验证。要出 universal 需要 `lipo` 合并两套
+编译产物，而 Intel 那一半同样无人验证，和「不出未验证产物」的原则冲突。
 
 ## 当前 CI 状态（已验证可用）
 
 | 关卡 | 内容 | 结果 |
 |---|---|---|
-| Rust 单测 | Linux + Windows 矩阵，weapi 固定向量 | ✅ |
+| Rust 单测 | Linux + Windows + **macOS** 矩阵，weapi 固定向量 | ✅ |
 | 前端组装 | bridge.js 注入位置、sw.js 排除、语法检查 | ✅ |
-| 打包 | Linux-x64（deb/appimage/tar.gz）+ Windows-x64（nsis/zip） | ✅ |
+| 打包 | Linux-x64（deb/appimage/tar.gz）+ Windows-x64（nsis/zip）+ macOS-arm64（dmg/tar.gz） | ✅（macOS 待首次实跑确认） |
 
 ---
 

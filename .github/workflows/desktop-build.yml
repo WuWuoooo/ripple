@@ -11,7 +11,7 @@ name: desktop
 #     （发版走手动 dispatch；release job 的条件里显式要求 workflow_dispatch）
 #   · push 到 feat/desktop-tauri 等桌面分支 → 自动构建，产出 Artifacts
 #   · workflow_dispatch（手动）→ 在 main 上触发时会走 release job，
-#     把 Linux / Windows 产物并进该版本的 Release（本项目不产出 macOS 包）
+#     把 Linux / Windows / macOS 产物并进该版本的 Release
 #
 # H-13（审查 1.3.8）：以前下面的 branches 列表里**没有 main**。
 #   而 pull_request 触发对所有分支生效 —— 于是「在 main 上直接提交（不走 PR）」
@@ -66,7 +66,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest]
+        # 1.6.0 起加入 macos-latest：macOS 包开始产出，所以 Rust 单测必须
+        # 在它上面也真跑一遍。以前只跑 Linux + Windows，macOS 的
+        # prefer_opaque / open_external / 单实例锁三处 cfg 分支从来没被编译过，
+        # 只被 release-1.4.2.test.js 的**源码正则**守着。
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
 
@@ -218,11 +222,22 @@ jobs:
           - os: windows-latest
             label: Windows-x64
             artifact: windows-x64
-    # 为什么没有 macOS：
-    #   CI 能编译，但**没人能测** —— 未签名包会被 Gatekeeper 直接拦掉，
-    #   要真正能双击打开需要 Apple Developer（$99/年）+ 公证流程。
-    #   一个「能编出来但打不开、也没人验证过」的产物，不如不发布。
-    #   等有条件验证时再加回来（matrix 里补一行 macos-latest 即可）。
+          # 1.6.0 起产出 macOS 包（.dmg + .app.tar.gz）。
+          #
+          # 历史：1.3.x～1.5.x 一直是「能编但不发」，理由写在原注释里 ——
+          #   「未签名包会被 Gatekeeper 拦，没条件验证，不发没验证过的东西」。
+          # 这个理由本身是对的，1.6.0 依然成立（包**仍未签名**）。
+          # 改变的是另一半：现在有人能装能测了，于是「没人验证」不再成立 ——
+          # 产物先发出去给人试，用户在系统提示里手动放行即可。
+          #
+          # ⚠️ 未签名 + 未公证的实测后果，必须写进 README，别让用户以为坏了：
+          #   · macOS 15+ 上双开 .app 会被拦成「已损坏，无法打开」，
+          #     正确放行方式是 `xattr -dr com.apple.quarantine <app>`，
+          #     不是「右键打开」（那条在 15+ 上对已隔离的未签名包已无效）；
+          #   · 走 Homebrew / 终端启动可以绕过隔离标记。
+          - os: macos-latest
+            label: macOS-arm64
+            artifact: macos-arm64
     steps:
       - uses: actions/checkout@v7
 
@@ -259,7 +274,15 @@ jobs:
         run: |
           cargo install tauri-cli --version "^2" --locked || cargo install tauri-cli --version "^2"
 
-      - name: 打包
+      # ★ macOS 的 target 通过命令行给，不写进 tauri.conf.json。
+      #
+      # 为什么不在 conf 的 bundle.targets 里加 "dmg"/"app"：
+      # 那份 conf 是**三平台共用**的，而 tauri 对「本平台不支持的 target」
+      # 是硬失败（不是跳过）。把 dmg/app 写进去，Linux 与 Windows 的打包
+      # 会直接红在 bundler 阶段。所以按平台在 CLI 上指定，
+      # Linux/Windows 继续走 conf 里的 deb/appimage/nsis。
+      - name: 打包（Linux / Windows）
+        if: matrix.os != 'macos-latest'
         working-directory: desktop/src-tauri
         run: cargo tauri build --verbose
         env:
@@ -268,12 +291,29 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ''
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
 
+      - name: 打包（macOS）
+        if: matrix.os == 'macos-latest'
+        working-directory: desktop/src-tauri
+        run: |
+          # --bundles app,dmg 只在本平台加，见上一步的长注释。
+          #
+          # DMG 是 macOS 用户唯一「看一眼就懂」的安装形态：挂载 → 拖进
+          # Applications。只给 .app 目录的话，用户得手动从压缩包里拖，
+          # 而且拖完还容易直接双击「解压出来的那一份」而不是拖装的那份。
+          cargo tauri build --verbose --bundles app,dmg
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ''
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ''
+          # 未签名构建：显式声明跳过签名与公证。
+          # 不设的话，tauri 会尝试找钥匙串里的 Developer ID 证书。
+          CI: 'true'
+
       # 额外产一个 tar.gz：Tauri 自己不出这种格式，但它是最通用的分发形态
       # （解压即用、不依赖包管理器、ARM/x86 都能用）。
       # 额外产一个 tar.gz / zip：Tauri 自己不出这两种格式，但它们是最通用的
       # 分发形态 —— 解压即用、不依赖包管理器、不挑发行版。
       # 里面只有可执行文件 + 一份说明，不带任何运行时（WebView 用系统的）。
-      - name: 附加产出 tar.gz（Linux）/ zip（Windows）
+      - name: 附加产出 tar.gz（Linux / macOS）/ zip（Windows）
         if: always()
         shell: bash
         run: |
@@ -282,7 +322,33 @@ jobs:
           REL=desktop/src-tauri/target/release
           STAGE="$RUNNER_TEMP/ripple-stage"
           mkdir -p "$STAGE"
-          if [ "${{ matrix.os }}" = "ubuntu-22.04" ]; then
+          if [ "${{ matrix.os }}" = "macos-latest" ]; then
+            # macOS 走 Tauri 自己产出的 .dmg 与 .app（见「打包（macOS）」）。
+            # 这里只额外产一个 tar.gz —— 方便在没有 DMG 挂载权限的环境
+            # （容器、CI、远程 ssh）里直接解压跑，也便于校验 .app 结构。
+            APP="$REL/bundle/macos/Ripple.app"
+            if [ ! -d "$APP" ]; then
+              echo "::error::找不到 $APP —— 打包步骤没产出 .app"
+              exit 1
+            fi
+            cp -R "$APP" "$STAGE/Ripple.app"
+            printf '%s\n' \
+              "Ripple 涟漪 · 桌面端（macOS arm64）" \
+              "" \
+              "安装：" \
+              "  把 Ripple.app 拖进「应用程序」文件夹" \
+              "" \
+              "⚠️ 本包未做代码签名与公证。macOS 的 Gatekeeper 会拦它。" \
+              "   若双击提示「已损坏，无法打开」，在终端执行：" \
+              "     xattr -dr com.apple.quarantine /Applications/Ripple.app" \
+              "   然后重新双击即可。" \
+              "" \
+              "   注意：macOS 15 起「右键 → 打开」对已隔离的未签名包**不再有效**，" \
+              "   必须用上面那条 xattr 命令清除隔离标记。" \
+              > "$STAGE/README.txt"
+            (cd "$STAGE" && tar czf "$GITHUB_WORKSPACE/Ripple-${VN}-macos-$(uname -m).tar.gz" Ripple.app README.txt)
+            echo "macOS tar.gz 已产出"
+          elif [ "${{ matrix.os }}" = "ubuntu-22.04" ]; then
             cp "$REL/ripple" "$STAGE/ripple" 2>/dev/null || true
             printf '%s\n' \
               "Ripple 涟漪 · 桌面端" \
@@ -443,9 +509,12 @@ jobs:
           #
           # 只排 tools/ 而不是逐个点名文件：工具名带可变 sha、还会新增插件，
           # 按目录排除才是稳定的判据。
+          # 1.6.0：macOS 的 .dmg 也在这里收。用 `*.dmg` 而不是点名文件：
+          # Tauri 产出的名字是 Ripple_<ver>_<arch>.dmg，arch 随 runner 变
+          # （macos-latest 目前是 arm64，将来可能变），点名会漏。
           find dist -type f \
             -not -path '*/bundle/appimage/tools/*' \
-            \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' \) \
+            \( -name '*.deb' -o -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.dmg' \) \
             -exec cp -v {} release/ \; 2>/dev/null || true
           echo "=== release/ ==="
           ls -lh release/ || true
@@ -457,8 +526,12 @@ jobs:
           COUNT=$(find release -maxdepth 1 -type f | wc -l)
           echo "文件数：$COUNT"
           # 少于 5 个说明有平台没产物，别静默发一个残缺的 Release
-          if [ "$COUNT" -lt 5 ]; then
-            echo "::error::产物只有 $COUNT 个，预期至少 5 个（apk/tar.gz/zip/deb/AppImage/exe）。请检查上一步的收拢日志。"
+          # 1.6.0：macOS 加入后预期 7 个
+          # （apk / linux tar.gz / windows zip / deb / AppImage / exe / dmg）。
+          # 门槛设 6 而不是 7：某个平台临时挂了还没到「必须拦住」的程度，
+          # 但比 5 更能暴露「macOS 那趟整个没产物」这种新问题。
+          if [ "$COUNT" -lt 6 ]; then
+            echo "::error::产物只有 $COUNT 个，预期至少 6 个（apk/linux tar.gz/windows zip/deb/AppImage/exe/dmg）。请检查上一步的收拢日志。"
             exit 1
           fi
 

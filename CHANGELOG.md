@@ -26,12 +26,13 @@ Gradle / Java / 网页 / Service Worker 缓存名（`app/sw.js` 的 `CACHE`）�
 - **热搜不再是写死的六个词**：上一版只换了接口管道，界面还是常量；这一版接上了实时热搜
 - **首屏不抖、几个错位都对齐了**：打开 App 时 hero 高度会变三次（副标题行数、圆点条显隐、字体度量差）；三张 hero 的按钮上下错 29px；圆点模板漏了一个 `>` 导致三个圆点被解析成一个；歌手卡右边界跑出屏幕；会员角标金色底铺满整行；新建歌单按钮与右侧计数不对齐；曲库分类条能被上下拖动
 - **播放页的歌手名真的能点了**：上一版渲染代码是对的，但播放过的歌会被缓存精简掉 `artistIds`，进料是错的；这一版缓存不再丢字段，老曲目还会自动补一次
+- **来了 macOS 版**：Apple Silicon（arm64）的 `.dmg` 与 `.app.tar.gz`，和 APK、Windows、Linux 包放在同一个 Release 里。包未签名也未公证，双击若提示「已损坏」，用 `xattr -dr com.apple.quarantine /Applications/Ripple.app` 清掉隔离标记即可（macOS 15 起「右键 → 打开」对已隔离的未签名包已无效）
 
 ## 1.6.0 详情（技术记录）
 
 ### ⓪ 代码审查（1.6.0 定稿）—— 31 条报告的修复
 
-1.6.0 在发版前做了一次全量代码审查，报告在 `docs/code_review_record/zh/代码审查_1.6.0.md`（英文版 `docs/code_review_record/en/Code_review_1.6.0.md`）。四名独立上下文审查员并行深读 + 组长回源码复核 + 23 次变异实验，共 31 条：**3 blocker / 6 high / 9 medium / 10 low / 3 文档测试**。本轮全部修完，护栏从 653 增至 **691** 条。
+1.6.0 在发版前做了一次全量代码审查，报告在 `docs/code_review_record/zh/代码审查_1.6.0.md`（英文版 `docs/code_review_record/en/Code_review_1.6.0.md`）。四名独立上下文审查员并行深读 + 组长回源码复核 + 23 次变异实验，共 31 条：**3 blocker / 6 high / 9 medium / 10 low / 3 文档测试**。本轮全部修完，护栏从 653 增至 **692** 条。
 
 **三条 blocker 的根因摘要**
 
@@ -207,7 +208,7 @@ D-1 护栏条数从 36/37/39 三种口径统一为实测 **37 条 = 16 + 14 + 7*
 
 ### 版本与测试
 
-- JS 测试 616 → **691** 条
+- JS 测试 616 → **692** 条
 - Rust 单测 **38** 条不变
 - 本版 36 条新护栏（`tests/release-1.6.0.test.js`：新能力 15 条 + 真机问题修复 21 条）
   > 注：这行是当时的记录，分项已过时。1.6.0 定稿时的实测值是 **37** 条（新能力 16 + 真机修复 14 + 第三轮回归 7），以文件开头的摘要与 `scripts/test-count.js` 为准。
@@ -304,6 +305,52 @@ margin 还回占位（与 `.chiprow` 同一套数值）。
 `ensureTrackIds` 兜底 → 红。另外守住反面：**没有 id 的老曲目必须退回纯文本**，
 不许为了「可点」无脑输出 `<a>`（那会生成点了没反应的假链接，比没有入口更糟）。
 
+### ㉓ macOS 包：从「不出」到「出」
+
+1.3.x～1.5.x 的桌面 README 里写着一条明确的判断：
+
+> 没有 macOS 版（需要 Apple SDK + 签名证书，无法产出也无法验证）。
+
+这句话其实是**两个理由捆在一起**，而它们的性质完全不同：
+
+| 理由 | 1.6.0 的状态 |
+|---|---|
+| 「无法产出」—— 需要 Apple SDK / Xcode | CI 的 `macos-latest` runner 自带，**可以产出** |
+| 「无法验证」—— 没人能装能跑 | 现在有验证渠道了 |
+| 「未签名会被 Gatekeeper 拦」 | **依然成立**，但这是要如实告知的事，不是不发的理由 |
+
+所以这一版只推翻了后面两条，第三条原样保留 —— 处理方式从「不发布」变成
+「发布 + 把放行方法写清楚」：
+
+```bash
+xattr -dr com.apple.quarantine /Applications/Ripple.app
+```
+
+`xattr` 这条命令值得在文档里写明而不是含糊过去：**macOS 15 起「右键 → 打开」
+对已隔离的未签名包已经不再有效**，只写「右键打开」会让用户以为包真的坏了。
+这是 macOS 官方清除隔离标记的方式，代价是用户要自己确认一次「我知道这是未签名包」。
+
+**一个技术细节：`dmg` / `app` 不能写进 `tauri.conf.json`。**
+那份 conf 是**三平台共用**的，而 Tauri 对「本平台不支持的 target」是**硬失败**
+（不是跳过）。把 `dmg` 写进 `bundle.targets`，Linux 与 Windows 的 bundler 会直接红 --
+一个「想让 macOS 出包」的改动，代价是三端全都编不出来。
+所以 macOS 的两个 target 走 CLI 的 `--bundles app,dmg`，conf 一行不动。
+
+**只出 arm64**：没有 Intel 机器可验证。universal 包要用 `lipo` 合并两套产物，
+而 Intel 那一半同样无人验证，与「不发没验证过的产物」的原则冲突。
+
+护栏 `⑬` 钉了四件事（四条都做过变异验证，退回任一处即红）：矩阵里必须有
+`macos-latest`；`dmg`/`app` **不许**出现在共用的 `tauri.conf.json` 里；Release
+收拢的 `find` 必须捞 `*.dmg`；**产物数门槛必须从 5 涨到 6** —— 最后这条才是
+「静默少一个平台」的真正防线：门槛还是 5 的话，即使 dmg 完全没产出，
+`apk + linux tar.gz + windows zip + deb + AppImage + exe` 正好 5 个也能过关。
+
+> **iOS（IPA）推迟到 1.6.1。** 这一版评估过，卡在硬前提上：
+> Tauri 的 iOS 包必须用 Apple SDK 交叉编译（本机实测 `cargo check
+> --target aarch64-apple-ios` 直接报 `failed to find tool "xcrun"`），而且要把
+> `main.rs` 从「单二进制」重构成「`staticlib` + `mobile_entry_point`」的形态 ——
+> 桌面专属的歌词小窗、单实例锁、`open_external` 都要加 `cfg` 门并给移动端
+> 做降级。那不是「补个 target」的量级，所以拆成独立一版做，不塞进 1.6.0。
 
 ## 1.5.5 — 第二十九个版本
 

@@ -1366,3 +1366,83 @@ test('⑪-⑦ 播放页歌手名可点：onlineCache 记录必须留住 artistId
     'renderNP 没有对「缺 id 的老曲目」补 song_detail —— 升级前落盘的旧缓存'
     + '会永远点不了（写入侧修好只对以后新播的歌生效）');
 });
+
+/* ===========================================================================
+ * ⑬ macOS 包：从「不出」到「出」
+ * ===========================================================================
+ *
+ * 1.3.x～1.5.x 一直是「能编但不发」，理由写在 desktop/README.md 里：
+ * 未签名包会被 Gatekeeper 拦、没人能验证、不发没验证过的东西。
+ *
+ * 1.6.0 改了另一半前提（有人能测了），于是 macOS 进打包矩阵。
+ * 但这带来一组**很容易在下次改动里静默丢失**的东西：
+ *
+ *   · 矩阵里有 macos，但打包装的是 conf 里的 targets（deb/appimage/nsis）
+ *     → macOS 那趟跑完一个 .dmg 都没有；
+ *   · dmg/app 被写进 tauri.conf.json → Linux / Windows 的 bundler 直接红
+ *     （tauri 对不支持的 target 是硬失败，不是跳过）；
+ *   · release job 的 find 只捞 deb/AppImage/exe → dmg 永远挂不上 Release，
+ *     而「产物数 >= 5」的门槛照样能满足，于是**静默少一个平台**。
+ *
+ * 第三条尤其值得单独钉：它与 1.4.1 那次「linuxdeploy 工具被当成产物」
+ * 是同一个 find 的两种错法 —— 一次是多收了不该收的，一次是少收了该收的。
+ * 所以这里不只断言「有 dmg」，还断言**乐观门槛跟着涨**，否则缺一个平台
+ * 也发现不了。
+ *
+ * 变异方向：
+ *   ① 删掉 matrix 里的 macos-latest → 红；
+ *   ② 把 dmg/app 写进 tauri.conf.json 的 targets → 红；
+ *   ③ 从收拢 find 里删掉 -name '*.dmg' → 红；
+ *   ④ 把产物数门槛改回 5 → 红。
+ */
+test('⑬ macOS 包：矩阵有 macos、targets 不写进共用 conf、dmg 被收拢且门槛跟着涨', () => {
+  const yml = read('.github', 'workflows', 'desktop-build.yml');
+  const conf = JSON.parse(read('desktop', 'src-tauri', 'tauri.conf.json'));
+
+  /* ① 打包矩阵里必须有 macos-latest */
+  assert.match(yml, /-\s*os:\s*macos-latest/,
+    'bundle 的 matrix.include 里没有 macos-latest —— macOS 包不会产出');
+
+  /* ② dmg / app 不能出现在共用的 tauri.conf.json 的 targets 里。
+   *
+   * 理由：conf 是三平台共用的，而 tauri 对「本平台不支持的 target」是
+   * 硬失败。写进去 Linux/Windows 就会红在 bundler 阶段 —— 一个「想让 macOS
+   * 出包」的改动，代价是三端全都编不出来。
+   */
+  const targets = (conf.bundle && conf.bundle.targets) || [];
+  assert.ok(!targets.includes('dmg'),
+    'dmg 被写进了 tauri.conf.json 的 bundle.targets —— 那是三平台共用的配置，'
+    + 'tauri 对不支持的 target 是硬失败，Linux/Windows 会在 bundler 阶段直接红。'
+    + 'macOS 的 target 必须在 CLI 上用 --bundles 传');
+  assert.ok(!targets.includes('app'),
+    'app 同上：不能进共用 conf');
+  assert.match(yml, /--bundles app,dmg/,
+    'macOS 那一步必须用 --bundles app,dmg 显式指定（conf 里不能写）');
+
+  /* ③ release job 收拢产物时必须捞 .dmg */
+  const iFind = yml.indexOf('find dist -type f');
+  assert.ok(iFind > 0, '找不到收拢安装包的 find');
+  const seg = yml.slice(iFind, yml.indexOf('echo "=== release/ ==="', iFind));
+  assert.match(seg, /-name '\*\.dmg'/,
+    '收拢安装包的 find 没有 -name \'*.dmg\' —— macOS 的 DMG 装不进 Release。'
+    + '注意这与 1.4.1「多收了 linuxdeploy 工具」是同一个 find 的相反错法');
+  /* 原有的三类不能因此被挤掉（回归保护） */
+  assert.match(seg, /-name '\*\.deb'/, '仍要收 deb');
+  assert.match(seg, /-name '\*\.AppImage'/, '仍要收 AppImage');
+  assert.match(seg, /-name '\*-setup\.exe'/, '仍要收 setup.exe');
+  /* 工具目录的排除不能丢（1.4.1 的老护栏，这里复查一遍） */
+  assert.match(seg, /-not -path '\*\/bundle\/appimage\/tools\/\*'/,
+    '1.4.1 的排除条件丢了 —— Tauri 的 linuxdeploy 工具会被当成产物挂上去');
+
+  /* ④ 产物数门槛必须跟着涨。
+   *
+   * 这条是「静默少一个平台」的真正防线：门槛还是 5 的话，即使 dmg 完全
+   * 没产出，release job 也照样通过（apk + 2 个 linux + 2 个 windows = 5）。
+   * 抬头看 count 的注释就知道预期是 7，这里钉住「不低于 6」。
+   */
+  const m = /if \[ "\$COUNT" -lt (\d+) \]/.exec(yml);
+  assert.ok(m, '找不到产物数门槛的断言');
+  assert.ok(Number(m[1]) >= 6,
+    '产物数门槛还是 ' + m[1] + ' —— macOS 的 dmg 缺失时这条检查无法发现'
+    + '（apk + linux tar.gz + windows zip + deb + AppImage + exe 正好 5 个就能过）');
+});
