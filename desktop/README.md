@@ -433,7 +433,7 @@ iOS 之所以没有独立歌词窗，是因为窗口形态依赖 `transparent` /
 | Rust 单测 | Linux + Windows + **macOS** 矩阵，weapi 固定向量 | ✅ |
 | 前端组装 | bridge.js 注入位置、sw.js 排除、语法检查 | ✅ |
 | 打包 | Linux-x64（deb/appimage/tar.gz）+ Windows-x64（nsis/zip）+ macOS-arm64（dmg/tar.gz） | ✅ |
-| iOS 打包 | 独立 job：`tauri ios init` + `build --no-sign` → 未签名 IPA | ⏳ 待首次实跑确认 |
+| iOS 打包 | 独立 job：`tauri ios init` + `build --no-sign` → 未签名 IPA（3.0 MB，已解包核对 Info.plist / 二进制 / 内嵌资源 / 未签名状态） | ✅ |
 
 ---
 

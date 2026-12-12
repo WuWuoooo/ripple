@@ -78,11 +78,51 @@ The criterion uses the UA (WKWebView always carries iPhone/iPad/iPod; iPadOS 13+
 
 At the same time the "Android-only" criterion was split out of `isDesktopShell()` into `isNativeNonAndroidShell()`: the former means **desktop** (used for "collapse low-frequency groups" — a wide desktop should not collapse, an iOS phone screen should, the two are opposite), the latter means **any non-Android native shell**. One predicate serving two opposite meanings was the easiest trap to leave in this release.
 
+### (5) The four reds on the first CI run — two of them were invisible locally
+
+The first push turned both workflows red. Each of the four was traced, and **every one was introduced by this restructure**, not by the environment:
+
+| # | Symptom | Cause | Reproducible locally? |
+|---|---|---|---|
+| 1 | Rust tests red on all three platforms, proc-macro panic at `src/lib.rs:139` | `generate_context!()` moved into the lib, so it reads `frontendDist` (`../dist`) at **compile time**, while the test job only runs `cargo test --lib` and never assembles the frontend | **No** — the local `desktop/dist/` was left over from an earlier build and happened to exist |
+| 2 | Two 1.4.1 historical guards red | they hard-coded a read of `main.rs`, while `prefer_opaque` / `linux_has_compositor` now live in `lyric.rs` | yes |
+| 3 | 1.4.2 L-3 red | same as above | yes |
+| 4 | 1.4.2 M-5 red | the CHANGELOG said `JS 测试 **694 → 711**` while the check wants `JS 测试 694 → **711**` (`**` in front of the number breaks the match) | yes |
+
+Number 1 is the one worth remembering: at 1.6.0 and earlier this code lived in `main.rs` (a bin), and `cargo test --lib` **does not compile the bin**, so "the test job needs no frontend" held for years. Moving the entry point into the lib invalidated that premise — a **side cost of a structural refactor**, not a mistake by any one person.
+
+Reproducing locally is trivial: `rm -rf desktop/dist && cargo test --lib` produces the identical panic; then `bash desktop/build-frontend.sh` and it is green again. **A textbook case of "works on my machine"**: the local `dist` was dirty state, while CI always starts from a fresh checkout.
+
+The fix: add `setup-node` + `build-frontend.sh` to the test job, and it must come **before** `cargo test`. No workaround such as hiding `generate_context!` behind `cfg(test)` — the Context is a genuine dependency shared by all platforms, and hiding it only buries the problem.
+
+For 2 and 3 the fix was to widen the **read scope**, not to weaken the assertions: a new `NATIVE_RS` constant concatenates `lib.rs`/`app.rs`/`lyric.rs`/`main.rs`. The facts those guards defend ("on Windows, `prefer_opaque = true`") have nothing to do with which file the code sits in; hard-coding a filename is what makes a refactor turn historical guards red, and that is the recurring "criterion drifts with implementation location" failure.
+
+Guard `(17)` pins number 1: the test job must include `build-frontend.sh`, must include `setup-node`, and assembly must precede `cargo test`. Mutation-verified: removing the assembly step turns it red.
+
+(While writing that guard I hit a small trap: slicing the job with `/^\s+test:$/m` anchors on the blank lines **before** the job name, because `\s` matches newlines — the slice came back as newlines only and the assertion saw an empty string. `[ \t]+` is what actually lands on the name line.)
+
+### (6) The iOS artifact checked item by item (CI green is not the same as correct artifacts)
+
+Following this project's standing rule, a green CI is not enough — the IPA was downloaded, unpacked and checked item by item:
+
+| Item | Measured |
+|---|---|
+| Structure | `Payload/Ripple.app/` plus 13 entries, conforming to the IPA layout |
+| Binary | `Mach-O 64-bit arm64 executable`, 5,852,416 bytes (PIE + TLV descriptors) |
+| `CFBundleIdentifier` | `com.ripple.app.desktop` |
+| `CFBundleShortVersionString` / `CFBundleVersion` | both `1.6.1` (derived from `version`, no hand-written ninth copy) |
+| `MinimumOSVersion` | `15.0` (matches `bundle.iOS.minimumSystemVersion`) |
+| `NSMicrophoneUsageDescription` | **actually merged in** — without it, requesting the microphone on iOS terminates the process |
+| `UIApplicationSceneManifest` | absent (single-window app, as intended) |
+| Frontend assets | `js/app.js` / `bridge.js` / `css/layouts.css` / `lyric.html` are embedded in the binary; `sw.js` is correctly **absent** |
+| Signing | **no** `_CodeSignature`, **no** `embedded.mobileprovision` — exactly what "unsigned" should look like, and the precondition for iDroid v0.6+ adding an ad-hoc signature itself |
+
 ### Version and tests
 
 - JS tests 694 → **711** (this round only touched the desktop and native layers; the 16 new guards are listed below)
 - Rust unit tests **38** (`cargo test --lib`, all green)
 - Java tests **32**
+- **The first CI run went red in four places — all four were real regressions introduced by this restructure** (see section (5) below)
 - New guard file `release-1.6.1.test.js`, **17** tests, six of them mutation-verified (removing `staticlib`, dropping `mobile_entry_point`, hard-coding `platform` back to `'desktop'`, lowering the threshold back to 6, dropping the `feat/ios-*` trigger, dropping the frontend-assembly step from the test job — each was confirmed red before being trusted). They pin: the post-restructure file layout, `crate-type` containing `staticlib`, `mobile_entry_point` living in the lib, the command table opening per cfg, the shape of the CI iOS job, the IPA being collected into the Release, the artifact-count threshold rising to 7, `platform` not being hard-coded, `isDesktopShell` / `isNativeNonAndroidShell` staying separate, and `Info.ios.plist` carrying `NSMicrophoneUsageDescription` (without it, requesting the microphone on iOS **terminates the process**)
 
 ## 1.6.0 — Thirtieth Version

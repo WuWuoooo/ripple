@@ -85,11 +85,51 @@ iDroid 的校验函数只查三件事：有 arm64 slice、文件未被截断、�
 
 同时把「Android 专属」的判据从 `isDesktopShell()` 拆成 `isNativeNonAndroidShell()`：前者语义是**桌面端**（用于「折叠低频分组」—— 桌面宽屏不该折，iOS 手机屏该折，两者相反），后者语义是**任何非 Android 原生壳**。一个判据同时服务两种相反语义，是这版最容易埋雷的地方。
 
+### ⑤ CI 第一轮全红的四处 —— 其中两处本机测不出来
+
+第一次推上去，`build` 与 `desktop` 两个 workflow **同时红**。四条逐个查清，**全都是这次重构引入的**，不是环境的锅：
+
+| # | 现象 | 根因 | 本机能不能测出来 |
+|---|---|---|---|
+| ① | 三个平台的 Rust 测试一起红，`src/lib.rs:139` proc macro panic | `generate_context!()` 搬进 lib 后**编译期**就要读 `frontendDist`（`../dist`），而测试 job 只跑 `cargo test --lib`、从不组装前端 | **不能** —— 本机 `desktop/dist/` 是之前构建的残留、恰好存在 |
+| ② | 1.4.1 的两条历史护栏红 | 它们写死读 `main.rs`，而 `prefer_opaque` / `linux_has_compositor` 那段代码现在住在 `lyric.rs` | 能 |
+| ③ | 1.4.2 的 L-3 红 | 同上 | 能 |
+| ④ | 1.4.2 的 M-5 红 | CHANGELOG 写成 `JS 测试 **694 → 711**`，而判据正则要 `JS 测试 694 → **711**`（`**` 挡在数字前就匹配不到） | 能 |
+
+① 最值得记：1.6.0 及以前这段代码在 `main.rs`（bin），而 `cargo test --lib` **不编译 bin**，所以「测试 job 不需要前端」这个前提一直成立。把入口搬进 lib 之后前提失效了 —— 这是结构重构的**连带成本**，不是谁写错了。
+
+本机复现方式很直接：`rm -rf desktop/dist && cargo test --lib`，立刻拿到同一句 panic。然后 `bash desktop/build-frontend.sh` 再跑即绿。**这就是「本机能跑 ≠ CI 能跑」的教科书案例**：本机那份 dist 是脏状态，而 CI 每次都是全新 checkout。
+
+修法：测试 job 里加 `setup-node` + `build-frontend.sh`，且必须在 `cargo test` **之前**。没有用「把 `generate_context!` 塞进 `cfg(test)`」这类绕法 —— Context 本来就是三端共用的真实依赖，绕过去只会掩盖它。
+
+② ③ 的修法不是改断言，而是**改读取范围**：新增 `NATIVE_RS`（`lib.rs`/`app.rs`/`lyric.rs`/`main.rs` 拼接），判据本身一个字没动。理由是那些断言要守的事实（"Windows 上 prefer_opaque = true"）跟代码放在哪个文件无关 —— 写死文件名才会让「重构挪文件」把历史护栏撞红，而这正是「判据跟着实现位置漂移」的老毛病。
+
+护栏 `⑰` 钉住 ①：测试 job 必须有 `build-frontend.sh`、必须有 `setup-node`、且组装必须排在 `cargo test` 之前。变异验证：删掉组装步骤即红。
+
+（写这条护栏时还踩了一个小坑：job 切分用 `/^\s+test:$/m` 会把锚点定在 job 名字**前面的空行**，因为 `\s` 匹配换行 —— 切出来的片段全是换行，断言拿到空字符串误报。改用 `[ \t]+` 才真正落在名字那一行。）
+
+### ⑥ iOS 产物逐项核对（CI 绿 ≠ 产物对）
+
+按本项目一贯的铁律，CI 绿了还不够 —— 下载 IPA 解包逐项核对：
+
+| 项 | 实测 |
+|---|---|
+| 结构 | `Payload/Ripple.app/` + 13 个条目，符合 IPA 规范 |
+| 二进制 | `Mach-O 64-bit arm64 executable`，5,852,416 字节（PIE + TLV descriptors） |
+| `CFBundleIdentifier` | `com.ripple.app.desktop` |
+| `CFBundleShortVersionString` / `CFBundleVersion` | 都是 `1.6.1`（version 自动推导，没有手写第 9 份副本） |
+| `MinimumOSVersion` | `15.0`（与 `bundle.iOS.minimumSystemVersion` 一致） |
+| `NSMicrophoneUsageDescription` | **确实合并进去了** —— 这条缺了 iOS 申请麦克风会直接终止进程 |
+| `UIApplicationSceneManifest` | 无（单窗口应用，符合预期） |
+| 前端资源 | `js/app.js` / `bridge.js` / `css/layouts.css` / `lyric.html` 都在二进制里；`sw.js` 正确地**没有**进去 |
+| 签名 | **无** `_CodeSignature`、**无** `embedded.mobileprovision` —— 正是「未签名」应有的样子，也是 iDroid v0.6+ 会自动补 ad-hoc 签名的前提 |
+
 ### 版本与测试
 
 - JS 测试 694 → **711** 条（本轮只改桌面端与原生层；新增 16 条护栏见下）
 - Rust 单测 **38** 条（`cargo test --lib` 全绿）
 - Java 测试 **32** 条
+- **CI 第一轮四处全红，全是这次重构引入的真实回归**（详见下节 ⑤）
 - 新增护栏 `release-1.6.1.test.js` 共 **17** 条，其中 6 条做过变异验证（删 `staticlib`、去 `mobile_entry_point`、`platform` 写回 `'desktop'`、门槛改回 6 —— 逐条确认变红后才算数）。钉住：重构后的文件结构、`crate-type` 含 `staticlib`、`mobile_entry_point` 在 lib、命令表按 cfg 开合、CI 的 iOS job 形状、IPA 必须进 Release 收拢、产物门槛涨到 7、`platform` 不许写死、`isDesktopShell` 与 `isNativeNonAndroidShell` 不许合并、`Info.ios.plist` 必须有 `NSMicrophoneUsageDescription`（缺了 iOS 申请麦克风会**直接终止进程**）
 
 ## 1.6.0 — 第三十个版本

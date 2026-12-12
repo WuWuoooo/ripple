@@ -443,7 +443,7 @@ plus iOS forbids floating a window over other apps — the reasoning is in the
 | Gate | Content | Result |
 |---|---|---|
 | Rust unit tests | Linux + Windows + **macOS** matrix, weapi known-answer vectors | Pass |
-| iOS packaging | separate job: `tauri ios init` + `build --no-sign` → unsigned IPA | Pending first real run |
+| iOS packaging | separate job: `tauri ios init` + `build --no-sign` → unsigned IPA (3.0 MB; unpacked and checked: Info.plist / binary / embedded assets / unsigned state) | Pass |
 | Frontend assembly | bridge.js injection point, sw.js exclusion, syntax check | Pass |
 | Bundling | Linux-x64 (deb/appimage/tar.gz) + Windows-x64 (nsis/zip) + macOS-arm64 (dmg/tar.gz) | Pass (macOS pending first real run) |
 
