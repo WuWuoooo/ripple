@@ -10,11 +10,10 @@ The single source of truth for the version number is `version.json` in the root 
 
 ## 1.6.1 — Thirty-first Version
 
-- **iOS build (IPA)**: after restructuring to Tauri's official mobile layout we now ship an arm64, **unsigned** IPA alongside the APK, Windows, Linux and macOS packages in the same Release. Install it with [iDroid](https://github.com/tiann/iDroid) **v0.6 or newer** — since v0.6 iDroid ad-hoc signs unsigned binaries at install time; on v0.5 and earlier the app installs but crashes on launch
-- **Native layer split the official way**: the 2030-line `main.rs` became `lib.rs` (assembly + startup) + `app.rs` (commands shared by all platforms) + `lyric.rs` (desktop lyric window). This is a **hard requirement** for mobile builds, not a style preference — mobile links the lib, the bin never enters the Xcode project
-- **No dead buttons on iOS**: the desktop window controls (minimise / maximise / close) are no longer injected on iOS, and the Android-only settings rows (notification playback controls, request notification permission, send test notification) are hidden there too
-- **Song recognition on iOS uses the web microphone**: the desktop Rust loopback capture returns `unsupported` on iOS, so the path is now chosen per platform instead of failing after a full 6-second recording
-- **Corrected a piece of wrong knowledge that would have misled the next person**: a comment claimed "Tauri mobile has no multi-window". That is false — since Tauri 2.11 mobile supports multiple windows (Android Activity Embedding / iOS scenes). iOS has no separate lyric window because that window's shape depends on `transparent` / `always_on_top` and other desktop-only APIs, and because iOS forbids floating a window over other apps
+- **iOS build (IPA)**: an arm64, **unsigned** IPA built with Tauri's official mobile flow, shipped alongside the APK, Windows, Linux and macOS packages in the same Release
+- **No dead buttons or settings on iOS**: the desktop window controls (minimise / maximise / close) are no longer injected, and the Android-only settings rows (notification playback controls, request notification permission, send test notification) are hidden there too
+- **Song recognition on iOS uses the web microphone**: it no longer takes the desktop Rust capture path, so it does not fail after a full 6-second recording
+- **No separate lyric window on iOS**: iOS does not allow floating a window over other apps; lyrics stay on the player page
 
 ## 1.6.1 details (technical record)
 

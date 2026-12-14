@@ -17,11 +17,10 @@ Gradle / Java / 网页 / Service Worker 缓存名（`app/sw.js` 的 `CACHE`）�
 
 ## 1.6.1 — 第三十一个版本
 
-- **来了 iOS 版（IPA）**：按 Tauri 官方移动端流程重构后产出 arm64 的未签名 IPA，和 APK、Windows、Linux、macOS 包放在同一个 Release 里。用 [iDroid](https://github.com/tiann/iDroid) **v0.6 或更新**安装（v0.6 起会给未签名二进制自动补 ad-hoc 签名；v0.5 及更早会「装得上但一点开就闪退」）
-- **原生层按官方结构拆开了**：2030 行的 `main.rs` 拆成 `lib.rs`（组装与启动）+ `app.rs`（三端共用命令）+ `lyric.rs`（桌面端歌词窗）。这只是移动端能编译的**硬前提**，不是代码风格偏好 —— 移动端链接的是 lib，bin 不进 Xcode 工程
-- **iOS 上没有「装了却点不动」的按钮**：桌面端的窗口按钮（最小化/最大化/关闭）不再注入到 iOS；「通知栏播放控件 / 请求通知权限 / 发送测试通知」这些 Android 专属行在 iOS 上也一并隐藏
-- **iOS 的听歌识曲走网页层麦克风**：桌面端那条 Rust 环回采集在 iOS 上会返回 unsupported，现在按平台分流，不会出现「录满 6 秒才失败」
-- **修掉一处会误导后来人的错误知识**：原注释写「Tauri 移动端没有多窗口」，这句是错的 —— 从 Tauri 2.11 起移动端支持多窗口（Android Activity Embedding / iOS scenes）。iOS 之所以没有独立歌词窗，是因为窗口形态依赖 `transparent` / `always_on_top` 等 desktop-only API，且 iOS 不允许跨 App 浮窗
+- **来了 iOS 版（IPA）**：按 Tauri 官方移动端流程重构后产出的 arm64 未签名包，和 APK、Windows、Linux、macOS 放在同一个 Release
+- **iOS 上不再有无效的按钮和设置**：桌面端的窗口按钮（最小化 / 最大化 / 关闭）不再注入；「通知栏播放控件 / 请求通知权限 / 发送测试通知」这些 Android 专属行也一并隐藏
+- **iOS 的听歌识曲走网页层麦克风**：不再误走桌面端的 Rust 采集，不会「录满 6 秒才失败」
+- **iOS 没有独立歌词窗**：iOS 不允许跨 App 浮窗，歌词仍在播放页内
 
 ## 1.6.1 详情（技术记录）
 
